@@ -1,0 +1,26 @@
+# Local machine settings (KSP install path), see KSPDir.props.example
+KSPDir.props
+
+# C# build output
+KSPRaytracing/bin/
+KSPRaytracing/obj/
+*.user
+.vs/
+.idea/
+
+# Built mod output (DLL and shader bundle are build artifacts)
+GameData/KSPRaytracing/Plugins/*
+GameData/KSPRaytracing/Shaders/*
+!GameData/KSPRaytracing/Plugins/.gitkeep
+!GameData/KSPRaytracing/Shaders/.gitkeep
+
+# Unity shader project
+shaders/KSPRaytracingShaders/[Ll]ibrary/
+shaders/KSPRaytracingShaders/[Tt]emp/
+shaders/KSPRaytracingShaders/[Ll]ogs/
+shaders/KSPRaytracingShaders/[Oo]bj/
+shaders/KSPRaytracingShaders/[Uu]ser[Ss]ettings/
+shaders/KSPRaytracingShaders/*.csproj
+shaders/KSPRaytracingShaders/*.sln
+shaders/KSPRaytracingShaders/.vs/
+shaders/KSPRaytracingShaders/.idea/

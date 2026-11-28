@@ -1,0 +1,32 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="KSP (DX12)" type="RunExe" factoryName=".NET Executable">
+    <option name="EXE_PATH" value="$USER_HOME$/Desktop/KSP Dev/KSP_x64.exe" />
+    <option name="PROGRAM_PARAMETERS" value="-force-d3d12" />
+    <option name="WORKING_DIRECTORY" value="$USER_HOME$/Desktop/KSP Dev" />
+    <option name="PASS_PARENT_ENVS" value="1" />
+    <option name="ENV_FILE_PATHS" value="" />
+    <option name="REDIRECT_INPUT_PATH" value="" />
+    <option name="MIXED_MODE_DEBUG" value="0" />
+    <option name="USE_MONO" value="0" />
+    <option name="RUNTIME_ARGUMENTS" value="" />
+    <option name="AUTO_ATTACH_CHILDREN" value="0" />
+    <method v="2">
+      <option name="Build" default="false" projectName="KSPRaytracing" projectPath="$PROJECT_DIR$/KSPRaytracing/KSPRaytracing.csproj" />
+    </method>
+  </configuration>
+  <configuration default="false" name="KSP (DX12)" type="RunExe" factoryName=".NET Executable">
+    <option name="EXE_PATH" value="$USER_HOME$/Desktop/KSP Dev/KSP_x64.exe" />
+    <option name="PROGRAM_PARAMETERS" value="-force-d3d12" />
+    <option name="WORKING_DIRECTORY" value="$USER_HOME$/Desktop/KSP Dev" />
+    <option name="PASS_PARENT_ENVS" value="1" />
+    <option name="ENV_FILE_PATHS" value="" />
+    <option name="REDIRECT_INPUT_PATH" value="" />
+    <option name="MIXED_MODE_DEBUG" value="0" />
+    <option name="USE_MONO" value="0" />
+    <option name="RUNTIME_ARGUMENTS" value="" />
+    <option name="AUTO_ATTACH_CHILDREN" value="0" />
+    <method v="2">
+      <option name="Build" default="false" projectName="KSPRaytracing" projectPath="$PROJECT_DIR$/KSPRaytracing/KSPRaytracing.csproj" />
+    </method>
+  </configuration>
+</component>

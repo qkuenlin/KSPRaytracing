@@ -1,0 +1,39 @@
+using UnityEngine;
+
+namespace KSPRaytracing
+{
+    // Loaded from the KSPRaytracing_config node (GameData/KSPRaytracing/KSPRaytracing.cfg)
+    public class Settings
+    {
+        // KSP layers: 0 = parts, 15 = local scenery (terrain, KSC), 17 = EVA kerbals, 19 = physical objects
+        public const int DefaultLayerMask = (1 << 0) | (1 << 15) | (1 << 17) | (1 << 19);
+
+        [Persistent] public bool useRaytracedShadows = true;
+        [Persistent] public bool replaceShadowCascades = true;
+        [Persistent] public int layerMask = DefaultLayerMask;
+        [Persistent] public float maxDistance = 10000f;
+
+        [Persistent] public float minPixelSize = 2f;
+        [Persistent] public bool includeIVA = true;
+        [Persistent] public bool includeSkinned = false;
+        [Persistent] public int skinnedRefreshFrames = 0;
+
+        [Persistent] public bool warnWithoutDeferred = true;
+
+        [Persistent] public KeyCode guiModifierKey1 = KeyCode.LeftControl;
+        [Persistent] public KeyCode guiModifierKey2 = KeyCode.LeftAlt;
+        [Persistent] public KeyCode guiKey = KeyCode.R;
+
+        public static Settings Load()
+        {
+            foreach (UrlDir.UrlConfig url in GameDatabase.Instance.GetConfigs("KSPRaytracing_config"))
+            {
+                var settings = new Settings();
+                ConfigNode.LoadObjectFromConfig(settings, url.config);
+                return settings;
+            }
+
+            return new Settings();
+        }
+    }
+}

@@ -1,0 +1,21 @@
+# Draft CKAN metadata, to submit as NetKAN/KSPRaytracing.netkan in https://github.com/KSP-CKAN/NetKAN
+# once releases (with a zip containing GameData/KSPRaytracing) are published.
+# Before submitting: set the $kref repository, the license and the resources.
+identifier: KSPRaytracing
+name: KSPRaytracing
+abstract: Hardware ray traced sun shadows (requires -force-d3d12 and a DXR capable GPU)
+author: qkuenlin
+$kref: '#/ckan/github/qkuenlin/KSPRaytracing'
+ksp_version: 1.12
+license: GPL-3.0
+resources:
+  repository: https://github.com/qkuenlin/KSPRaytracing
+tags:
+  - plugin
+  - graphics
+depends:
+  # Forward rendering (stock KSP) works but is much slower, Deferred is required for usable performance
+  - name: Deferred
+install:
+  - find: KSPRaytracing
+    install_to: GameData

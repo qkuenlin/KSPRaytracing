@@ -1,0 +1,133 @@
+// Hardware ray traced shadows for the main directional light (D3D12 + DXR only), and the ray tracing world debug view.
+// Materials don't need a ray tracing pass: rays use SKIP_CLOSEST_HIT + FORCE_OPAQUE and only the miss shader is ever
+// invoked, so any hit means "occluded".
+
+#pragma max_recursion_depth 1
+
+RaytracingAccelerationStructure _RTShadowAccelerationStructure;          // static: parts, scenery, terrain
+RaytracingAccelerationStructure _RTShadowDynamicAccelerationStructure;   // skinned only (kerbals, flags), rebuilt often
+float _RTShadowHasDynamic;                                               // 0 when there are no skinned objects
+
+float4 _RTShadowLightDir;             // xyz = direction towards the light (normalized)
+float _RTShadowMaxDistance;
+
+struct ShadowPayload
+{
+    float visibility;
+};
+
+[shader("miss")]
+void ShadowMiss(inout ShadowPayload payload : SV_RayPayload)
+{
+    payload.visibility = 1.0;
+}
+
+// Is there any hit in [tMin, tMax] among instances matching instanceMask, in either structure?
+bool AnyHitMasked(float3 origin, float3 direction, float tMin, float tMax, uint instanceMask)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+
+    const uint flags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_FORCE_OPAQUE;
+
+    ShadowPayload payload;
+    payload.visibility = 0.0;
+
+    // instance mask, hit group offset, hit group stride, miss shader index
+    TraceRay(_RTShadowAccelerationStructure, flags, instanceMask, 0, 1, 0, ray, payload);
+
+    if (payload.visibility > 0.5 && _RTShadowHasDynamic > 0.5)
+    {
+        payload.visibility = 0.0;
+        TraceRay(_RTShadowDynamicAccelerationStructure, flags, instanceMask, 0, 1, 0, ray, payload);
+    }
+
+    return payload.visibility < 0.5;
+}
+
+bool AnyHit(float3 origin, float3 direction, float tMin, float tMax)
+{
+    return AnyHitMasked(origin, direction, tMin, tMax, 0xFF);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadows: one hard shadow ray per pixel, from the world positions written by RTShadowInputs.shader.
+
+Texture2D<float4> _RTShadowInput;     // xyz = biased world position, w = 1 if valid surface, 0 for sky
+RWTexture2D<float> _RTShadowMask;     // 1 = lit, 0 = shadowed
+
+[shader("raygeneration")]
+void ShadowRayGen()
+{
+    uint2 id = DispatchRaysIndex().xy;
+    float4 input = _RTShadowInput[id];
+
+    if (input.w < 0.5)
+    {
+        _RTShadowMask[id] = 1.0;
+        return;
+    }
+
+    _RTShadowMask[id] = AnyHit(input.xyz, _RTShadowLightDir.xyz, 0.0, _RTShadowMaxDistance) ? 0.0 : 1.0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Debug view of the ray tracing world: primary rays from the camera.
+// Without closest-hit shaders (Unity 2019.4 only gets those from material passes) we can only ask
+// "is there a hit before TMax", so the hit distance is found with a binary search on TMax.
+// Output: x = hit distance (-1 on miss), y = sun visibility at the hit point,
+//         z = instance mask of the hit (recovered with one masked ray per bit, see RaytracingScene.InstanceMaskMode).
+
+RWTexture2D<float4> _RTDebugOutput;
+float4 _RTDebugProjection;      // x = P[0][0], y = P[1][1], z = P[0][2], w = P[1][2]
+float4x4 _RTDebugCameraToWorld;
+float4 _RTDebugCameraPos;       // xyz = camera world position, w = near plane
+float _RTDebugMaxDistance;
+
+[shader("raygeneration")]
+void DebugRayGen()
+{
+    uint2 id = DispatchRaysIndex().xy;
+    float2 uv = (float2(id) + 0.5) / float2(DispatchRaysDimensions().xy);
+    float2 ndc = uv * 2.0 - 1.0;
+
+    float3 viewDir = float3((ndc.x + _RTDebugProjection.z) / _RTDebugProjection.x,
+                            (ndc.y + _RTDebugProjection.w) / _RTDebugProjection.y,
+                            -1.0);
+    float3 dir = normalize(mul((float3x3)_RTDebugCameraToWorld, viewDir));
+    float3 origin = _RTDebugCameraPos.xyz;
+    float tMin = max(_RTDebugCameraPos.w, 0.01);
+
+    if (!AnyHit(origin, dir, tMin, _RTDebugMaxDistance))
+    {
+        _RTDebugOutput[id] = float4(-1.0, 1.0, 0.0, 0.0);
+        return;
+    }
+
+    // Geometric bisection: relative precision ~ (max/min)^(1/2^N)
+    float lo = tMin, hi = _RTDebugMaxDistance;
+    for (int i = 0; i < 24; i++)
+    {
+        float mid = sqrt(lo * hi);
+        if (AnyHit(origin, dir, tMin, mid)) hi = mid; else lo = mid;
+    }
+
+    // Sun visibility from the hit point, pulled slightly back towards the camera
+    float3 hitPos = origin + dir * (hi - max(hi * 1e-4, 0.005));
+    float visibility = AnyHit(hitPos, _RTShadowLightDir.xyz, 0.0, _RTShadowMaxDistance) ? 0.0 : 1.0;
+
+    // Which instance mask bits does the surface at [lo, hi] have? Slightly widened bracket around the hit.
+    uint mask = 0;
+    float bracketMin = lo * 0.999;
+    float bracketMax = hi * 1.001;
+    for (uint bit = 0; bit < 8; bit++)
+    {
+        if (AnyHitMasked(origin, dir, bracketMin, bracketMax, 1u << bit))
+            mask |= 1u << bit;
+    }
+
+    _RTDebugOutput[id] = float4(hi, visibility, (float)mask, 0.0);
+}

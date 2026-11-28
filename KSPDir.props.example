@@ -1,0 +1,10 @@
+<Project>
+  <!--
+    Copy this file to KSPDir.props (not tracked) and point KSPDir at your KSP install.
+    Used by KSPRaytracing.csproj (references and post-build copy) and by the Unity
+    asset bundle export (copies the shader bundle into the install).
+  -->
+  <PropertyGroup>
+    <KSPDir>C:\Path\To\Kerbal Space Program</KSPDir>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,374 @@
+using System.Linq;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+
+namespace KSPRaytracing
+{
+    // Hardware ray traced shadows for the main directional light, using Unity 2019.4's experimental DXR API.
+    // Requires the game to run with -force-d3d12 on a DXR capable GPU. Works with forward rendering (stock KSP) and
+    // deferred rendering (Deferred mod).
+    //
+    // Per camera: ray origins are reconstructed from the depth buffer, one shadow ray per pixel is traced into
+    // RaytracingScene, and the resulting mask is written into the sun's screen-space shadow mask by ShadowMaskInjector.
+    // Also hosts the ray tracing world debug view (primary rays from the camera into RaytracingScene).
+    public class RaytracedShadows : MonoBehaviour
+    {
+        public static bool Enabled = true;
+
+        // Replaces the screen with primary rays traced from the camera into the ray tracing world
+        public static bool WorldDebugView = false;
+
+        // Shows this camera's ray traced shadow mask as is (before it goes into the sun's screen-space shadow mask)
+        public static bool ShowRawMask = false;
+
+        // Keep in sync with WorldDebug.shader
+        public enum WorldDebugMode { Shaded, Normals, Distance, SunShadow, Categories, InstanceIds }
+
+        static WorldDebugMode worldDebugMode = WorldDebugMode.Shaded;
+
+        public static WorldDebugMode DebugMode
+        {
+            get => worldDebugMode;
+            set
+            {
+                worldDebugMode = value;
+
+                // Instance ids need the scene rebuilt with hashed masks instead of categories
+                RaytracingScene.MaskMode = value == WorldDebugMode.InstanceIds
+                    ? RaytracingScene.InstanceMaskMode.InstanceIds
+                    : RaytracingScene.InstanceMaskMode.Categories;
+            }
+        }
+
+        // Latest debug view recorded this frame, so cameras rendering afterwards (IVA InternalCamera) can display it again
+        public static Material LatestDebugMaterial { get; private set; }
+        public static int LatestDebugFrame { get; private set; } = -1;
+
+        public static bool IsSupported()
+        {
+            return SystemInfo.supportsRayTracing && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12;
+        }
+
+        const string ShadowRayGenName = "ShadowRayGen";
+        const string DebugRayGenName = "DebugRayGen";
+        const CameraEvent DebugCameraEvent = CameraEvent.AfterImageEffects;
+        const CameraEvent ForwardFadeCameraEvent = CameraEvent.BeforeForwardOpaque;
+        const float DebugMaxDistance = 100000f;
+
+        static readonly int RTShadowMaskProperty = Shader.PropertyToID("_RTShadowMask");
+        static readonly int RTShadowInputProperty = Shader.PropertyToID("_RTShadowInput");
+        static readonly int RTShadowLightDirProperty = Shader.PropertyToID("_RTShadowLightDir");
+        static readonly int RTShadowMaxDistanceProperty = Shader.PropertyToID("_RTShadowMaxDistance");
+        static readonly int RTShadowAccelerationStructureProperty = Shader.PropertyToID("_RTShadowAccelerationStructure");
+        static readonly int RTShadowDynamicAccelerationStructureProperty = Shader.PropertyToID("_RTShadowDynamicAccelerationStructure");
+        static readonly int RTShadowHasDynamicProperty = Shader.PropertyToID("_RTShadowHasDynamic");
+        static readonly int RTShadowProjectionProperty = Shader.PropertyToID("_RTShadowProjection");
+        static readonly int RTShadowCameraToWorldProperty = Shader.PropertyToID("_RTShadowCameraToWorld");
+        static readonly int RTShadowBiasProperty = Shader.PropertyToID("_RTShadowBias");
+        static readonly int RTShadowUseGBufferNormalsProperty = Shader.PropertyToID("_RTShadowUseGBufferNormals");
+
+        static readonly int RTDebugOutputProperty = Shader.PropertyToID("_RTDebugOutput");
+        static readonly int RTDebugTextureProperty = Shader.PropertyToID("_RTDebugTexture");
+        static readonly int RTDebugTextureSizeProperty = Shader.PropertyToID("_RTDebugTexture_Size");
+        static readonly int RTDebugProjectionProperty = Shader.PropertyToID("_RTDebugProjection");
+        static readonly int RTDebugCameraToWorldProperty = Shader.PropertyToID("_RTDebugCameraToWorld");
+        static readonly int RTDebugCameraPosProperty = Shader.PropertyToID("_RTDebugCameraPos");
+        static readonly int RTDebugMaxDistanceProperty = Shader.PropertyToID("_RTDebugMaxDistance");
+        static readonly int RTDebugModeProperty = Shader.PropertyToID("_RTDebugMode");
+
+        static readonly int ShadowFadeCenterAndTypeProperty = Shader.PropertyToID("unity_ShadowFadeCenterAndType");
+
+        static int activeComponents = 0;
+
+        Camera targetCamera;
+        RayTracingShader rayTracingShader;
+        Material inputsMaterial, debugMaterial;
+        RenderTexture inputTexture, shadowMask, debugTexture;
+
+        // Shadow rays: before lighting in deferred, after the depth texture in forward (both before the sun's
+        // screen-space shadow mask is computed). The event follows the camera's rendering path.
+        CommandBuffer shadowCommandBuffer, debugCommandBuffer, forwardFadeCommandBuffer;
+        CameraEvent shadowCameraEvent;
+        bool shadowBufferAttached, forwardFadeAttached;
+
+        Light mainLight;
+        int lastLightSearchFrame = -1000;
+        bool loggedCameraInfo = false;
+
+        int layerMask = Settings.DefaultLayerMask;
+        float maxDistance = 10000f;
+        Vector4 bias = new Vector4(0.01f, 0.001f, 0.0005f, 0f);
+
+        public void Init(int layerMask, float maxDistance)
+        {
+            this.layerMask = layerMask;
+            this.maxDistance = maxDistance;
+        }
+
+        RayTracingAccelerationStructure accelerationStructure => RaytracingScene.AccelerationStructure;
+
+        void Start()
+        {
+            targetCamera = GetComponent<Camera>();
+
+            if (!IsSupported())
+            {
+                Debug.Log("[KSPRaytracing] Ray traced shadows not supported (needs DXR and -force-d3d12)");
+                Destroy(this);
+                return;
+            }
+
+            if (!ShaderLoader.RayTracingShaders.TryGetValue("RaytracedShadows", out rayTracingShader) || ShaderLoader.Find("KSPRaytracing/ShadowInputs") == null)
+            {
+                Debug.LogError("[KSPRaytracing] Shaders not found in the bundle");
+                Destroy(this);
+                return;
+            }
+
+            inputsMaterial = new Material(ShaderLoader.Find("KSPRaytracing/ShadowInputs"));
+
+            shadowCommandBuffer = new CommandBuffer { name = "KSPRaytracing shadow rays" };
+            debugCommandBuffer = new CommandBuffer { name = "KSPRaytracing world debug view" };
+            targetCamera.AddCommandBuffer(DebugCameraEvent, debugCommandBuffer);
+
+            // Forward shaders fade the sun's shadows out at the shadow distance, ray traced shadows go beyond it
+            forwardFadeCommandBuffer = new CommandBuffer { name = "KSPRaytracing remove shadow fade" };
+            forwardFadeCommandBuffer.SetGlobalVector(ShadowFadeCenterAndTypeProperty,
+                new Vector4(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity, -1f));
+
+            RaytracingScene.AddUser();
+            activeComponents++;
+
+            Debug.Log($"[KSPRaytracing] Ray traced shadows enabled on camera {targetCamera.name}");
+        }
+
+        void UpdateCameraEvents()
+        {
+            bool deferred = targetCamera.actualRenderingPath == RenderingPath.DeferredShading;
+            CameraEvent wanted = deferred ? CameraEvent.BeforeLighting : CameraEvent.AfterDepthTexture;
+
+            if (!shadowBufferAttached || wanted != shadowCameraEvent)
+            {
+                if (shadowBufferAttached) targetCamera.RemoveCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
+                targetCamera.AddCommandBuffer(wanted, shadowCommandBuffer);
+                shadowCameraEvent = wanted;
+                shadowBufferAttached = true;
+            }
+
+            if (!deferred)
+                targetCamera.depthTextureMode |= DepthTextureMode.Depth;
+
+            if (!deferred && !forwardFadeAttached)
+            {
+                targetCamera.AddCommandBuffer(ForwardFadeCameraEvent, forwardFadeCommandBuffer);
+                forwardFadeAttached = true;
+            }
+            else if (deferred && forwardFadeAttached)
+            {
+                targetCamera.RemoveCommandBuffer(ForwardFadeCameraEvent, forwardFadeCommandBuffer);
+                forwardFadeAttached = false;
+            }
+        }
+
+        void EnsureTextures()
+        {
+            Utils.GetCameraRenderDimensions(targetCamera, out int width, out int height);
+
+            if (shadowMask == null || shadowMask.width != width || shadowMask.height != height)
+            {
+                Utils.ReleaseRenderTexture(ref inputTexture);
+                Utils.ReleaseRenderTexture(ref shadowMask);
+
+                inputTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBFloat, false);
+                shadowMask = Utils.CreateRenderTexture(width, height, RenderTextureFormat.R8, true);
+            }
+        }
+
+        Light FindMainLight()
+        {
+            if (mainLight != null && mainLight.isActiveAndEnabled && Time.frameCount - lastLightSearchFrame < 60)
+                return mainLight;
+
+            lastLightSearchFrame = Time.frameCount;
+
+            int cameraMask = targetCamera.cullingMask;
+
+            mainLight = FindObjectsOfType<Light>()
+                .Where(l => l.type == LightType.Directional && l.isActiveAndEnabled && (l.cullingMask & cameraMask & 1) != 0)
+                .OrderByDescending(l => l.intensity)
+                .FirstOrDefault();
+
+            return mainLight;
+        }
+
+        // Picks up new shader instances after ShaderLoader.Load() (debug window "Reload shaders")
+        void RefreshShaders()
+        {
+            if (ShaderLoader.RayTracingShaders.TryGetValue("RaytracedShadows", out RayTracingShader rts) && rts != null)
+                rayTracingShader = rts;
+
+            Shader inputsShader = ShaderLoader.Find("KSPRaytracing/ShadowInputs");
+            if (inputsShader != null && inputsMaterial.shader != inputsShader)
+                inputsMaterial.shader = inputsShader;
+
+            Shader debugShader = ShaderLoader.Find("KSPRaytracing/WorldDebug");
+            if (debugShader != null)
+            {
+                if (debugMaterial == null) debugMaterial = new Material(debugShader);
+                else if (debugMaterial.shader != debugShader) debugMaterial.shader = debugShader;
+            }
+        }
+
+        void OnPreRender()
+        {
+            if (shadowCommandBuffer == null) return;
+
+            shadowCommandBuffer.Clear();
+            debugCommandBuffer.Clear();
+
+            RefreshShaders();
+            UpdateCameraEvents();
+
+            Light light = Enabled ? FindMainLight() : null;
+
+            // Shared between cameras (near + far camera when KSP doesn't merge them): updated and built once per frame
+            if (light == null || !RaytracingScene.Update(layerMask, maxDistance, targetCamera))
+            {
+                ShadowMaskInjector.Deactivate();
+                return;
+            }
+
+            EnsureTextures();
+
+            Vector3 lightDir = -light.transform.forward;
+            bool deferred = targetCamera.actualRenderingPath == RenderingPath.DeferredShading;
+
+            if (RaytracingScene.ClaimBuildThisFrame())
+            {
+                shadowCommandBuffer.BuildRayTracingAccelerationStructure(accelerationStructure);
+                if (RaytracingScene.DynamicStructure != null)
+                    shadowCommandBuffer.BuildRayTracingAccelerationStructure(RaytracingScene.DynamicStructure);
+            }
+
+            // Ray origins: world positions from depth, pushed along the normal and towards the light
+            inputsMaterial.SetMatrix(RTShadowProjectionProperty, targetCamera.projectionMatrix);
+            inputsMaterial.SetMatrix(RTShadowCameraToWorldProperty, targetCamera.cameraToWorldMatrix);
+            inputsMaterial.SetVector(RTShadowLightDirProperty, lightDir);
+            inputsMaterial.SetVector(RTShadowBiasProperty, bias);
+            inputsMaterial.SetFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
+            shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
+
+            shadowCommandBuffer.SetRayTracingShaderPass(rayTracingShader, "KSPRaytracing");
+            BindStructures(shadowCommandBuffer);
+            shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowInputProperty, inputTexture);
+            shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowMaskProperty, shadowMask);
+            shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
+            shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
+            shadowCommandBuffer.DispatchRays(rayTracingShader, ShadowRayGenName, (uint)shadowMask.width, (uint)shadowMask.height, 1, targetCamera);
+
+            ShadowMaskInjector.Activate(light, shadowMask);
+
+            if (!loggedCameraInfo)
+            {
+                loggedCameraInfo = true;
+                Debug.Log($"[KSPRaytracing] {targetCamera.name}: {targetCamera.actualRenderingPath}, mask {shadowMask.width}x{shadowMask.height}, " +
+                          $"camera {targetCamera.pixelWidth}x{targetCamera.pixelHeight}, target {(targetCamera.targetTexture != null ? targetCamera.targetTexture.width + "x" + targetCamera.targetTexture.height : "screen")}, " +
+                          $"MSAA {(targetCamera.allowMSAA ? QualitySettings.antiAliasing : 0)}, HDR {targetCamera.allowHDR}, depth texture {targetCamera.depthTextureMode}");
+            }
+
+            if (ShowRawMask)
+                debugCommandBuffer.Blit(shadowMask, BuiltinRenderTextureType.CameraTarget);
+
+            if (WorldDebugView && debugMaterial != null)
+                RecordWorldDebugView(lightDir);
+        }
+
+        void OnPostRender()
+        {
+            // Other cameras (scaled space, IVA, reflection probes) keep their regular shadows
+            ShadowMaskInjector.Deactivate();
+        }
+
+        // The skinned-only structure is bound to its own slot, or the static one again when there is none
+        // (the slot must stay bound)
+        void BindStructures(CommandBuffer cmd)
+        {
+            var dynamic = RaytracingScene.DynamicStructure;
+            cmd.SetRayTracingAccelerationStructure(rayTracingShader, RTShadowAccelerationStructureProperty, accelerationStructure);
+            cmd.SetRayTracingAccelerationStructure(rayTracingShader, RTShadowDynamicAccelerationStructureProperty, dynamic ?? accelerationStructure);
+            cmd.SetRayTracingFloatParam(rayTracingShader, RTShadowHasDynamicProperty, dynamic != null ? 1f : 0f);
+        }
+
+        void RecordWorldDebugView(Vector3 lightDir)
+        {
+            Utils.GetCameraRenderDimensions(targetCamera, out int width, out int height);
+
+            if (debugTexture == null || debugTexture.width != width || debugTexture.height != height)
+            {
+                Utils.ReleaseRenderTexture(ref debugTexture);
+                debugTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBFloat, true);
+            }
+
+            Matrix4x4 proj = targetCamera.projectionMatrix;
+            var projParams = new Vector4(proj[0, 0], proj[1, 1], proj[0, 2], proj[1, 2]);
+            Vector3 camPos = targetCamera.transform.position;
+            var camPosParam = new Vector4(camPos.x, camPos.y, camPos.z, targetCamera.nearClipPlane);
+            Matrix4x4 cameraToWorld = targetCamera.cameraToWorldMatrix;
+
+            BindStructures(shadowCommandBuffer);
+            shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTDebugOutputProperty, debugTexture);
+            shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTDebugProjectionProperty, projParams);
+            shadowCommandBuffer.SetRayTracingMatrixParam(rayTracingShader, RTDebugCameraToWorldProperty, cameraToWorld);
+            shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTDebugCameraPosProperty, camPosParam);
+            shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTDebugMaxDistanceProperty, DebugMaxDistance);
+            shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
+            shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
+            shadowCommandBuffer.DispatchRays(rayTracingShader, DebugRayGenName, (uint)width, (uint)height, 1, targetCamera);
+
+            debugMaterial.SetTexture(RTDebugTextureProperty, debugTexture);
+            debugMaterial.SetVector(RTDebugTextureSizeProperty, new Vector4(width, height, 0, 0));
+            debugMaterial.SetVector(RTDebugProjectionProperty, projParams);
+            debugMaterial.SetMatrix(RTDebugCameraToWorldProperty, cameraToWorld);
+            debugMaterial.SetVector(RTDebugCameraPosProperty, camPosParam);
+            debugMaterial.SetInt(RTDebugModeProperty, (int)worldDebugMode);
+            debugMaterial.SetVector(RTShadowLightDirProperty, lightDir);
+
+            debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, debugMaterial, 0);
+
+            LatestDebugMaterial = debugMaterial;
+            LatestDebugFrame = Time.frameCount;
+        }
+
+        void OnDestroy()
+        {
+            if (shadowCommandBuffer == null) return; // destroyed in Start (unsupported)
+
+            ShadowMaskInjector.Deactivate();
+
+            if (targetCamera != null)
+            {
+                if (shadowBufferAttached) targetCamera.RemoveCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
+                if (forwardFadeAttached) targetCamera.RemoveCommandBuffer(ForwardFadeCameraEvent, forwardFadeCommandBuffer);
+                targetCamera.RemoveCommandBuffer(DebugCameraEvent, debugCommandBuffer);
+            }
+
+            shadowCommandBuffer.Release();
+            debugCommandBuffer.Release();
+            forwardFadeCommandBuffer.Release();
+            shadowCommandBuffer = null;
+
+            RaytracingScene.RemoveUser();
+
+            if (--activeComponents == 0)
+                ShadowMaskInjector.Release();
+
+            Utils.ReleaseRenderTexture(ref inputTexture);
+            Utils.ReleaseRenderTexture(ref shadowMask);
+            Utils.ReleaseRenderTexture(ref debugTexture);
+
+            if (debugMaterial != null) Destroy(debugMaterial);
+            if (inputsMaterial != null) Destroy(inputsMaterial);
+        }
+    }
+}

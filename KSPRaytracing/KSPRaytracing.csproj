@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- KSP install path, from the untracked KSPDir.props (see KSPDir.props.example) -->
+  <Import Project="..\KSPDir.props" Condition="Exists('..\KSPDir.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{6C2F8B4A-3D1E-4F7A-9B5C-2E8D1A4F6B30}</ProjectGuid>
+    <OutputType>Library</OutputType>
+    <RootNamespace>KSPRaytracing</RootNamespace>
+    <AssemblyName>KSPRaytracing</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <LangVersion>7.3</LangVersion>
+    <KSPManaged>$(KSPDir)\KSP_x64_Data\Managed</KSPManaged>
+    <ModDir>$(KSPDir)\GameData\KSPRaytracing</ModDir>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <DebugSymbols>True</DebugSymbols>
+    <DebugType>portable</DebugType>
+    <Optimize>False</Optimize>
+    <OutputPath>bin\Debug</OutputPath>
+    <DefineConstants>DEBUG;</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <DebugType>none</DebugType>
+    <Optimize>True</Optimize>
+    <OutputPath>bin\Release</OutputPath>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System"><HintPath>$(KSPManaged)\System.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="System.Core"><HintPath>$(KSPManaged)\System.Core.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(KSPManaged)\Assembly-CSharp.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine"><HintPath>$(KSPManaged)\UnityEngine.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(KSPManaged)\UnityEngine.CoreModule.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.AssetBundleModule"><HintPath>$(KSPManaged)\UnityEngine.AssetBundleModule.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.IMGUIModule"><HintPath>$(KSPManaged)\UnityEngine.IMGUIModule.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.InputLegacyModule"><HintPath>$(KSPManaged)\UnityEngine.InputLegacyModule.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.VRModule"><HintPath>$(KSPManaged)\UnityEngine.VRModule.dll</HintPath><Private>False</Private></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="KSPRaytracing.cs" />
+    <Compile Include="Settings.cs" />
+    <Compile Include="ShaderLoader.cs" />
+    <Compile Include="Utils.cs" />
+    <Compile Include="RaytracingScene.cs" />
+    <Compile Include="RaytracedShadows.cs" />
+    <Compile Include="ShadowMaskInjector.cs" />
+    <Compile Include="RTWorldDebugOverlay.cs" />
+  </ItemGroup>
+  <Import Project="$(MSBuildBinPath)\Microsoft.CSharp.targets" />
+  <!-- Copy the plugin (and the default config if missing) into the KSP install -->
+  <Target Name="CopyToKSP" AfterTargets="Build" Condition="'$(KSPDir)' != ''">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModDir)\Plugins" />
+    <Copy SourceFiles="..\GameData\KSPRaytracing\KSPRaytracing.cfg" DestinationFolder="$(ModDir)" Condition="!Exists('$(ModDir)\KSPRaytracing.cfg')" />
+  </Target>
+</Project>
