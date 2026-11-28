@@ -2,6 +2,8 @@
 // native scene's TLAS. Input: world space ray origins from KSPRaytracing/ShadowInputs (biased along the normal and
 // towards the light, w = 0 on sky). Output: shadow mask (1 = lit, 0 = shadowed) for ShadowMaskInjector.
 
+#include "AlphaTest.hlsli"
+
 Texture2D<float4> Input : register(t0);
 RaytracingAccelerationStructure Scene : register(t1);
 RWTexture2D<float> Mask : register(u0);
@@ -36,10 +38,10 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMin = 0.0;
     ray.TMax = g_Constants.maxDistance;
 
-    // Any hit is enough, everything is opaque, both faces occlude
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    // Any hit is enough, both faces occlude, alpha cut materials are tested
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
-    query.Proceed();
+    PROCEED_WITH_ALPHA_TEST(query)
 
     Mask[id.xy] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 }

@@ -78,7 +78,14 @@ namespace KSPRaytracing
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMeshFn(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
-                                     int positionFormat, int index32, int submeshCount, [In] int[] submeshes);
+                                     int positionFormat, int index32, int submeshCount, [In] int[] submeshes,
+                                     IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void RegisterTextureFn(int id, IntPtr texture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void RegisterMaterialSetFn(int id, [In] NativeScene.MaterialEntry[] entries, int count);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void ReleaseMeshFn(int id);
@@ -118,6 +125,8 @@ namespace KSPRaytracing
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
         static RegisterMeshFn registerMesh;
+        static RegisterTextureFn registerTexture;
+        static RegisterMaterialSetFn registerMaterialSet;
         static ReleaseMeshFn releaseMesh;
         static SetInstancesFn setInstances;
         static GetTlasInputFn getTlasInput;
@@ -171,6 +180,8 @@ namespace KSPRaytracing
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
+            registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
+            registerMaterialSet = GetExport<RegisterMaterialSetFn>(module, "KSPRT_RegisterMaterialSet");
             releaseMesh = GetExport<ReleaseMeshFn>(module, "KSPRT_ReleaseMesh");
             setInstances = GetExport<SetInstancesFn>(module, "KSPRT_SetInstances");
             getTlasInput = GetExport<GetTlasInputFn>(module, "KSPRT_GetTlasInput");
@@ -184,7 +195,7 @@ namespace KSPRaytracing
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
-                     registerMesh != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
+                     registerMesh != null && registerTexture != null && registerMaterialSet != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
@@ -318,11 +329,24 @@ namespace KSPRaytracing
         }
 
         // Scene (see NativeScene): Unity's GPU buffers of a mesh and its layout, read back by the plugin into a BLAS
+        // uvBuffer: the UV0 stream for alpha testing (IntPtr.Zero without), uvFormat 1 = float2, 2 = half2
         public static void RegisterMesh(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
-                                        int positionFormat, bool index32, int[] submeshes)
+                                        int positionFormat, bool index32, int[] submeshes, IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat)
         {
             if (Initialized)
-                registerMesh(id, vertexBuffer, indexBuffer, vertexCount, stride, positionOffset, positionFormat, index32 ? 1 : 0, submeshes.Length / 3, submeshes);
+                registerMesh(id, vertexBuffer, indexBuffer, vertexCount, stride, positionOffset, positionFormat, index32 ? 1 : 0, submeshes.Length / 3, submeshes,
+                             uvBuffer, uvStride, uvOffset, uvFormat);
+        }
+
+        // Alpha testing: a texture of alpha cut materials (read back once), and the materials of a renderer
+        public static void RegisterTexture(int id, IntPtr texture)
+        {
+            if (Initialized) registerTexture(id, texture);
+        }
+
+        public static void RegisterMaterialSet(int id, NativeScene.MaterialEntry[] entries)
+        {
+            if (Initialized) registerMaterialSet(id, entries, entries.Length);
         }
 
         public static void ReleaseMesh(int id)

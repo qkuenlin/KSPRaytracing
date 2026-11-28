@@ -33,8 +33,8 @@ foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning)
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
-        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -Fh "${OUT}" -Vn g_${SHADER}CS "${SRC}"
-        DEPENDS "${SRC}"
+        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -Fh "${OUT}" -Vn g_${SHADER}CS "${SRC}"
+        DEPENDS "${SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/AlphaTest.hlsli"
         COMMENT "dxc ${SHADER}.hlsl")
     list(APPEND SHADER_HEADERS "${OUT}")
 endforeach()

@@ -157,10 +157,6 @@ namespace KSPRaytracing
                 if (shaderName == "Deferred/DummyForwardShader" || shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask"))
                     return false;
 
-                // Stock ground scatter (grass cards): alpha cut, solid rectangles without alpha testing in the rays
-                if (shaderName == "Terrain/PQS/Aerial Cutout")
-                    return false;
-
                 // Transparent effects that also opt out of shadows (glows, plumes, decals...)
                 if (renderer.shadowCastingMode == ShadowCastingMode.Off && material.renderQueue >= (int)RenderQueue.Transparent)
                     return false;

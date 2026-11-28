@@ -41,10 +41,41 @@ namespace KSPRaytracing
             public float m00, m01, m02, m03, m10, m11, m12, m13, m20, m21, m22, m23; // 3x4 object to world
             public int meshId;
             public uint mask;
+            public int materialSet; // alpha cut materials of the renderer, -1 = opaque
         }
 
-        // Keep in sync with PositionFormat in Plugin.cpp
+        // Keep in sync with MaterialEntry in Plugin.cpp: one per submesh of a material set
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MaterialEntry
+        {
+            public int textureId; // < 0: opaque submesh
+            public float cutoff;
+            public float scaleX, scaleY, offsetX, offsetY; // _MainTex_ST
+        }
+
+        // Keep in sync with PositionFormat and UvFormat in Plugin.cpp
         const int PositionFloat32 = 0, PositionFloat16 = 1;
+        const int UvNone = 0, UvFloat32 = 1, UvFloat16 = 2;
+
+        // Alpha cut materials (leaves, grass, cutout parts) are alpha tested by the rays, from their main texture
+        class TextureEntry
+        {
+            public Texture texture;
+            public int id;
+            public float lastUsedTime;
+        }
+
+        class MaterialSetEntry
+        {
+            public int id;
+            public float lastUsedTime;
+            public readonly List<TextureEntry> textures = new List<TextureEntry>(); // kept alive while the set is used
+        }
+
+        static readonly Dictionary<int, TextureEntry> textures = new Dictionary<int, TextureEntry>();         // by Texture instance id
+        static readonly Dictionary<string, MaterialSetEntry> materialSets = new Dictionary<string, MaterialSetEntry>(); // by material instance ids
+        static readonly System.Text.StringBuilder keyBuilder = new System.Text.StringBuilder();
+        static readonly List<string> keyRemove = new List<string>();
 
         class MeshEntry
         {
@@ -52,6 +83,7 @@ namespace KSPRaytracing
             public int id;
             public SceneSources.MeshSignature signature;
             public float lastUsedTime;
+            public bool alphaData; // registered with its UVs, for alpha testing
         }
 
         class SkinnedEntry
@@ -69,6 +101,7 @@ namespace KSPRaytracing
             public MeshEntry entry;
             public bool isInternal;
             public uint mask;
+            public int materialSet = -1;
 
             // Skinned renderers: their own instance id in the plugin (used as the instance's mesh id) and pose
             public SkinnedMeshRenderer skinned;
@@ -145,9 +178,15 @@ namespace KSPRaytracing
                 NativePlugin.ReleaseMesh(entry.id);
             foreach (var source in sources.Values)
                 if (source.skinnedId >= 0) NativePlugin.ReleaseMesh(source.skinnedId);
+            foreach (var entry in textures.Values)
+                NativePlugin.ReleaseMesh(entry.id);
+            foreach (var entry in materialSets.Values)
+                NativePlugin.ReleaseMesh(entry.id);
 
             meshes.Clear();
             skinnedMeshes.Clear();
+            textures.Clear();
+            materialSets.Clear();
             sources.Clear();
             unsupportedMeshes.Clear();
             NativePlugin.SetInstances(instances, 0);
@@ -197,6 +236,7 @@ namespace KSPRaytracing
                     m20 = m.m20, m21 = m.m21, m22 = m.m22, m23 = m.m23,
                     meshId = source.skinned != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
+                    materialSet = source.skinned != null ? -1 : source.materialSet,
                 };
                 frameSources.Add(source);
             }
@@ -391,6 +431,24 @@ namespace KSPRaytracing
             }
             scanReleased += meshRemove.Count;
 
+            meshRemove.Clear();
+            foreach (var kv in textures)
+                if (kv.Value.texture == null || Time.unscaledTime - kv.Value.lastUsedTime >= UnusedMeshSeconds) meshRemove.Add(kv.Key);
+            foreach (int key in meshRemove)
+            {
+                NativePlugin.ReleaseMesh(textures[key].id);
+                textures.Remove(key);
+            }
+
+            keyRemove.Clear();
+            foreach (var kv in materialSets)
+                if (Time.unscaledTime - kv.Value.lastUsedTime >= UnusedMeshSeconds) keyRemove.Add(kv.Key);
+            foreach (string key in keyRemove)
+            {
+                NativePlugin.ReleaseMesh(materialSets[key].id);
+                materialSets.Remove(key);
+            }
+
             SceneSources.PruneSourceInfos();
         }
 
@@ -400,7 +458,8 @@ namespace KSPRaytracing
             if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) return;
 
             Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
-            MeshEntry entry = GetMeshEntry(mesh, ref scanRegistered);
+            int materialSet = GetMaterialSet(renderer, mesh);
+            MeshEntry entry = GetMeshEntry(mesh, materialSet >= 0, ref scanRegistered);
             if (entry == null) return;
             entry.lastUsedTime = Time.unscaledTime;
 
@@ -417,7 +476,107 @@ namespace KSPRaytracing
             }
 
             source.entry = entry;
+            source.materialSet = entry.alphaData ? materialSet : -1;
             scanKeep.Add(renderer);
+        }
+
+        // Alpha testing: a material in the alpha test render queue with a main texture. Not every cutout shader has a
+        // _Cutoff property (stock ground scatter, Terrain/PQS/Aerial Cutout, has _texCutoff): the others use DefaultCutoff.
+        const float DefaultCutoff = 0.5f;
+        static readonly HashSet<Shader> loggedShaders = new HashSet<Shader>();
+
+        static bool IsAlphaCut(Material material)
+        {
+            return material != null && material.renderQueue >= 2400 && material.renderQueue < 3000 &&
+                   material.HasProperty("_MainTex") && material.GetTexture("_MainTex") is Texture2D;
+        }
+
+        static float GetCutoff(Material material)
+        {
+            if (material.HasProperty("_Cutoff"))
+                return material.GetFloat("_Cutoff");
+            if (material.HasProperty("_texCutoff")) // stock ground scatter (Terrain/PQS/Aerial Cutout)
+                return material.GetFloat("_texCutoff");
+
+            // Diagnostics: the properties of cutout shaders without _Cutoff, once each
+            Shader shader = material.shader;
+            if (shader != null && loggedShaders.Add(shader))
+            {
+                var names = new List<string>();
+                for (int i = 0; i < shader.GetPropertyCount(); i++)
+                    names.Add($"{shader.GetPropertyName(i)} ({shader.GetPropertyType(i)})");
+                Debug.Log($"[KSPRaytracing] Alpha cut shader {shader.name} has no _Cutoff, using {DefaultCutoff}. Properties: {string.Join(", ", names)}");
+            }
+            return DefaultCutoff;
+        }
+
+        // The renderer's material set (one entry per submesh), registered once per combination of materials; -1 when
+        // none of its materials is alpha cut
+        static int GetMaterialSet(Renderer renderer, Mesh mesh)
+        {
+            Material[] materials = renderer.sharedMaterials;
+            int subMeshCount = mesh.subMeshCount;
+
+            bool anyAlpha = false;
+            keyBuilder.Length = 0;
+            for (int i = 0; i < subMeshCount; i++)
+            {
+                Material material = i < materials.Length ? materials[i] : null;
+                bool alpha = IsAlphaCut(material);
+                anyAlpha |= alpha;
+                keyBuilder.Append(alpha ? material.GetInstanceID() : 0).Append(',');
+            }
+            if (!anyAlpha) return -1;
+
+            string key = keyBuilder.ToString();
+            if (!materialSets.TryGetValue(key, out MaterialSetEntry set))
+            {
+                set = new MaterialSetEntry { id = nextMeshId++ };
+                var entries = new MaterialEntry[subMeshCount];
+                for (int i = 0; i < subMeshCount; i++)
+                {
+                    Material material = i < materials.Length ? materials[i] : null;
+                    if (!IsAlphaCut(material))
+                    {
+                        entries[i] = new MaterialEntry { textureId = -1 };
+                        continue;
+                    }
+
+                    Vector2 scale = material.GetTextureScale("_MainTex"), offset = material.GetTextureOffset("_MainTex");
+                    TextureEntry texture = GetTexture(material.GetTexture("_MainTex"));
+                    set.textures.Add(texture);
+                    entries[i] = new MaterialEntry
+                    {
+                        textureId = texture.id,
+                        cutoff = GetCutoff(material),
+                        scaleX = scale.x, scaleY = scale.y, offsetX = offset.x, offsetY = offset.y,
+                    };
+                }
+
+                NativePlugin.RegisterMaterialSet(set.id, entries);
+                materialSets[key] = set;
+            }
+
+            // The textures stay registered as long as a set using them does (the plugin treats a set whose texture is
+            // gone as opaque)
+            set.lastUsedTime = Time.unscaledTime;
+            foreach (TextureEntry texture in set.textures)
+                texture.lastUsedTime = Time.unscaledTime;
+            return set.id;
+        }
+
+        static TextureEntry GetTexture(Texture texture)
+        {
+            int key = texture.GetInstanceID();
+            if (!textures.TryGetValue(key, out TextureEntry entry))
+            {
+                entry = new TextureEntry { texture = texture, id = nextMeshId++ };
+                NativePlugin.RegisterTexture(entry.id, texture.GetNativeTexturePtr());
+                textures[key] = entry;
+            }
+
+            entry.lastUsedTime = Time.unscaledTime;
+            return entry;
         }
 
         static void ProcessSkinned(SkinnedMeshRenderer renderer, int layerMask, float terrainDistance)
@@ -528,15 +687,17 @@ namespace KSPRaytracing
 
         // The registered mesh, registering it (again, with a new id, when it was rebuilt in place) if needed.
         // Null if it can't be used, or isn't on the GPU yet (retried at the next scan).
-        static MeshEntry GetMeshEntry(Mesh mesh, ref int registered)
+        static MeshEntry GetMeshEntry(Mesh mesh, bool alphaData, ref int registered)
         {
             int key = mesh.GetInstanceID();
 
             if (meshes.TryGetValue(key, out MeshEntry entry))
             {
-                if (entry.signature.Matches(mesh))
+                // Registered again with its UVs when a renderer with alpha cut materials uses it
+                if (entry.signature.Matches(mesh) && (entry.alphaData || !alphaData))
                     return entry;
 
+                alphaData |= entry.alphaData;
                 NativePlugin.ReleaseMesh(entry.id);
                 meshes.Remove(key);
             }
@@ -544,7 +705,7 @@ namespace KSPRaytracing
             if (unsupportedMeshes.Contains(key))
                 return null;
 
-            entry = Register(mesh, key);
+            entry = Register(mesh, key, alphaData);
             if (entry != null)
             {
                 meshes[key] = entry;
@@ -553,7 +714,7 @@ namespace KSPRaytracing
             return entry;
         }
 
-        static MeshEntry Register(Mesh mesh, int key)
+        static MeshEntry Register(Mesh mesh, int key, bool alphaData)
         {
             VertexAttributeDescriptor[] attributes = mesh.GetVertexAttributes();
             int positionIndex = Array.FindIndex(attributes, a => a.attribute == VertexAttribute.Position);
@@ -600,11 +761,32 @@ namespace KSPRaytracing
                 submeshes[i * 3 + 2] = (int)mesh.GetBaseVertex(i);
             }
 
+            // UV0 for alpha testing: its stream's buffer, stride and offset
+            IntPtr uvBuffer = IntPtr.Zero;
+            int uvStride = 0, uvOffset = -1, uvFormat = UvNone;
+            int uvIndex = alphaData ? Array.FindIndex(attributes, a => a.attribute == VertexAttribute.TexCoord0) : -1;
+            if (uvIndex >= 0 && attributes[uvIndex].dimension >= 2 &&
+                (attributes[uvIndex].format == VertexAttributeFormat.Float32 || attributes[uvIndex].format == VertexAttributeFormat.Float16))
+            {
+                int uvStream = attributes[uvIndex].stream;
+                foreach (var attribute in attributes)
+                {
+                    if (attribute.stream != uvStream) continue;
+                    if (attribute.attribute == VertexAttribute.TexCoord0) uvOffset = uvStride;
+                    uvStride += FormatSize(attribute.format) * attribute.dimension;
+                }
+
+                uvBuffer = uvStream == stream ? vertexBuffer : mesh.GetNativeVertexBufferPtr(uvStream);
+                if (uvBuffer != IntPtr.Zero && uvOffset >= 0)
+                    uvFormat = attributes[uvIndex].format == VertexAttributeFormat.Float16 ? UvFloat16 : UvFloat32;
+            }
+
             int id = nextMeshId++;
             NativePlugin.RegisterMesh(id, vertexBuffer, indexBuffer, mesh.vertexCount, stride, positionOffset, positionFormat,
-                                      mesh.indexFormat == IndexFormat.UInt32, submeshes);
+                                      mesh.indexFormat == IndexFormat.UInt32, submeshes,
+                                      uvFormat != UvNone ? uvBuffer : IntPtr.Zero, uvStride, Math.Max(uvOffset, 0), uvFormat);
 
-            return new MeshEntry { mesh = mesh, id = id, signature = SceneSources.MeshSignature.From(mesh) };
+            return new MeshEntry { mesh = mesh, id = id, signature = SceneSources.MeshSignature.From(mesh), alphaData = uvFormat != UvNone };
         }
 
         static int FormatSize(VertexAttributeFormat format)

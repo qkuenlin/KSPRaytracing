@@ -4,6 +4,8 @@
 //   z = category mask of the hit instance (its InstanceID), or the instance index + 1 in the InstanceIds mode,
 //   w = TLAS instance index + 1 of the hit (0 on miss), for the pick tool.
 
+#include "AlphaTest.hlsli"
+
 RaytracingAccelerationStructure Scene : register(t1);
 RWTexture2D<float4> Output : register(u0);
 
@@ -44,9 +46,9 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMin = max(g_Constants.cameraPos.w, 0.01);
     ray.TMax = g_Constants.maxDistance;
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
-    query.Proceed();
+    PROCEED_WITH_ALPHA_TEST(query)
 
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -65,9 +67,9 @@ void main(uint3 id : SV_DispatchThreadID)
     shadowRay.TMin = 0.0;
     shadowRay.TMax = g_Constants.shadowMaxDistance;
 
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
     shadowQuery.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, shadowRay);
-    shadowQuery.Proceed();
+    PROCEED_WITH_ALPHA_TEST(shadowQuery)
     float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 
     float info = g_Constants.mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
