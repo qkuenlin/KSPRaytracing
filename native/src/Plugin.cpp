@@ -350,6 +350,11 @@ namespace
     size_t g_tlasCapacity = 0;
     uint64_t g_tlasGeneration = ~0ull;
     uint32_t g_tlasInstances = 0, g_tlasMissingBlas = 0, g_tlasBuilds = 0;
+
+    // Pick tool: index in the instance list C# sent of every TLAS instance, for the last TLAS build
+    std::vector<int32_t> g_tlasInputs, g_tlasInputsBuilding;
+    uint64_t g_tlasInputsGeneration = 0;
+    std::mutex g_tlasInputsMutex;
     uint64_t g_blasBytes = 0;
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1484,9 +1489,12 @@ namespace
         g_tlasGeneration = generation;
 
         g_instanceDescs.clear();
+        g_tlasInputsBuilding.clear();
         g_tlasMissingBlas = 0;
-        for (const InstanceData& instance : g_frameInstances)
+        for (size_t input = 0; input < g_frameInstances.size(); input++)
         {
+            const InstanceData& instance = g_frameInstances[input];
+
             static int badTransformWarnings = 0;
             if (!IsSane(instance.transform, 12, 1e7f))
             {
@@ -1521,6 +1529,13 @@ namespace
                 .setFlags(nvrhi::rt::InstanceFlags::TriangleCullDisable | nvrhi::rt::InstanceFlags::ForceOpaque)
                 .setBLAS(blas);
             g_instanceDescs.push_back(desc);
+            g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_tlasInputsMutex);
+            g_tlasInputs.swap(g_tlasInputsBuilding);
+            g_tlasInputsGeneration = generation;
         }
 
         if (!g_tlas || g_instanceDescs.size() > g_tlasCapacity)
@@ -2222,6 +2237,16 @@ KSPRT_EXPORT bool KSPRT_GetStats(NativeStats* stats, int size)
     std::lock_guard<std::mutex> lock(g_statsMutex);
     *stats = g_stats;
     return true;
+}
+
+// Pick tool: the index in C#'s instance list (KSPRT_SetInstances call number *generation) of a TLAS instance of the
+// last TLAS build, -1 if unknown
+KSPRT_EXPORT int KSPRT_GetTlasInput(int tlasIndex, int64_t* generation)
+{
+    std::lock_guard<std::mutex> lock(g_tlasInputsMutex);
+    if (generation) *generation = static_cast<int64_t>(g_tlasInputsGeneration);
+    if (tlasIndex < 0 || tlasIndex >= static_cast<int>(g_tlasInputs.size())) return -1;
+    return g_tlasInputs[tlasIndex];
 }
 
 // For CommandBuffer.IssuePluginEventAndData: runs on Unity's render thread

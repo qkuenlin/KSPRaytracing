@@ -103,6 +103,9 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetInstancesFn([In] NativeScene.Instance[] instances, int count);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate int GetTlasInputFn(int tlasIndex, out long generation);
+
         static InitializeFn initialize;
         static GetStatusFn getStatus;
         static ShutdownFn shutdown;
@@ -117,6 +120,7 @@ namespace KSPRaytracing
         static RegisterMeshFn registerMesh;
         static ReleaseMeshFn releaseMesh;
         static SetInstancesFn setInstances;
+        static GetTlasInputFn getTlasInput;
         static RegisterSkinnedMeshFn registerSkinnedMesh;
         static CreateSkinnedInstanceFn createSkinnedInstance;
         static SetSkinnedPoseFn setSkinnedPose;
@@ -169,6 +173,7 @@ namespace KSPRaytracing
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             releaseMesh = GetExport<ReleaseMeshFn>(module, "KSPRT_ReleaseMesh");
             setInstances = GetExport<SetInstancesFn>(module, "KSPRT_SetInstances");
+            getTlasInput = GetExport<GetTlasInputFn>(module, "KSPRT_GetTlasInput");
             registerSkinnedMesh = GetExport<RegisterSkinnedMeshFn>(module, "KSPRT_RegisterSkinnedMesh");
             createSkinnedInstance = GetExport<CreateSkinnedInstanceFn>(module, "KSPRT_CreateSkinnedInstance");
             setSkinnedPose = GetExport<SetSkinnedPoseFn>(module, "KSPRT_SetSkinnedPose");
@@ -179,7 +184,7 @@ namespace KSPRaytracing
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
-                     registerMesh != null && releaseMesh != null && setInstances != null && setDebugView != null && setDebugParams != null &&
+                     registerMesh != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
@@ -340,9 +345,21 @@ namespace KSPRaytracing
             if (Initialized) setSkinnedPose(id, matrices, boneCount);
         }
 
+        // Number of SetInstances calls, the plugin's instance list generation
+        public static long InstancesGeneration { get; private set; }
+
         public static void SetInstances(NativeScene.Instance[] instances, int count)
         {
-            if (Initialized) setInstances(instances, count);
+            if (!Initialized) return;
+            setInstances(instances, count);
+            InstancesGeneration++;
+        }
+
+        // Pick tool: index in the instance list of a TLAS instance, and that list's generation
+        public static int GetTlasInput(int tlasIndex, out long generation)
+        {
+            generation = -1;
+            return Initialized ? getTlasInput(tlasIndex, out generation) : -1;
         }
 
         // Last complete frame: GPU time per stage, scene sizes, memory

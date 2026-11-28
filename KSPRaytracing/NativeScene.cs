@@ -95,6 +95,11 @@ namespace KSPRaytracing
         static readonly List<int> meshRemove = new List<int>();
 
         static Instance[] instances = new Instance[1024];
+
+        // Pick tool: the sources of the instance lists of the last frames, by generation
+        const int PickHistory = 8;
+        static readonly List<Source>[] historySources = new List<Source>[PickHistory];
+        static readonly long[] historyGenerations = new long[PickHistory];
         static int users, lastUpdateFrame = -1, lastScanFrame = -1000, lastLogFrame = -1000, scanCount, nextMeshId = 1;
         static readonly System.Diagnostics.Stopwatch stopwatch = new System.Diagnostics.Stopwatch();
 
@@ -168,6 +173,10 @@ namespace KSPRaytracing
             if (scanning && ContinueScan(layerMask, terrainDistance))
                 scanning = false;
 
+            int slot = (int)((NativePlugin.InstancesGeneration + 1) % PickHistory);
+            var frameSources = historySources[slot] ?? (historySources[slot] = new List<Source>());
+            frameSources.Clear();
+
             int count = 0;
             foreach (var source in sources.Values)
             {
@@ -189,10 +198,42 @@ namespace KSPRaytracing
                     meshId = source.skinned != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
                 };
+                frameSources.Add(source);
             }
 
             NativePlugin.SetInstances(instances, count);
+            historyGenerations[slot] = NativePlugin.InstancesGeneration;
             LastUpdateMs = updateStopwatch.Elapsed.TotalMilliseconds;
+        }
+
+        // Pick tool: what the instance at this index of that generation's list is
+        public static string DescribeInstance(long generation, int index)
+        {
+            int slot = (int)(generation % PickHistory);
+            if (generation < 0 || historyGenerations[slot] != generation || historySources[slot] == null || index < 0 || index >= historySources[slot].Count)
+                return "instance list no longer known, pick again";
+
+            Source source = historySources[slot][index];
+            Renderer renderer = source.renderer;
+            if (renderer == null) return "renderer destroyed since";
+
+            var path = new List<string>();
+            for (Transform t = renderer.transform; t != null && path.Count < 8; t = t.parent)
+                path.Insert(0, t.name);
+
+            Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
+            Part part = renderer.GetComponentInParent<Part>();
+            string origin = source.isInternal ? "IVA" : SceneSources.IsTerrain(renderer) ? "terrain" :
+                part != null ? $"part {part.partInfo?.name} of {part.vessel?.vesselName}" : "scenery";
+
+            var materials = new List<string>();
+            foreach (var material in renderer.sharedMaterials)
+                materials.Add(material == null ? "null" : $"{material.name} ({(material.shader != null ? material.shader.name : "no shader")}, queue {material.renderQueue})");
+
+            return $"{string.Join("/", path)}\n" +
+                   $"layer {renderer.gameObject.layer}, {origin}, {(source.skinned != null ? "skinned, " : "")}shadows {renderer.shadowCastingMode}\n" +
+                   $"mesh {(mesh != null ? $"{mesh.name} ({mesh.vertexCount} vertices{(mesh.isReadable ? "" : ", not readable")})" : "none")}, size {renderer.bounds.size}\n" +
+                   $"materials: {string.Join(", ", materials)}";
         }
 
         static bool TryGetTransform(Source source, out Matrix4x4 transform)

@@ -28,6 +28,7 @@ namespace KSPRaytracing
         NativePlugin.Stats statsSum;
         string statsText = "", statsDetails = "";
         bool showStats = true;
+        GUIStyle crosshairStyle;
 
         void Start()
         {
@@ -237,6 +238,10 @@ namespace KSPRaytracing
 
             if (showWindow)
                 windowRect = GUILayout.Window(windowId, windowRect, DrawWindow, $"KSPRaytracing {Assembly.GetExecutingAssembly().GetName().Version}");
+
+            // Pick tool crosshair
+            if (showWindow && RaytracedShadows.WorldDebugView && RaytracedShadows.NativeMode)
+                GUI.Label(new Rect(Screen.width / 2 - 10, Screen.height / 2 - 12, 20, 24), "+", crosshairStyle ?? (crosshairStyle = new GUIStyle(GUI.skin.label) { fontSize = 20 }));
         }
 
         void DrawWindow(int id)
@@ -319,6 +324,15 @@ namespace KSPRaytracing
 
                     if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
                         GUILayout.Label("Terrain: green, Parts: grey, Kerbals: orange,\nIVA: magenta, Scenery: blue, Other: yellow,\nSkinned: cyan");
+
+                    // Object at the crosshair (screen center), also logged
+                    if (RaytracedShadows.NativeMode)
+                    {
+                        if (GUILayout.Button("Pick center"))
+                            RaytracedShadows.PickRequested = true;
+                        if (RaytracedShadows.LastPick.Length > 0)
+                            GUILayout.Label(RaytracedShadows.LastPick, GUILayout.MaxWidth(400));
+                    }
                 }
 
                 if (GUILayout.Button("Reload shaders"))

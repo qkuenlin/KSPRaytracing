@@ -42,6 +42,10 @@ namespace KSPRaytracing
             }
         }
 
+        // Pick tool (native mode, world debug view): identifies the object at the screen center
+        public static bool PickRequested;
+        public static string LastPick = "";
+
         // Latest debug view recorded this frame, so cameras rendering afterwards (IVA InternalCamera) can display it again
         public static Material LatestDebugMaterial { get; private set; }
         public static int LatestDebugFrame { get; private set; } = -1;
@@ -328,6 +332,26 @@ namespace KSPRaytracing
                 NativePlugin.SetDebugParams(nativeView, false, 0, Vector4.zero, Vector4.zero, Matrix4x4.identity, Vector3.zero, 0f, 0f);
         }
 
+        static void OnPickReadback(AsyncGPUReadbackRequest request)
+        {
+            if (request.hasError)
+            {
+                LastPick = "Pick: readback failed";
+                return;
+            }
+
+            float hit = request.GetData<Vector4>()[0].w;
+            if (hit < 0.5f)
+            {
+                LastPick = "Pick: nothing at the center";
+                return;
+            }
+
+            int input = NativePlugin.GetTlasInput((int)hit - 1, out long generation);
+            LastPick = "Pick: " + (input < 0 ? "instance no longer known, pick again" : NativeScene.DescribeInstance(generation, input));
+            Debug.Log("[KSPRaytracing] " + LastPick.Replace("\n", " | "));
+        }
+
         void OnPostRender()
         {
             // Other cameras (scaled space, IVA, reflection probes) keep their regular shadows
@@ -393,6 +417,13 @@ namespace KSPRaytracing
             debugMaterial.SetVector(RTShadowLightDirProperty, lightDir);
 
             debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, debugMaterial, 0);
+
+            // The debug texture's w is the TLAS instance index + 1 of the hit (native backend)
+            if (PickRequested && NativeMode)
+            {
+                PickRequested = false;
+                debugCommandBuffer.RequestAsyncReadback(debugTexture, 0, width / 2, 1, height / 2, 1, 0, 1, OnPickReadback);
+            }
 
             LatestDebugMaterial = debugMaterial;
             LatestDebugFrame = Time.frameCount;

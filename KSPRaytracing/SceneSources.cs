@@ -98,15 +98,19 @@ namespace KSPRaytracing
 
             if (!isInternal && (layerMask & (1 << layer)) == 0) return false;
 
+            // Screen-space helpers (EVE's raymarched cloud quad) have NaN bounds: never real geometry
+            Bounds bounds = renderer.bounds;
+            if (!IsFinite(bounds.center) || !IsFinite(bounds.extents)) return false;
+
             float minPixelSize = RaytracingScene.MinPixelSize;
 
             if (info.isTerrain)
             {
                 // Only terrain quads that can matter for rays of the configured length
-                if (renderer.bounds.SqrDistance(scanCameraPos) > terrainDistance * terrainDistance) return false;
+                if (bounds.SqrDistance(scanCameraPos) > terrainDistance * terrainDistance) return false;
             }
             else if (minPixelSize > 0f && !isInternal &&
-                     ProjectedPixelSize(renderer.bounds) < (alreadyIncluded ? 0.5f * minPixelSize : minPixelSize))
+                     ProjectedPixelSize(bounds) < (alreadyIncluded ? 0.5f * minPixelSize : minPixelSize))
             {
                 return false;
             }
@@ -153,6 +157,10 @@ namespace KSPRaytracing
                 if (shaderName == "Deferred/DummyForwardShader" || shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask"))
                     return false;
 
+                // Stock ground scatter (grass cards): alpha cut, solid rectangles without alpha testing in the rays
+                if (shaderName == "Terrain/PQS/Aerial Cutout")
+                    return false;
+
                 // Transparent effects that also opt out of shadows (glows, plumes, decals...)
                 if (renderer.shadowCastingMode == ShadowCastingMode.Off && material.renderQueue >= (int)RenderQueue.Transparent)
                     return false;
@@ -160,6 +168,9 @@ namespace KSPRaytracing
 
             return true;
         }
+
+        static bool IsFinite(Vector3 v) => !float.IsNaN(v.x) && !float.IsNaN(v.y) && !float.IsNaN(v.z) &&
+                                           !float.IsInfinity(v.x) && !float.IsInfinity(v.y) && !float.IsInfinity(v.z);
 
         public static bool IsInternalSpaceObject(Renderer renderer)
         {

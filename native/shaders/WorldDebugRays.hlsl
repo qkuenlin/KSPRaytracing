@@ -1,7 +1,8 @@
 // Debug view of the native ray tracing world: primary rays from the camera into the scene's TLAS. Writes the texture
 // KSPRaytracing/WorldDebug.shader displays (same as DebugRayGen in RaytracedShadows.raytrace for the Unity backend):
 //   x = hit distance (-1 on miss), y = sun visibility at the hit point,
-//   z = category mask of the hit instance (its InstanceID), or the instance index + 1 in the InstanceIds mode.
+//   z = category mask of the hit instance (its InstanceID), or the instance index + 1 in the InstanceIds mode,
+//   w = TLAS instance index + 1 of the hit (0 on miss), for the pick tool.
 
 RaytracingAccelerationStructure Scene : register(t1);
 RWTexture2D<float4> Output : register(u0);
@@ -70,5 +71,5 @@ void main(uint3 id : SV_DispatchThreadID)
     float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 
     float info = g_Constants.mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
-    Output[id.xy] = float4(t, visibility, info, 0.0);
+    Output[id.xy] = float4(t, visibility, info, (float)(instance + 1));
 }
