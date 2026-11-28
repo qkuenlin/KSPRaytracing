@@ -10,9 +10,16 @@ namespace KSPRaytracing
     // (SceneSources), without its proxies and workarounds: each mesh is registered once with the plugin, which reads it
     // back from Unity's own GPU buffers (non-readable meshes included) and builds its BLAS, and the instance list
     // (transform, mesh, mask) is sent every frame for the TLAS. Renderers that die are simply left out of the next list.
-    // Skinned meshes aren't supported yet (M4).
+    //
+    // Skinned meshes (kerbals, flags, launch clamp hoses): Unity 2019.4 doesn't expose its skinned vertex buffers, so the
+    // plugin skins them itself. Each skinned mesh is registered once (bind pose, bone weights, indices, from the CPU copy),
+    // each skinned renderer gets its own posed copy and BLAS in the plugin, and only its bone matrices are sent every
+    // frame (GPU skinning + BLAS refit). Blend shapes and cloth are ignored.
     public static class NativeScene
     {
+        // Changes are picked up at the next scan
+        public static bool IncludeSkinned = true;
+
         // Keep in sync with InstanceData in Plugin.cpp
         [StructLayout(LayoutKind.Sequential)]
         public struct Instance
@@ -33,12 +40,28 @@ namespace KSPRaytracing
             public int lastUsedScan;
         }
 
+        class SkinnedEntry
+        {
+            public Mesh mesh;
+            public int id;
+            public SceneSources.MeshSignature signature;
+            public int lastUsedScan;
+            public Matrix4x4[] bindposes;
+        }
+
         class Source
         {
             public Renderer renderer;
             public MeshEntry entry;
             public bool isInternal;
             public uint mask;
+
+            // Skinned renderers: their own instance id in the plugin (used as the instance's mesh id) and pose
+            public SkinnedMeshRenderer skinned;
+            public SkinnedEntry skin;
+            public Transform[] bones;
+            public int skinnedId = -1;
+            public float[] pose;
         }
 
         const int ScanInterval = 30;      // frames between scans of the scene for new/changed objects
@@ -47,6 +70,8 @@ namespace KSPRaytracing
 
         static readonly Dictionary<Renderer, Source> sources = new Dictionary<Renderer, Source>();
         static readonly Dictionary<int, MeshEntry> meshes = new Dictionary<int, MeshEntry>(); // by Mesh instance id
+        static readonly Dictionary<int, SkinnedEntry> skinnedMeshes = new Dictionary<int, SkinnedEntry>();
+        static readonly List<int> indexScratch = new List<int>();
         static readonly HashSet<int> unsupportedMeshes = new HashSet<int>();
         static readonly HashSet<Renderer> scanKeep = new HashSet<Renderer>();
         static readonly List<Renderer> scanRemove = new List<Renderer>();
@@ -69,8 +94,13 @@ namespace KSPRaytracing
         {
             foreach (var entry in meshes.Values)
                 NativePlugin.ReleaseMesh(entry.id);
+            foreach (var entry in skinnedMeshes.Values)
+                NativePlugin.ReleaseMesh(entry.id);
+            foreach (var source in sources.Values)
+                if (source.skinnedId >= 0) NativePlugin.ReleaseMesh(source.skinnedId);
 
             meshes.Clear();
+            skinnedMeshes.Clear();
             sources.Clear();
             unsupportedMeshes.Clear();
             NativePlugin.SetInstances(instances, 0);
@@ -94,6 +124,9 @@ namespace KSPRaytracing
                 if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
                 if (!TryGetTransform(source, out Matrix4x4 m)) continue;
 
+                if (source.skinned != null)
+                    SendPose(source);
+
                 if (count == instances.Length)
                     Array.Resize(ref instances, count * 2);
 
@@ -102,7 +135,7 @@ namespace KSPRaytracing
                     m00 = m.m00, m01 = m.m01, m02 = m.m02, m03 = m.m03,
                     m10 = m.m10, m11 = m.m11, m12 = m.m12, m13 = m.m13,
                     m20 = m.m20, m21 = m.m21, m22 = m.m22, m23 = m.m23,
-                    meshId = source.entry.id,
+                    meshId = source.skinned != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
                 };
             }
@@ -112,9 +145,13 @@ namespace KSPRaytracing
 
         static bool TryGetTransform(Source source, out Matrix4x4 transform)
         {
+            // Skinned poses are computed in the renderer's space without scale (see SendPose)
+            bool skinned = source.skinned != null;
+
             if (!source.isInternal)
             {
-                transform = source.renderer.localToWorldMatrix;
+                Transform rendererTransform = source.renderer.transform;
+                transform = skinned ? Matrix4x4.TRS(rendererTransform.position, rendererTransform.rotation, Vector3.one) : source.renderer.localToWorldMatrix;
                 return true;
             }
 
@@ -126,8 +163,31 @@ namespace KSPRaytracing
             }
 
             Transform t = source.renderer.transform;
-            transform = Matrix4x4.TRS(InternalSpace.InternalToWorld(t.position), InternalSpace.InternalToWorld(t.rotation), t.lossyScale);
+            transform = Matrix4x4.TRS(InternalSpace.InternalToWorld(t.position), InternalSpace.InternalToWorld(t.rotation), skinned ? Vector3.one : t.lossyScale);
             return true;
+        }
+
+        // Bone matrices from the bind pose to the renderer's space without scale:
+        // rendererSpace * bone.localToWorld * bindpose (missing bones collapse their vertices)
+        static void SendPose(Source source)
+        {
+            Transform t = source.renderer.transform;
+            Matrix4x4 space = Matrix4x4.TRS(t.position, t.rotation, Vector3.one).inverse;
+
+            Transform[] bones = source.bones;
+            Matrix4x4[] bindposes = source.skin.bindposes;
+            float[] pose = source.pose;
+
+            for (int b = 0; b < bones.Length; b++)
+            {
+                Matrix4x4 m = bones[b] != null ? space * bones[b].localToWorldMatrix * bindposes[b] : Matrix4x4.zero;
+                int o = b * 12;
+                pose[o] = m.m00; pose[o + 1] = m.m01; pose[o + 2] = m.m02; pose[o + 3] = m.m03;
+                pose[o + 4] = m.m10; pose[o + 5] = m.m11; pose[o + 6] = m.m12; pose[o + 7] = m.m13;
+                pose[o + 8] = m.m20; pose[o + 9] = m.m21; pose[o + 10] = m.m22; pose[o + 11] = m.m23;
+            }
+
+            NativePlugin.SetSkinnedPose(source.skinnedId, pose, bones.Length);
         }
 
         static void Scan(int layerMask, float terrainDistance, Camera camera)
@@ -167,11 +227,17 @@ namespace KSPRaytracing
                 scanKeep.Add(renderer);
             }
 
+            if (IncludeSkinned)
+                ScanSkinned(layerMask, terrainDistance, ref registered);
+
             scanRemove.Clear();
             foreach (var renderer in sources.Keys)
                 if (!scanKeep.Contains(renderer)) scanRemove.Add(renderer);
             foreach (var renderer in scanRemove)
+            {
+                if (sources[renderer].skinnedId >= 0) NativePlugin.ReleaseMesh(sources[renderer].skinnedId);
                 sources.Remove(renderer);
+            }
 
             // Meshes destroyed, or without instances for a while
             meshRemove.Clear();
@@ -183,14 +249,132 @@ namespace KSPRaytracing
                 meshes.Remove(key);
             }
 
+            meshRemove.Clear();
+            foreach (var kv in skinnedMeshes)
+                if (kv.Value.mesh == null || scanCount - kv.Value.lastUsedScan >= UnusedMeshScans) meshRemove.Add(kv.Key);
+            foreach (int key in meshRemove)
+            {
+                NativePlugin.ReleaseMesh(skinnedMeshes[key].id);
+                skinnedMeshes.Remove(key);
+            }
+
             SceneSources.PruneSourceInfos();
 
             if (Time.frameCount - lastLogFrame >= LogInterval)
             {
                 lastLogFrame = Time.frameCount;
-                Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {meshes.Count} meshes ({registered} new, " +
+                Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {meshes.Count} meshes + {skinnedMeshes.Count} skinned ({registered} new, " +
                           $"{meshRemove.Count} released, {unsupportedMeshes.Count} unsupported), scan {stopwatch.Elapsed.TotalMilliseconds:F1} ms");
             }
+        }
+
+        static void ScanSkinned(int layerMask, float terrainDistance, ref int registered)
+        {
+            foreach (var renderer in UnityEngine.Object.FindObjectsOfType<SkinnedMeshRenderer>())
+            {
+                bool known = sources.TryGetValue(renderer, out Source source);
+                if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) continue;
+
+                SkinnedEntry skin = GetSkinnedEntry(renderer.sharedMesh, ref registered);
+                if (skin == null) continue;
+                skin.lastUsedScan = scanCount;
+
+                Transform[] bones = renderer.bones;
+                if (bones == null || bones.Length == 0 || bones.Length != skin.bindposes.Length) continue;
+
+                // New mesh (swapped, rebuilt) or bone count: new instance in the plugin
+                if (known && (source.skin != skin || source.bones.Length != bones.Length))
+                {
+                    NativePlugin.ReleaseMesh(source.skinnedId);
+                    sources.Remove(renderer);
+                    known = false;
+                }
+
+                if (!known)
+                {
+                    bool isInternal = SceneSources.IsInternalSpaceObject(renderer);
+                    source = new Source
+                    {
+                        renderer = renderer,
+                        skinned = renderer,
+                        skin = skin,
+                        isInternal = isInternal,
+                        mask = SceneSources.CategoryMask(isInternal, false, true, renderer.gameObject.layer),
+                        skinnedId = nextMeshId++,
+                        pose = new float[bones.Length * 12],
+                    };
+                    NativePlugin.CreateSkinnedInstance(source.skinnedId, skin.id, bones.Length);
+                    sources[renderer] = source;
+                }
+
+                source.bones = bones;
+                scanKeep.Add(renderer);
+            }
+        }
+
+        // Skinned meshes are registered from their CPU copy (SceneSources only accepts readable ones)
+        static SkinnedEntry GetSkinnedEntry(Mesh mesh, ref int registered)
+        {
+            int key = mesh.GetInstanceID();
+
+            if (skinnedMeshes.TryGetValue(key, out SkinnedEntry entry))
+            {
+                if (entry.signature.Matches(mesh))
+                    return entry;
+
+                NativePlugin.ReleaseMesh(entry.id);
+                skinnedMeshes.Remove(key);
+            }
+
+            if (unsupportedMeshes.Contains(key))
+                return null;
+
+            Vector3[] vertices = mesh.vertices;
+            BoneWeight[] weights = mesh.boneWeights;
+            Matrix4x4[] bindposes = mesh.bindposes;
+
+            if (weights.Length != vertices.Length || bindposes.Length == 0)
+            {
+                if (unsupportedMeshes.Add(key))
+                    Debug.Log($"[KSPRaytracing] Native scene: skinned mesh {mesh.name} has no usable bones ({weights.Length} weights, {bindposes.Length} bindposes)");
+                return null;
+            }
+
+            var positions = new float[vertices.Length * 3];
+            var boneIndices = new int[vertices.Length * 4];
+            var boneWeights = new float[vertices.Length * 4];
+            for (int v = 0; v < vertices.Length; v++)
+            {
+                positions[v * 3] = vertices[v].x;
+                positions[v * 3 + 1] = vertices[v].y;
+                positions[v * 3 + 2] = vertices[v].z;
+
+                BoneWeight w = weights[v];
+                boneIndices[v * 4] = w.boneIndex0; boneWeights[v * 4] = w.weight0;
+                boneIndices[v * 4 + 1] = w.boneIndex1; boneWeights[v * 4 + 1] = w.weight1;
+                boneIndices[v * 4 + 2] = w.boneIndex2; boneWeights[v * 4 + 2] = w.weight2;
+                boneIndices[v * 4 + 3] = w.boneIndex3; boneWeights[v * 4 + 3] = w.weight3;
+            }
+
+            var indices = new List<int>();
+            for (int i = 0; i < mesh.subMeshCount; i++)
+            {
+                mesh.GetIndices(indexScratch, i, true);
+                indices.AddRange(indexScratch);
+            }
+
+            entry = new SkinnedEntry
+            {
+                mesh = mesh,
+                id = nextMeshId++,
+                signature = SceneSources.MeshSignature.From(mesh),
+                bindposes = bindposes,
+            };
+
+            NativePlugin.RegisterSkinnedMesh(entry.id, positions, boneIndices, boneWeights, vertices.Length, indices.ToArray());
+            skinnedMeshes[key] = entry;
+            registered++;
+            return entry;
         }
 
         // The registered mesh, registering it (again, with a new id, when it was rebuilt in place) if needed.

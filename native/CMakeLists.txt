@@ -28,7 +28,7 @@ message(STATUS "dxc: ${DXC}")
 
 set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADER_HEADERS)
-foreach(SHADER TestPattern ShadowRays WorldDebugRays)
+foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning)
     set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"

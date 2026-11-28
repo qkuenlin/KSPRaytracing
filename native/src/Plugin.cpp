@@ -34,6 +34,7 @@
 #include "TestPattern.h" // g_TestPatternCS
 #include "ShadowRays.h"  // g_ShadowRaysCS
 #include "WorldDebugRays.h" // g_WorldDebugRaysCS
+#include "Skinning.h"   // g_SkinningCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -239,14 +240,68 @@ namespace
         uint32_t mask;
     };
 
+    // M4 skinned meshes: bind pose, bone weights and indices once per mesh (from C#, CPU data), one posed vertex
+    // buffer and BLAS per renderer, skinned on the GPU and refit every frame from the bone matrices C# sends
+    struct SkinnedMeshData
+    {
+        int id = 0;
+        std::vector<float> positions;     // float3 per vertex
+        std::vector<uint32_t> boneIndices; // 4 per vertex
+        std::vector<float> boneWeights;    // 4 per vertex
+        std::vector<uint32_t> indices;     // absolute (base vertex applied), all submeshes
+        uint32_t vertexCount = 0;
+    };
+
+    struct SkinnedMesh
+    {
+        nvrhi::BufferHandle bindPositions, boneIndices, boneWeights, indices;
+        uint32_t vertexCount = 0, indexCount = 0;
+    };
+
+    struct SkinnedInstanceRequest
+    {
+        int id, meshId, boneCount;
+    };
+
+    struct SkinnedInstance
+    {
+        int meshId = 0;
+        uint32_t boneCount = 0;
+        nvrhi::BufferHandle bones, posed;
+        nvrhi::BindingSetHandle bindings;
+        nvrhi::rt::AccelStructHandle blas;
+        uint32_t refits = 0;
+        bool built = false;
+    };
+
+    struct SkinningConstants
+    {
+        uint32_t vertexCount;
+        uint32_t boneCount;
+        uint32_t padding[2];
+    };
+
+    constexpr uint32_t SkinnedRebuildInterval = 60; // refits between full rebuilds, refits degrade the BVH quality
+
     // Set from C# (main thread)
     std::mutex g_sceneMutex;
+    std::vector<SkinnedMeshData> g_skinnedMeshRequests;
+    std::vector<SkinnedInstanceRequest> g_skinnedInstanceRequests;
+    std::unordered_map<int, std::vector<float>> g_poses; // latest bone matrices (3x4 each) per skinned instance
     std::vector<MeshRequest> g_meshRequests;
     std::vector<int> g_meshReleases;
     std::vector<InstanceData> g_instances;
     uint64_t g_instancesGeneration = 0;
 
     // Render thread only
+    std::vector<SkinnedMeshData> g_pendingSkinnedMeshes;
+    std::vector<SkinnedInstanceRequest> g_pendingSkinnedInstances;
+    std::unordered_map<int, SkinnedMesh> g_skinnedMeshes;
+    std::unordered_map<int, SkinnedInstance> g_skinnedInstances;
+    std::unordered_map<int, std::vector<float>> g_framePoses;
+    nvrhi::ShaderHandle g_skinningShader;
+    nvrhi::BindingLayoutHandle g_skinningLayout;
+    nvrhi::ComputePipelineHandle g_skinningPipeline;
     std::vector<MeshReadback> g_readbacks;
     struct NativeMesh { nvrhi::rt::AccelStructHandle blas; uint64_t geometryBytes = 0; };
     std::unordered_map<int, NativeMesh> g_meshes;
@@ -398,8 +453,16 @@ namespace
             g_meshRequests.clear();
             g_meshReleases.clear();
             g_instances.clear();
+            g_skinnedMeshRequests.clear();
+            g_skinnedInstanceRequests.clear();
+            g_poses.clear();
         }
 
+        g_pendingSkinnedMeshes.clear();
+        g_pendingSkinnedInstances.clear();
+        g_skinnedMeshes.clear();
+        g_skinnedInstances.clear();
+        g_framePoses.clear();
         g_readbacks.clear();
         g_meshes.clear();
         g_frameInstances.clear();
@@ -438,6 +501,9 @@ namespace
         g_debugPipeline = nullptr;
         g_debugLayout = nullptr;
         g_debugShader = nullptr;
+        g_skinningPipeline = nullptr;
+        g_skinningLayout = nullptr;
+        g_skinningShader = nullptr;
         g_shadowLayout = nullptr;
         g_shadowShader = nullptr;
         g_testPipeline = nullptr;
@@ -514,7 +580,27 @@ namespace
             .setComputeShader(g_debugShader)
             .addBindingLayout(g_debugLayout));
 
-        return g_debugShader && g_debugLayout && g_debugPipeline;
+        if (!g_debugShader || !g_debugLayout || !g_debugPipeline)
+            return false;
+
+        g_skinningShader = g_device->createShader(
+            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("Skinning"),
+            g_SkinningCS, sizeof(g_SkinningCS));
+
+        g_skinningLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(SkinningConstants))));
+
+        g_skinningPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_skinningShader)
+            .addBindingLayout(g_skinningLayout));
+
+        return g_skinningShader && g_skinningLayout && g_skinningPipeline;
     }
 
     // Typed format of a Unity texture's format group, for the shared copy (CopyResource needs the same group)
@@ -886,10 +972,38 @@ namespace
             std::lock_guard<std::mutex> lock(g_sceneMutex);
             requests.swap(g_meshRequests);
             releases.swap(g_meshReleases);
+
+            for (auto& mesh : g_skinnedMeshRequests) g_pendingSkinnedMeshes.push_back(std::move(mesh));
+            g_skinnedMeshRequests.clear();
+            for (auto& instance : g_skinnedInstanceRequests) g_pendingSkinnedInstances.push_back(instance);
+            g_skinnedInstanceRequests.clear();
+
+            for (int id : releases)
+                g_poses.erase(id);
         }
 
         for (int id : releases)
         {
+            g_skinnedMeshes.erase(id);
+            g_skinnedInstances.erase(id);
+            g_framePoses.erase(id);
+            for (size_t i = 0; i < g_pendingSkinnedMeshes.size(); i++)
+            {
+                if (g_pendingSkinnedMeshes[i].id == id)
+                {
+                    g_pendingSkinnedMeshes.erase(g_pendingSkinnedMeshes.begin() + i);
+                    break;
+                }
+            }
+            for (size_t i = 0; i < g_pendingSkinnedInstances.size(); i++)
+            {
+                if (g_pendingSkinnedInstances[i].id == id)
+                {
+                    g_pendingSkinnedInstances.erase(g_pendingSkinnedInstances.begin() + i);
+                    break;
+                }
+            }
+
             auto mesh = g_meshes.find(id);
             if (mesh != g_meshes.end())
             {
@@ -973,6 +1087,145 @@ namespace
         }
     }
 
+    nvrhi::BufferHandle CreateStructuredBuffer(uint64_t bytes, uint32_t stride, bool uav, bool buildInput, nvrhi::ResourceStates state, const char* name)
+    {
+        return g_device->createBuffer(nvrhi::BufferDesc()
+            .setByteSize(bytes)
+            .setStructStride(stride)
+            .setCanHaveUAVs(uav)
+            .setIsAccelStructBuildInput(buildInput)
+            .setInitialState(state)
+            .setKeepInitialState(true)
+            .setDebugName(name));
+    }
+
+    // Skinned meshes and instances created from C#'s requests, then every instance with a new pose skinned and its
+    // BLAS refit (rebuilt the first time and every SkinnedRebuildInterval refits)
+    void UpdateSkinned()
+    {
+        for (const SkinnedMeshData& data : g_pendingSkinnedMeshes)
+        {
+            SkinnedMesh mesh;
+            mesh.vertexCount = data.vertexCount;
+            mesh.indexCount = static_cast<uint32_t>(data.indices.size());
+
+            mesh.bindPositions = CreateStructuredBuffer(data.positions.size() * 4, 12, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bind positions");
+            mesh.boneIndices = CreateStructuredBuffer(data.boneIndices.size() * 4, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bone indices");
+            mesh.boneWeights = CreateStructuredBuffer(data.boneWeights.size() * 4, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bone weights");
+            mesh.indices = CreateStructuredBuffer(data.indices.size() * 4, 4, false, true, nvrhi::ResourceStates::AccelStructBuildInput, "skinned indices");
+            if (!mesh.bindPositions || !mesh.boneIndices || !mesh.boneWeights || !mesh.indices) continue;
+
+            g_commandList->writeBuffer(mesh.bindPositions, data.positions.data(), data.positions.size() * 4);
+            g_commandList->writeBuffer(mesh.boneIndices, data.boneIndices.data(), data.boneIndices.size() * 4);
+            g_commandList->writeBuffer(mesh.boneWeights, data.boneWeights.data(), data.boneWeights.size() * 4);
+            g_commandList->writeBuffer(mesh.indices, data.indices.data(), data.indices.size() * 4);
+
+            g_skinnedMeshes[data.id] = mesh;
+        }
+        g_pendingSkinnedMeshes.clear();
+
+        for (size_t i = 0; i < g_pendingSkinnedInstances.size();)
+        {
+            const SkinnedInstanceRequest request = g_pendingSkinnedInstances[i];
+            auto mesh = g_skinnedMeshes.find(request.meshId);
+            if (mesh == g_skinnedMeshes.end() || request.boneCount <= 0)
+            {
+                Log("scene: skinned instance " + std::to_string(request.id) + " without its mesh " + std::to_string(request.meshId));
+                g_pendingSkinnedInstances.erase(g_pendingSkinnedInstances.begin() + i);
+                continue;
+            }
+
+            SkinnedInstance instance;
+            instance.meshId = request.meshId;
+            instance.boneCount = static_cast<uint32_t>(request.boneCount);
+            instance.bones = CreateStructuredBuffer(static_cast<uint64_t>(request.boneCount) * 48, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bones");
+            instance.posed = CreateStructuredBuffer(static_cast<uint64_t>(mesh->second.vertexCount) * 12, 12, true, true, nvrhi::ResourceStates::UnorderedAccess, "skinned posed vertices");
+
+            if (instance.bones && instance.posed)
+            {
+                instance.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, mesh->second.bindPositions))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, mesh->second.boneIndices))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, mesh->second.boneWeights))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, instance.bones))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, instance.posed))
+                    .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(SkinningConstants))),
+                    g_skinningLayout);
+
+                nvrhi::rt::GeometryTriangles triangles;
+                triangles.setIndexBuffer(mesh->second.indices)
+                    .setIndexFormat(nvrhi::Format::R32_UINT)
+                    .setIndexCount(mesh->second.indexCount)
+                    .setVertexBuffer(instance.posed)
+                    .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
+                    .setVertexStride(12)
+                    .setVertexCount(mesh->second.vertexCount);
+
+                nvrhi::rt::AccelStructDesc desc;
+                desc.setDebugName("skinned " + std::to_string(request.id));
+                desc.setBuildFlags(nvrhi::rt::AccelStructBuildFlags::AllowUpdate | nvrhi::rt::AccelStructBuildFlags::PreferFastBuild);
+                desc.addBottomLevelGeometry(nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque));
+                instance.blas = g_device->createAccelStruct(desc);
+            }
+
+            if (instance.bindings && instance.blas)
+                g_skinnedInstances[request.id] = instance;
+
+            g_pendingSkinnedInstances.erase(g_pendingSkinnedInstances.begin() + i);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_sceneMutex);
+            for (auto& pose : g_poses)
+                g_framePoses[pose.first].swap(pose.second);
+            g_poses.clear();
+        }
+
+        for (auto& pose : g_framePoses)
+        {
+            auto found = g_skinnedInstances.find(pose.first);
+            if (found == g_skinnedInstances.end()) continue;
+
+            SkinnedInstance& instance = found->second;
+            auto meshFound = g_skinnedMeshes.find(instance.meshId);
+            if (meshFound == g_skinnedMeshes.end() || pose.second.size() != static_cast<size_t>(instance.boneCount) * 12) continue;
+            const SkinnedMesh& mesh = meshFound->second;
+
+            // 3x4 matrices as rows of float4: same layout
+            g_commandList->writeBuffer(instance.bones, pose.second.data(), pose.second.size() * 4);
+
+            SkinningConstants constants = { mesh.vertexCount, instance.boneCount, { 0, 0 } };
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_skinningPipeline).addBindingSet(instance.bindings));
+            g_commandList->setPushConstants(&constants, sizeof(constants));
+            g_commandList->dispatch((mesh.vertexCount + 63) / 64);
+
+            nvrhi::rt::GeometryTriangles triangles;
+            triangles.setIndexBuffer(mesh.indices)
+                .setIndexFormat(nvrhi::Format::R32_UINT)
+                .setIndexCount(mesh.indexCount)
+                .setVertexBuffer(instance.posed)
+                .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
+                .setVertexStride(12)
+                .setVertexCount(mesh.vertexCount);
+            nvrhi::rt::GeometryDesc geometry = nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque);
+
+            auto flags = nvrhi::rt::AccelStructBuildFlags::AllowUpdate | nvrhi::rt::AccelStructBuildFlags::PreferFastBuild;
+            if (instance.built && instance.refits < SkinnedRebuildInterval)
+            {
+                flags = flags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate;
+                instance.refits++;
+            }
+            else
+            {
+                instance.refits = 0;
+            }
+
+            g_commandList->buildBottomLevelAccelStruct(instance.blas, &geometry, 1, flags);
+            instance.built = true;
+        }
+        g_framePoses.clear();
+    }
+
     // D3D12 side: BLAS builds for the meshes read back, then the TLAS from the latest instance list
     void BuildScene(const std::vector<MeshGeometry>& ready)
     {
@@ -1026,6 +1279,8 @@ namespace
             g_blasBytes += vertexBytes + indexBytes;
         }
 
+        UpdateSkinned();
+
         uint64_t generation;
         {
             std::lock_guard<std::mutex> lock(g_sceneMutex);
@@ -1043,10 +1298,22 @@ namespace
         g_tlasMissingBlas = 0;
         for (const InstanceData& instance : g_frameInstances)
         {
-            auto blas = g_meshes.find(instance.meshId);
-            if (blas == g_meshes.end())
+            nvrhi::rt::IAccelStruct* blas = nullptr;
+            auto mesh = g_meshes.find(instance.meshId);
+            if (mesh != g_meshes.end())
             {
-                g_tlasMissingBlas++; // still being read back
+                blas = mesh->second.blas;
+            }
+            else
+            {
+                auto skinned = g_skinnedInstances.find(instance.meshId);
+                if (skinned != g_skinnedInstances.end() && skinned->second.built)
+                    blas = skinned->second.blas;
+            }
+
+            if (!blas)
+            {
+                g_tlasMissingBlas++; // still being read back, or no pose yet
                 continue;
             }
 
@@ -1055,7 +1322,7 @@ namespace
                 .setInstanceMask(instance.mask & 0xFF)
                 .setInstanceID(instance.mask & 0xFFFFFF) // category, read back by the world debug view
                 .setFlags(nvrhi::rt::InstanceFlags::TriangleCullDisable | nvrhi::rt::InstanceFlags::ForceOpaque)
-                .setBLAS(blas->second.blas);
+                .setBLAS(blas);
             g_instanceDescs.push_back(desc);
         }
 
@@ -1078,6 +1345,7 @@ namespace
         if (g_tlasBuilds++ % 600 == 0)
             Log("scene: " + std::to_string(g_tlasInstances) + " instances, " + std::to_string(g_tlasMissingBlas) + " waiting for their mesh, " +
                 std::to_string(g_meshes.size()) + " meshes (" + std::to_string(g_blasBytes / (1024 * 1024)) + " MB of geometry), " +
+                std::to_string(g_skinnedInstances.size()) + " skinned, " +
                 std::to_string(g_readbacks.size()) + " being read back");
     }
 
@@ -1503,6 +1771,54 @@ KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuff
 
     std::lock_guard<std::mutex> lock(g_sceneMutex);
     g_meshRequests.push_back(std::move(request));
+}
+
+// Registers a skinned mesh (main thread): bind pose positions (float3 per vertex), 4 bone indices and weights per
+// vertex, and its triangle indices (all submeshes, base vertex applied). Copied.
+KSPRT_EXPORT void KSPRT_RegisterSkinnedMesh(int id, const float* positions, const int* boneIndices, const float* boneWeights, int vertexCount,
+                                            const int* indices, int indexCount)
+{
+    if (!positions || !boneIndices || !boneWeights || !indices || vertexCount <= 0 || indexCount < 3) return;
+
+    SkinnedMeshData data;
+    data.id = id;
+    data.vertexCount = static_cast<uint32_t>(vertexCount);
+    data.positions.assign(positions, positions + vertexCount * 3);
+    data.boneIndices.assign(boneIndices, boneIndices + vertexCount * 4);
+    data.boneWeights.assign(boneWeights, boneWeights + vertexCount * 4);
+
+    // Whole triangles with valid indices only: the BLAS build reads vertices at these indices
+    int triangles = indexCount / 3;
+    data.indices.reserve(static_cast<size_t>(triangles) * 3);
+    for (int t = 0; t < triangles; t++)
+    {
+        const int* triangle = indices + t * 3;
+        if (triangle[0] < 0 || triangle[1] < 0 || triangle[2] < 0 || triangle[0] >= vertexCount || triangle[1] >= vertexCount || triangle[2] >= vertexCount)
+            continue;
+        data.indices.insert(data.indices.end(), { static_cast<uint32_t>(triangle[0]), static_cast<uint32_t>(triangle[1]), static_cast<uint32_t>(triangle[2]) });
+    }
+    if (data.indices.empty()) return;
+
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_skinnedMeshRequests.push_back(std::move(data));
+}
+
+// A skinned renderer (main thread): its own posed copy of a skinned mesh, used by instances with this id once it has
+// a pose. Released with KSPRT_ReleaseMesh.
+KSPRT_EXPORT void KSPRT_CreateSkinnedInstance(int id, int meshId, int boneCount)
+{
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_skinnedInstanceRequests.push_back({ id, meshId, boneCount });
+}
+
+// Current bone matrices of a skinned instance (main thread, every frame): boneCount 3x4 row major matrices, bind pose
+// to the renderer's space without scale
+KSPRT_EXPORT void KSPRT_SetSkinnedPose(int id, const float* matrices, int boneCount)
+{
+    if (!matrices || boneCount <= 0) return;
+
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_poses[id].assign(matrices, matrices + boneCount * 12);
 }
 
 KSPRT_EXPORT void KSPRT_ReleaseMesh(int id)

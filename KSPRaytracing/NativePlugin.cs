@@ -66,6 +66,16 @@ namespace KSPRaytracing
         delegate void ReleaseMeshFn(int id);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void RegisterSkinnedMeshFn(int id, [In] float[] positions, [In] int[] boneIndices, [In] float[] boneWeights, int vertexCount,
+                                            [In] int[] indices, int indexCount);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void CreateSkinnedInstanceFn(int id, int meshId, int boneCount);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetSkinnedPoseFn(int id, [In] float[] matrices, int boneCount);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetDebugViewFn(int view, IntPtr outputTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -87,6 +97,9 @@ namespace KSPRaytracing
         static RegisterMeshFn registerMesh;
         static ReleaseMeshFn releaseMesh;
         static SetInstancesFn setInstances;
+        static RegisterSkinnedMeshFn registerSkinnedMesh;
+        static CreateSkinnedInstanceFn createSkinnedInstance;
+        static SetSkinnedPoseFn setSkinnedPose;
         static SetDebugViewFn setDebugView;
         static SetDebugParamsFn setDebugParams;
         static readonly float[] debugProjection = new float[4], debugCameraPos = new float[4], debugCameraToWorld = new float[9];
@@ -134,6 +147,9 @@ namespace KSPRaytracing
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             releaseMesh = GetExport<ReleaseMeshFn>(module, "KSPRT_ReleaseMesh");
             setInstances = GetExport<SetInstancesFn>(module, "KSPRT_SetInstances");
+            registerSkinnedMesh = GetExport<RegisterSkinnedMeshFn>(module, "KSPRT_RegisterSkinnedMesh");
+            createSkinnedInstance = GetExport<CreateSkinnedInstanceFn>(module, "KSPRT_CreateSkinnedInstance");
+            setSkinnedPose = GetExport<SetSkinnedPoseFn>(module, "KSPRT_SetSkinnedPose");
             setDebugView = GetExport<SetDebugViewFn>(module, "KSPRT_SetDebugView");
             setDebugParams = GetExport<SetDebugParamsFn>(module, "KSPRT_SetDebugParams");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
@@ -142,6 +158,7 @@ namespace KSPRaytracing
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && setDebugLayer != null && setShadowView != null && setShadowParams != null &&
                      registerMesh != null && releaseMesh != null && setInstances != null && setDebugView != null && setDebugParams != null &&
+                     registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
             if (Loaded)
@@ -284,6 +301,21 @@ namespace KSPRaytracing
         public static void ReleaseMesh(int id)
         {
             if (Initialized) releaseMesh(id);
+        }
+
+        public static void RegisterSkinnedMesh(int id, float[] positions, int[] boneIndices, float[] boneWeights, int vertexCount, int[] indices)
+        {
+            if (Initialized) registerSkinnedMesh(id, positions, boneIndices, boneWeights, vertexCount, indices, indices.Length);
+        }
+
+        public static void CreateSkinnedInstance(int id, int meshId, int boneCount)
+        {
+            if (Initialized) createSkinnedInstance(id, meshId, boneCount);
+        }
+
+        public static void SetSkinnedPose(int id, float[] matrices, int boneCount)
+        {
+            if (Initialized) setSkinnedPose(id, matrices, boneCount);
         }
 
         public static void SetInstances(NativeScene.Instance[] instances, int count)

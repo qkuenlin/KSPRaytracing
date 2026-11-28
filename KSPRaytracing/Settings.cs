@@ -23,6 +23,9 @@ namespace KSPRaytracing
         // D3D11 native plugin: D3D12 debug layer messages in KSP.log (slow, needs the Windows "Graphics Tools" feature)
         [Persistent] public bool nativeDebugLayer = true;
 
+        // D3D11 native plugin: skinned meshes (kerbals, flags, launch clamp hoses), skinned on the GPU every frame
+        [Persistent] public bool nativeIncludeSkinned = true;
+
         [Persistent] public KeyCode guiModifierKey1 = KeyCode.LeftControl;
         [Persistent] public KeyCode guiModifierKey2 = KeyCode.LeftAlt;
         [Persistent] public KeyCode guiKey = KeyCode.R;

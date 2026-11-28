@@ -30,6 +30,7 @@ namespace KSPRaytracing
             RaytracingScene.MinPixelSize = settings.minPixelSize;
             RaytracingScene.IncludeInternals = settings.includeIVA;
             RaytracingScene.IncludeSkinned = settings.includeSkinned;
+            NativeScene.IncludeSkinned = settings.nativeIncludeSkinned;
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
 
@@ -190,8 +191,12 @@ namespace KSPRaytracing
                 if (GUILayout.Button(RaytracedShadows.ShowRawMask ? "Raw RT shadow mask: on" : "Raw RT shadow mask: off"))
                     RaytracedShadows.ShowRawMask = !RaytracedShadows.ShowRawMask;
 
-                // Unity DXR backend only (the native one has no skinned meshes yet)
-                if (!RaytracedShadows.NativeMode)
+                if (RaytracedShadows.NativeMode)
+                {
+                    if (GUILayout.Button(NativeScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
+                        NativeScene.IncludeSkinned = !NativeScene.IncludeSkinned;
+                }
+                else
                 {
                     if (GUILayout.Button(RaytracingScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
                         RaytracingScene.IncludeSkinned = !RaytracingScene.IncludeSkinned;
