@@ -425,6 +425,55 @@ namespace
     nvrhi::ComputePipelineHandle g_skinningPipeline;
     std::vector<MeshReadback> g_readbacks;
 
+    // ----------------------------------------------------------------------------------------------------------------
+    // Parallax Continued scatter groups (see NativeScene.Parallax.cs): a per quad buffer of Parallax's PositionData,
+    // read back once into instance matrices relative to the quad, expanded at every TLAS build with the quad's transform
+
+    // Keep in sync with Parallax's PositionData (32 bytes)
+    struct ParallaxPositionData
+    {
+        float localPos[3];
+        float localScale[3];
+        float rotation; // degrees, about the up axis
+        uint32_t index; // first index of the quad triangle the instance stands on
+    };
+
+    struct ScatterGroupRequest
+    {
+        int id = 0, count = 0, stride = 0, meshId = 0, materialSet = -1;
+        ComPtr<ID3D11Buffer> buffer;
+        float scale = 1.0f;
+        float normal[3] = { 0, 1, 0 };   // planet normal in the quad's rotated space, unless aligned to the terrain
+        std::vector<float> vertices;    // quad mesh, for scatters aligned to the terrain
+        std::vector<int> triangles;
+    };
+
+    struct ScatterReadback
+    {
+        ScatterGroupRequest request;
+        ComPtr<ID3D11Buffer> staging;
+    };
+
+    struct ScatterGroup
+    {
+        int meshId = 0, materialSet = -1;
+        std::vector<float> locals; // 3x4 row major per instance, quad relative
+        std::vector<float> scales; // largest axis scale per instance, for the size filter
+    };
+
+    // Scatter instances smaller than this (mesh diameter times their scale, meters) are left out: Parallax's grass and
+    // flowers are millions of instances (a TLAS of them needed 2.4 GB of build scratch memory)
+    std::atomic<float> g_scatterMinSize { 1.0f };
+
+    // Hard limit of the TLAS, whatever the scatters add: keeps its memory and build scratch bounded
+    constexpr size_t MaxTlasInstances = 262144;
+    uint32_t g_tlasDroppedInstances = 0;
+
+    std::vector<ScatterGroupRequest> g_scatterRequests; // g_sceneMutex
+    std::vector<ScatterReadback> g_scatterReadbacks;
+    std::unordered_map<int, ScatterGroup> g_scatterGroups;
+    uint32_t g_tlasScatterInstances = 0;
+
     // Alpha testing state (render thread unless noted)
     std::vector<TextureRequest> g_textureRequests;                                // g_sceneMutex
     std::vector<std::pair<int, std::vector<MaterialEntry>>> g_materialSetRequests; // g_sceneMutex
@@ -514,6 +563,7 @@ namespace
     {
         nvrhi::rt::AccelStructHandle blas;
         uint64_t geometryBytes = 0, blasBytes = 0;
+        float radius = 0.0f; // largest vertex distance from the mesh origin, for the scatter size filter
 
         // Alpha testing data: its slice of the UV pool (3 UVs per triangle, count 0 without), and the BLAS geometries' ranges
         uint32_t uvOffset = 0, uvCount = 0;
@@ -748,7 +798,11 @@ namespace
             g_poses.clear();
             g_textureRequests.clear();
             g_materialSetRequests.clear();
+            g_scatterRequests.clear();
         }
+
+        g_scatterReadbacks.clear();
+        g_scatterGroups.clear();
 
         g_textureReadbacks.clear();
         g_textures.clear();
@@ -1492,6 +1546,145 @@ namespace
         }
     }
 
+    // Parallax's transform of one instance (see Evaluate and GetTRSMatrix in its TerrainScatters.compute), relative to
+    // the quad without its scale: T(scale * localPos) * R(up -> normal) * Ry(rotation) * S(localScale)
+    bool ScatterLocalMatrix(const ScatterGroupRequest& request, const ParallaxPositionData& data, float* out)
+    {
+        if (!IsSane(data.localPos, 3, 1e6f) || !IsSane(data.localScale, 3, 1e4f) || !std::isfinite(data.rotation))
+            return false;
+
+        float n[3] = { request.normal[0], request.normal[1], request.normal[2] };
+        if (!request.triangles.empty())
+        {
+            // Aligned to the terrain: the normal of the quad triangle it stands on
+            size_t index = data.index;
+            if (index + 2 < request.triangles.size())
+            {
+                const float* v[3];
+                bool valid = true;
+                for (int k = 0; k < 3; k++)
+                {
+                    int vertex = request.triangles[index + k];
+                    if (vertex < 0 || static_cast<size_t>(vertex) * 3 + 2 >= request.vertices.size()) { valid = false; break; }
+                    v[k] = &request.vertices[static_cast<size_t>(vertex) * 3];
+                }
+                if (valid)
+                {
+                    float a[3] = { v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2] };
+                    float b[3] = { v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2] };
+                    float c[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+                    float length = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+                    if (length > 1e-12f) { n[0] = c[0] / length; n[1] = c[1] / length; n[2] = c[2] / length; }
+                }
+            }
+        }
+
+        // R1: rotation taking up (0, 1, 0) to n
+        float r1[3][3];
+        float c = n[1];
+        if (1.0f + c > 1e-6f)
+        {
+            float vx = n[2], vy = 0.0f, vz = -n[0]; // up x n
+            float k[3][3] = { { 0, -vz, vy }, { vz, 0, -vx }, { -vy, vx, 0 } };
+            float f = 1.0f / (1.0f + c);
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                {
+                    float k2 = k[i][0] * k[0][j] + k[i][1] * k[1][j] + k[i][2] * k[2][j];
+                    r1[i][j] = (i == j ? 1.0f : 0.0f) + k[i][j] + k2 * f;
+                }
+        }
+        else
+        {
+            // Upside down: half turn about x
+            float a[3] = { 1, 0, 0 };
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    r1[i][j] = 2.0f * a[i] * a[j] - (i == j ? 1.0f : 0.0f);
+        }
+
+        float theta = data.rotation * 0.01745329251f;
+        float cs = std::cos(theta), sn = std::sin(theta);
+        float ry[3][3] = { { cs, 0, sn }, { 0, 1, 0 }, { -sn, 0, cs } };
+
+        for (int i = 0; i < 3; i++)
+        {
+            for (int j = 0; j < 3; j++)
+                out[i * 4 + j] = (r1[i][0] * ry[0][j] + r1[i][1] * ry[1][j] + r1[i][2] * ry[2][j]) * data.localScale[j];
+            out[i * 4 + 3] = request.scale * data.localPos[i];
+        }
+        return true;
+    }
+
+    void StartScatterReadback(ScatterGroupRequest& request)
+    {
+        D3D11_BUFFER_DESC desc = {};
+        request.buffer->GetDesc(&desc);
+
+        UINT bytes = static_cast<UINT>(std::min<uint64_t>(static_cast<uint64_t>(request.count) * request.stride, desc.ByteWidth));
+        if (request.stride != sizeof(ParallaxPositionData) || bytes < sizeof(ParallaxPositionData))
+        {
+            Log("scene: scatter group " + std::to_string(request.id) + " has an unexpected layout (stride " + std::to_string(request.stride) + "), not used");
+            return;
+        }
+
+        D3D11_BUFFER_DESC stagingDesc = {};
+        stagingDesc.ByteWidth = bytes;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        ComPtr<ID3D11Buffer> staging;
+        if (FAILED(g_d3d11Device->CreateBuffer(&stagingDesc, nullptr, &staging)))
+            return;
+
+        D3D11_BOX box = { 0, 0, 0, bytes, 1, 1 };
+        g_d3d11Context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, request.buffer.Get(), 0, &box);
+
+        request.count = static_cast<int>(bytes / request.stride);
+        request.buffer.Reset();
+        g_scatterReadbacks.push_back({ std::move(request), staging });
+    }
+
+    void UpdateScatterReadbacks()
+    {
+        for (size_t i = 0; i < g_scatterReadbacks.size();)
+        {
+            ScatterReadback& readback = g_scatterReadbacks[i];
+
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            HRESULT hr = g_d3d11Context->Map(readback.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { i++; continue; }
+
+            if (SUCCEEDED(hr))
+            {
+                const ScatterGroupRequest& request = readback.request;
+                ScatterGroup group;
+                group.meshId = request.meshId;
+                group.materialSet = request.materialSet;
+                group.locals.reserve(static_cast<size_t>(request.count) * 12);
+
+                const auto* data = static_cast<const ParallaxPositionData*>(mapped.pData);
+                float local[12];
+                for (int k = 0; k < request.count; k++)
+                {
+                    if (!ScatterLocalMatrix(request, data[k], local)) continue;
+                    group.locals.insert(group.locals.end(), local, local + 12);
+                    group.scales.push_back(std::max({ std::fabs(data[k].localScale[0]), std::fabs(data[k].localScale[1]), std::fabs(data[k].localScale[2]) }));
+                }
+
+                g_d3d11Context->Unmap(readback.staging.Get(), 0);
+                g_scatterGroups[request.id] = std::move(group);
+                g_forceTlasRebuild = true;
+            }
+            else
+            {
+                Log("scene: scatter group " + std::to_string(readback.request.id) + " readback failed " + Hex(hr));
+            }
+
+            g_scatterReadbacks.erase(g_scatterReadbacks.begin() + i);
+        }
+    }
+
     void ReleaseMeshAlphaData(NativeMesh& mesh)
     {
         RetireRange(g_uvPool, mesh.uvOffset, mesh.uvCount);
@@ -1512,11 +1705,13 @@ namespace
         std::vector<MeshRequest> requests;
         std::vector<int> releases;
         std::vector<TextureRequest> textureRequests;
+        std::vector<ScatterGroupRequest> scatterRequests;
         {
             std::lock_guard<std::mutex> lock(g_sceneMutex);
             requests.swap(g_meshRequests);
             releases.swap(g_meshReleases);
             textureRequests.swap(g_textureRequests);
+            scatterRequests.swap(g_scatterRequests);
 
             for (auto& set : g_materialSetRequests)
                 g_materialSets[set.first] = std::move(set.second);
@@ -1613,6 +1808,25 @@ namespace
 
             if (g_materialSets.erase(id) > 0)
                 InvalidateGeometryInfos();
+
+            if (g_scatterGroups.erase(id) > 0)
+                g_forceTlasRebuild = true;
+            for (size_t i = 0; i < g_scatterReadbacks.size(); i++)
+            {
+                if (g_scatterReadbacks[i].request.id == id)
+                {
+                    g_scatterReadbacks.erase(g_scatterReadbacks.begin() + i);
+                    break;
+                }
+            }
+            for (size_t i = 0; i < scatterRequests.size(); i++)
+            {
+                if (scatterRequests[i].id == id)
+                {
+                    scatterRequests.erase(scatterRequests.begin() + i);
+                    break;
+                }
+            }
             for (size_t i = 0; i < g_readbacks.size(); i++)
             {
                 if (g_readbacks[i].request.id == id)
@@ -1634,6 +1848,10 @@ namespace
         for (const TextureRequest& request : textureRequests)
             StartTextureReadback(request);
         UpdateTextureReadbacks(readyTextures);
+
+        for (ScatterGroupRequest& request : scatterRequests)
+            StartScatterReadback(request);
+        UpdateScatterReadbacks();
 
         for (MeshRequest& request : requests)
         {
@@ -2116,6 +2334,11 @@ namespace
             mesh.blas = blas;
             mesh.geometryBytes = vertexBytes + indexBytes;
             mesh.blasBytes = AccelStructBytes(blas);
+            for (size_t v = 0; v + 2 < geometry.positions.size(); v += 3)
+            {
+                const float* position = &geometry.positions[v];
+                mesh.radius = std::max(mesh.radius, std::sqrt(position[0] * position[0] + position[1] * position[1] + position[2] * position[2]));
+            }
             StoreAlphaData(geometry, mesh);
             g_blasBytes += vertexBytes + indexBytes;
             g_frameBlasBuilds++;
@@ -2144,9 +2367,65 @@ namespace
         g_instanceDescs.clear();
         g_tlasInputsBuilding.clear();
         g_tlasMissingBlas = 0;
+        g_tlasScatterInstances = 0;
+        g_tlasDroppedInstances = 0;
+        const float scatterMinSize = g_scatterMinSize.load();
         for (size_t input = 0; input < g_frameInstances.size(); input++)
         {
             const InstanceData& instance = g_frameInstances[input];
+
+            // Parallax scatter group: the quad's transform times each instance's quad relative matrix
+            auto scatter = g_scatterGroups.find(instance.meshId);
+            if (scatter != g_scatterGroups.end())
+            {
+                auto mesh = g_meshes.find(scatter->second.meshId);
+                if (mesh == g_meshes.end() || !IsSane(instance.transform, 12, 1e7f))
+                {
+                    g_tlasMissingBlas++;
+                    continue;
+                }
+
+                uint32_t geometryBase = 0;
+                bool alphaTested = scatter->second.materialSet >= 0 &&
+                                   GetGeometryBase(scatter->second.meshId, mesh->second, scatter->second.materialSet, geometryBase);
+
+                const float* g = instance.transform;
+                const std::vector<float>& locals = scatter->second.locals;
+                const std::vector<float>& scales = scatter->second.scales;
+                const float diameter = 2.0f * mesh->second.radius;
+                for (size_t k = 0; k + 12 <= locals.size(); k += 12)
+                {
+                    if (diameter * scales[k / 12] < scatterMinSize)
+                        continue;
+                    if (g_instanceDescs.size() >= MaxTlasInstances)
+                    {
+                        g_tlasDroppedInstances++;
+                        continue;
+                    }
+
+                    const float* l = &locals[k];
+                    float m[12];
+                    for (int i = 0; i < 3; i++)
+                    {
+                        for (int j = 0; j < 4; j++)
+                            m[i * 4 + j] = g[i * 4 + 0] * l[0 * 4 + j] + g[i * 4 + 1] * l[1 * 4 + j] + g[i * 4 + 2] * l[2 * 4 + j];
+                        m[i * 4 + 3] += g[i * 4 + 3];
+                    }
+
+                    nvrhi::rt::InstanceDesc desc;
+                    desc.setTransform(m)
+                        .setInstanceMask(instance.mask & 0xFF)
+                        .setInstanceID(instance.mask & 0xFFFFFF)
+                        .setInstanceContributionToHitGroupIndex(geometryBase)
+                        .setFlags(alphaTested ? nvrhi::rt::InstanceFlags::TriangleCullDisable
+                                              : nvrhi::rt::InstanceFlags::TriangleCullDisable | nvrhi::rt::InstanceFlags::ForceOpaque)
+                        .setBLAS(mesh->second.blas);
+                    g_instanceDescs.push_back(desc);
+                    g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
+                    g_tlasScatterInstances++;
+                }
+                continue;
+            }
 
             static int badTransformWarnings = 0;
             if (!IsSane(instance.transform, 12, 1e7f))
@@ -2199,6 +2478,19 @@ namespace
 
         UploadGeometryInfos();
 
+        // Other instances past the limit (scatters already stopped at it)
+        if (g_instanceDescs.size() > MaxTlasInstances)
+        {
+            g_tlasDroppedInstances += static_cast<uint32_t>(g_instanceDescs.size() - MaxTlasInstances);
+            g_instanceDescs.resize(MaxTlasInstances);
+            g_tlasInputsBuilding.resize(MaxTlasInstances);
+        }
+
+        static int droppedWarnings = 0;
+        if (g_tlasDroppedInstances > 0 && droppedWarnings++ % 600 == 0)
+            Log("scene: TLAS limited to " + std::to_string(MaxTlasInstances) + " instances, " + std::to_string(g_tlasDroppedInstances) +
+                " left out (raise parallaxMinScatterSize?)");
+
         if (!g_tlas || g_instanceDescs.size() > g_tlasCapacity)
         {
             size_t capacity = 1024;
@@ -2224,6 +2516,7 @@ namespace
                 std::to_string(g_meshes.size()) + " meshes (" + std::to_string(g_blasBytes / (1024 * 1024)) + " MB of geometry), " +
                 std::to_string(g_skinnedInstances.size()) + " skinned, " + std::to_string(g_retiredCount) + " retired, " +
                 std::to_string(g_textures.size()) + " alpha textures, " + std::to_string(g_geometryInfos.size()) + " alpha geometries, " +
+                std::to_string(g_scatterGroups.size()) + " scatter groups (" + std::to_string(g_tlasScatterInstances) + " instances), " +
                 std::to_string(g_readbacks.size()) + " being read back");
     }
 
@@ -2877,6 +3170,43 @@ KSPRT_EXPORT void KSPRT_SetSkinnedPose(int id, const float* matrices, int boneCo
 
     std::lock_guard<std::mutex> lock(g_sceneMutex);
     g_poses[id].assign(matrices, matrices + boneCount * 12);
+}
+
+// Parallax scatter instances smaller than this (mesh diameter times instance scale, meters) are left out
+KSPRT_EXPORT void KSPRT_SetScatterMinSize(float size)
+{
+    g_scatterMinSize.store(size);
+}
+
+// A Parallax scatter group (main thread): its per quad ComputeBuffer of PositionData (GetNativeBufferPtr), instance
+// count and stride, the mesh and material set its instances use, the quad's scale, and either the planet normal in the
+// quad's rotated space or the quad mesh (vertices, triangles) for scatters aligned to the terrain. Read back once.
+// Released with KSPRT_ReleaseMesh. Instances with this id as mesh id place the group with the quad's transform.
+KSPRT_EXPORT void KSPRT_RegisterScatterGroup(int id, void* buffer, int count, int stride, int meshId, int materialSet, float scale,
+                                             float normalX, float normalY, float normalZ, const float* vertices, int vertexCount,
+                                             const int* triangles, int indexCount)
+{
+    if (!buffer || count <= 0 || stride <= 0) return;
+
+    ScatterGroupRequest request;
+    request.id = id;
+    request.buffer = static_cast<ID3D11Buffer*>(buffer);
+    request.count = count;
+    request.stride = stride;
+    request.meshId = meshId;
+    request.materialSet = materialSet;
+    request.scale = scale;
+    request.normal[0] = normalX;
+    request.normal[1] = normalY;
+    request.normal[2] = normalZ;
+    if (vertices && vertexCount > 0 && triangles && indexCount >= 3)
+    {
+        request.vertices.assign(vertices, vertices + static_cast<size_t>(vertexCount) * 3);
+        request.triangles.assign(triangles, triangles + indexCount);
+    }
+
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_scatterRequests.push_back(std::move(request));
 }
 
 // A texture used by alpha cut materials (main thread): Unity's ID3D11Texture2D, read back once (a reduced mip) into the

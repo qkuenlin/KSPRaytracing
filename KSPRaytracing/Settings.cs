@@ -29,6 +29,15 @@ namespace KSPRaytracing
         // D3D11 native plugin: skinned BLASes refit every frame (false: fully rebuilt every frame, slower)
         [Persistent] public bool nativeSkinnedRefit = true;
 
+        // D3D11 native plugin: Parallax Continued scatter instances smaller than this (meters) are left out (grass)
+        [Persistent] public float parallaxMinScatterSize = 1f;
+
+        // D3D11 native plugin: Parallax Continued scatter types drawn closer than this (meters) are left out (ground clutter)
+        [Persistent] public float parallaxMinScatterRange = 1000f;
+
+        // D3D11 native plugin: Parallax Continued scatters farther than this from the camera are left out (meters)
+        [Persistent] public float parallaxMaxDistance = 7500f;
+
         [Persistent] public KeyCode guiModifierKey1 = KeyCode.LeftControl;
         [Persistent] public KeyCode guiModifierKey2 = KeyCode.LeftAlt;
         [Persistent] public KeyCode guiKey = KeyCode.R;

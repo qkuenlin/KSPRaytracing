@@ -15,7 +15,7 @@ namespace KSPRaytracing
     // plugin skins them itself. Each skinned mesh is registered once (bind pose, bone weights, indices, from the CPU copy),
     // each skinned renderer gets its own posed copy and BLAS in the plugin, and only its bone matrices are sent every
     // frame (GPU skinning + BLAS refit). Blend shapes and cloth are ignored.
-    public static class NativeScene
+    public static partial class NativeScene
     {
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
@@ -102,6 +102,7 @@ namespace KSPRaytracing
             public bool isInternal;
             public uint mask;
             public int materialSet = -1;
+            public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
 
             // Skinned renderers: their own instance id in the plugin (used as the instance's mesh id) and pose
             public SkinnedMeshRenderer skinned;
@@ -183,6 +184,7 @@ namespace KSPRaytracing
             foreach (var entry in materialSets.Values)
                 NativePlugin.ReleaseMesh(entry.id);
 
+            ReleaseParallax();
             meshes.Clear();
             skinnedMeshes.Clear();
             textures.Clear();
@@ -241,6 +243,8 @@ namespace KSPRaytracing
                 frameSources.Add(source);
             }
 
+            AddParallaxInstances(ref count, frameSources);
+
             NativePlugin.SetInstances(instances, count);
             historyGenerations[slot] = NativePlugin.InstancesGeneration;
             LastUpdateMs = updateStopwatch.Elapsed.TotalMilliseconds;
@@ -254,6 +258,7 @@ namespace KSPRaytracing
                 return "instance list no longer known, pick again";
 
             Source source = historySources[slot][index];
+            if (source.label != null) return source.label;
             Renderer renderer = source.renderer;
             if (renderer == null) return "renderer destroyed since";
 
@@ -338,6 +343,7 @@ namespace KSPRaytracing
             stopwatch.Restart();
             SceneSources.BeginScan(camera);
             SceneRenderers.Collect(scanCandidates, scanSkinnedCandidates, IncludeSkinned);
+            ScanParallax(camera);
             scanCandidate = scanSkinnedCandidate = 0;
             scanFindMs = stopwatch.Elapsed.TotalMilliseconds;
             scanning = true;
@@ -384,7 +390,7 @@ namespace KSPRaytracing
                 if (Time.frameCount - lastLogFrame >= LogInterval)
                 {
                     lastLogFrame = Time.frameCount;
-                    Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {meshes.Count} meshes + {skinnedMeshes.Count} skinned ({scanRegistered} new, " +
+                    Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {scatterGroups.Count} Parallax scatter groups, {meshes.Count} meshes + {skinnedMeshes.Count} skinned ({scanRegistered} new, " +
                               $"{scanReleased} released, {unsupportedMeshes.Count} unsupported), scan {scanMs:F1} ms over {scanFrames} frames " +
                               $"(collect {scanFindMs:F1} ms: {scanCandidates.Count + scanSkinnedCandidates.Count} candidates from {SceneRenderers.GroupCount} groups, " +
                               $"{SceneRenderers.SnapshotCount} in the scene snapshot, {SceneRenderers.TerrainCount} terrain quads; longest frame {maxScanFrameMs:F1} ms)");
@@ -480,15 +486,18 @@ namespace KSPRaytracing
             scanKeep.Add(renderer);
         }
 
-        // Alpha testing: a material in the alpha test render queue with a main texture. Not every cutout shader has a
+        // Alpha testing: a material in the alpha test render queue (or with an alpha test keyword) with a main texture. Not every cutout shader has a
         // _Cutoff property (stock ground scatter, Terrain/PQS/Aerial Cutout, has _texCutoff): the others use DefaultCutoff.
         const float DefaultCutoff = 0.5f;
         static readonly HashSet<Shader> loggedShaders = new HashSet<Shader>();
 
+        // Also by keyword: Parallax's scatter materials enable ALPHA_CUTOFF but stay in the opaque queue
         static bool IsAlphaCut(Material material)
         {
-            return material != null && material.renderQueue >= 2400 && material.renderQueue < 3000 &&
-                   material.HasProperty("_MainTex") && material.GetTexture("_MainTex") is Texture2D;
+            if (material == null || material.renderQueue >= 3000) return false;
+
+            bool alphaTest = material.renderQueue >= 2400 || material.IsKeywordEnabled("ALPHA_CUTOFF") || material.IsKeywordEnabled("_ALPHATEST_ON");
+            return alphaTest && material.HasProperty("_MainTex") && material.GetTexture("_MainTex") is Texture2D;
         }
 
         static float GetCutoff(Material material)
@@ -512,9 +521,10 @@ namespace KSPRaytracing
 
         // The renderer's material set (one entry per submesh), registered once per combination of materials; -1 when
         // none of its materials is alpha cut
-        static int GetMaterialSet(Renderer renderer, Mesh mesh)
+        static int GetMaterialSet(Renderer renderer, Mesh mesh) => GetMaterialSet(renderer.sharedMaterials, mesh);
+
+        static int GetMaterialSet(Material[] materials, Mesh mesh)
         {
-            Material[] materials = renderer.sharedMaterials;
             int subMeshCount = mesh.subMeshCount;
 
             bool anyAlpha = false;

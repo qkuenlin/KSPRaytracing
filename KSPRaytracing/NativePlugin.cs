@@ -85,6 +85,14 @@ namespace KSPRaytracing
         delegate void RegisterTextureFn(int id, IntPtr texture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetScatterMinSizeFn(float size);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void RegisterScatterGroupFn(int id, IntPtr buffer, int count, int stride, int meshId, int materialSet, float scale,
+                                             float normalX, float normalY, float normalZ, [In] float[] vertices, int vertexCount,
+                                             [In] int[] triangles, int indexCount);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMaterialSetFn(int id, [In] NativeScene.MaterialEntry[] entries, int count);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -126,6 +134,8 @@ namespace KSPRaytracing
         static SetShadowParamsFn setShadowParams;
         static RegisterMeshFn registerMesh;
         static RegisterTextureFn registerTexture;
+        static RegisterScatterGroupFn registerScatterGroup;
+        static SetScatterMinSizeFn setScatterMinSize;
         static RegisterMaterialSetFn registerMaterialSet;
         static ReleaseMeshFn releaseMesh;
         static SetInstancesFn setInstances;
@@ -181,6 +191,8 @@ namespace KSPRaytracing
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
+            registerScatterGroup = GetExport<RegisterScatterGroupFn>(module, "KSPRT_RegisterScatterGroup");
+            setScatterMinSize = GetExport<SetScatterMinSizeFn>(module, "KSPRT_SetScatterMinSize");
             registerMaterialSet = GetExport<RegisterMaterialSetFn>(module, "KSPRT_RegisterMaterialSet");
             releaseMesh = GetExport<ReleaseMeshFn>(module, "KSPRT_ReleaseMesh");
             setInstances = GetExport<SetInstancesFn>(module, "KSPRT_SetInstances");
@@ -195,7 +207,7 @@ namespace KSPRaytracing
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
-                     registerMesh != null && registerTexture != null && registerMaterialSet != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
+                     registerMesh != null && registerTexture != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
@@ -339,6 +351,20 @@ namespace KSPRaytracing
         }
 
         // Alpha testing: a texture of alpha cut materials (read back once), and the materials of a renderer
+        // Parallax scatter group: its per quad instance buffer (PositionData), read back once, see NativeScene.Parallax
+        public static void RegisterScatterGroup(int id, IntPtr buffer, int count, int stride, int meshId, int materialSet, float scale,
+                                                Vector3 localNormal, float[] vertices, int[] triangles)
+        {
+            if (Initialized)
+                registerScatterGroup(id, buffer, count, stride, meshId, materialSet, scale, localNormal.x, localNormal.y, localNormal.z,
+                                     vertices, vertices != null ? vertices.Length / 3 : 0, triangles, triangles != null ? triangles.Length : 0);
+        }
+
+        public static void SetScatterMinSize(float size)
+        {
+            if (Loaded) setScatterMinSize(size);
+        }
+
         public static void RegisterTexture(int id, IntPtr texture)
         {
             if (Initialized) registerTexture(id, texture);

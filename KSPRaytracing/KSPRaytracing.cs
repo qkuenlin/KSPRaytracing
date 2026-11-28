@@ -41,6 +41,7 @@ namespace KSPRaytracing
             RaytracingScene.IncludeInternals = settings.includeIVA;
             RaytracingScene.IncludeSkinned = settings.includeSkinned;
             NativeScene.IncludeSkinned = settings.nativeIncludeSkinned;
+            NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
 
@@ -59,6 +60,9 @@ namespace KSPRaytracing
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
                 {
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
+                    NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
+                    NativeScene.ParallaxMinScatterRange = settings.parallaxMinScatterRange;
+                    NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
                     SceneManager.sceneLoaded += OnSceneLoadedNative;
                     GameEvents.OnCameraChange.Add(OnCameraChange);
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
