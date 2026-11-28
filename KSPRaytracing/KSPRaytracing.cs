@@ -20,6 +20,15 @@ namespace KSPRaytracing
         bool guiKeyWasPressed = false;
         Rect windowRect = new Rect(20, 50, 230, 150);
 
+        // Frame statistics shown in the debug window, averaged over StatsInterval seconds
+        const float StatsInterval = 0.5f;
+        float statsTime, statsFrameSum, statsWorst;
+        int statsFrames, statsNativeFrames;
+        double statsUpdateMsSum;
+        NativePlugin.Stats statsSum;
+        string statsText = "", statsDetails = "";
+        bool showStats = true;
+
         void Start()
         {
             DontDestroyOnLoad(this);
@@ -97,8 +106,71 @@ namespace KSPRaytracing
         void Update()
         {
             NativePlugin.DrainLog();
-            NativePlugin.SetTime(Time.time);
+            // Real time, not game time: also marks frames for the native GPU timer, which needs it to change every frame
+            NativePlugin.SetTime(Time.realtimeSinceStartup);
+
+            UpdateStats();
         }
+
+        void UpdateStats()
+        {
+            float frameMs = Time.unscaledDeltaTime * 1000f;
+            statsFrameSum += frameMs;
+            statsWorst = Mathf.Max(statsWorst, frameMs);
+            statsFrames++;
+            statsTime += Time.unscaledDeltaTime;
+
+            // Per frame values summed, averaged at the end of the interval; sizes are the latest
+            if (NativePlugin.GetStats(out NativePlugin.Stats stats))
+            {
+                statsSum.gpuTotalMs += stats.gpuTotalMs;
+                statsSum.gpuMeshBuildsMs += stats.gpuMeshBuildsMs;
+                statsSum.gpuSkinningMs += stats.gpuSkinningMs;
+                statsSum.gpuTlasMs += stats.gpuTlasMs;
+                statsSum.gpuShadowsMs += stats.gpuShadowsMs;
+                statsSum.gpuDebugMs += stats.gpuDebugMs;
+                statsSum.blasBuilds += stats.blasBuilds;
+                statsSum.refits += stats.refits;
+                statsSum.rebuilds += stats.rebuilds;
+                statsSum.posed += stats.posed;
+                statsUpdateMsSum += NativeScene.LastUpdateMs;
+                statsNativeFrames++;
+            }
+
+            if (statsTime < StatsInterval) return;
+
+            float average = statsFrameSum / statsFrames;
+            statsText = $"{1000f / average:F0} FPS, {average:F1} ms (worst {statsWorst:F1} ms)";
+            statsDetails = statsNativeFrames > 0 ? FormatNativeStats(stats, statsNativeFrames) : "";
+
+            statsTime = statsFrameSum = statsWorst = 0f;
+            statsFrames = statsNativeFrames = 0;
+            statsUpdateMsSum = 0;
+            statsSum = default(NativePlugin.Stats);
+        }
+
+        string FormatNativeStats(NativePlugin.Stats latest, int frames)
+        {
+            float n = frames;
+            var s = statsSum;
+
+            return
+                $"Native GPU: {s.gpuTotalMs / n:F2} ms\n" +
+                $"  shadow rays {s.gpuShadowsMs / n:F2}, TLAS {s.gpuTlasMs / n:F2}\n" +
+                $"  skinning + refit {s.gpuSkinningMs / n:F2} ({s.posed / n:F0} posed: {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds)\n" +
+                $"  mesh BLAS builds {s.gpuMeshBuildsMs / n:F2} ({s.blasBuilds / n:F1} per frame)" +
+                (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") + "\n" +
+                $"Scene: {latest.tlasInstances} instances in the TLAS" + (latest.missingInstances > 0 ? $" ({latest.missingInstances} waiting)" : "") + "\n" +
+                $"  {latest.staticMeshes} meshes, {latest.skinnedMeshes} skinned meshes for {latest.skinnedInstances} skinned renderers" +
+                (latest.pendingReadbacks > 0 ? $"\n  {latest.pendingReadbacks} meshes being read back" : "") + "\n" +
+                $"CPU: update {statsUpdateMsSum / n:F2} ms per frame ({NativeScene.SourceCount} renderers, {NativeScene.SkinnedSourceCount} skinned)\n" +
+                $"  scan {NativeScene.LastScanMs:F1} ms over {NativeScene.LastScanFrames} frames (find {NativeScene.LastScanFindMs:F1} ms, {NativeScene.LastScanRenderers} renderers)\n" +
+                $"GPU memory: {Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)}\n" +
+                $"  BLAS {Megabytes(latest.staticBlasBytes)}, geometry {Megabytes(latest.staticGeometryBytes)}, skinned {Megabytes(latest.skinnedBytes)}\n" +
+                $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}";
+        }
+
+        static string Megabytes(long bytes) => $"{bytes / (1024.0 * 1024.0):F1} MB";
 
         // D3D11 + native plugin: KSP uses a single local camera, "Camera 00" (and "Main Camera" in the editors)
         void OnSceneLoadedNative(Scene scene, LoadSceneMode mode)
@@ -167,6 +239,16 @@ namespace KSPRaytracing
 
         void DrawWindow(int id)
         {
+            GUILayout.Label(statsText);
+
+            if (statsDetails.Length > 0)
+            {
+                if (GUILayout.Button(showStats ? "Stats: shown" : "Stats: hidden"))
+                    showStats = !showStats;
+                if (showStats)
+                    GUILayout.Label(statsDetails);
+            }
+
             if (NativePlugin.Loaded)
             {
                 GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready" : "failed, see KSP.log"));

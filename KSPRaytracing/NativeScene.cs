@@ -20,6 +20,16 @@ namespace KSPRaytracing
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
 
+        // Stats for the debug window: CPU cost of the per-frame update (instances, poses) and of the last full scan
+        public static double LastUpdateMs { get; private set; }
+        public static double LastScanMs { get; private set; }
+        public static double LastScanFindMs { get; private set; }
+        public static int LastScanFrames { get; private set; }
+        public static int LastScanRenderers { get; private set; }
+        public static int SourceCount => sources.Count;
+        public static int SkinnedSourceCount { get; private set; }
+        static readonly System.Diagnostics.Stopwatch updateStopwatch = new System.Diagnostics.Stopwatch();
+
         // Keep in sync with InstanceData in Plugin.cpp
         [StructLayout(LayoutKind.Sequential)]
         public struct Instance
@@ -64,7 +74,8 @@ namespace KSPRaytracing
             public float[] pose;
         }
 
-        const int ScanInterval = 30;      // frames between scans of the scene for new/changed objects
+        const int ScanInterval = 30;      // frames between the starts of scans of the scene for new/changed objects
+        const double ScanBudgetMs = 1.0;  // per frame, scans continue on the next frames
         const int UnusedMeshScans = 4;    // scans a mesh stays registered without instances (terrain quads come and go)
         const int LogInterval = 300;
 
@@ -80,6 +91,13 @@ namespace KSPRaytracing
         static Instance[] instances = new Instance[1024];
         static int users, lastUpdateFrame = -1, lastScanFrame = -1000, lastLogFrame = -1000, scanCount, nextMeshId = 1;
         static readonly System.Diagnostics.Stopwatch stopwatch = new System.Diagnostics.Stopwatch();
+
+        // Scan in progress
+        static bool scanning;
+        static MeshRenderer[] scanCandidates;
+        static SkinnedMeshRenderer[] scanSkinnedCandidates;
+        static int scanCandidate, scanSkinnedCandidate, scanFrames, scanRegistered, scanReleased;
+        static double scanMs, scanFindMs, maxScanFrameMs;
 
         public static void AddUser() => users++;
 
@@ -106,6 +124,9 @@ namespace KSPRaytracing
             NativePlugin.SetInstances(instances, 0);
             lastUpdateFrame = -1;
             lastScanFrame = -1000;
+            scanning = false;
+            scanCandidates = null;
+            scanSkinnedCandidates = null;
         }
 
         // Called by every camera, does the work once per frame
@@ -113,9 +134,12 @@ namespace KSPRaytracing
         {
             if (lastUpdateFrame == Time.frameCount) return;
             lastUpdateFrame = Time.frameCount;
+            updateStopwatch.Restart();
 
-            if (Time.frameCount - lastScanFrame >= ScanInterval)
-                Scan(layerMask, terrainDistance, camera);
+            if (!scanning && Time.frameCount - lastScanFrame >= ScanInterval)
+                StartScan(camera);
+            if (scanning && ContinueScan(layerMask, terrainDistance))
+                scanning = false;
 
             int count = 0;
             foreach (var source in sources.Values)
@@ -141,6 +165,7 @@ namespace KSPRaytracing
             }
 
             NativePlugin.SetInstances(instances, count);
+            LastUpdateMs = updateStopwatch.Elapsed.TotalMilliseconds;
         }
 
         static bool TryGetTransform(Source source, out Matrix4x4 transform)
@@ -190,46 +215,82 @@ namespace KSPRaytracing
             NativePlugin.SetSkinnedPose(source.skinnedId, pose, bones.Length);
         }
 
-        static void Scan(int layerMask, float terrainDistance, Camera camera)
+        // Scans are spread over frames: the renderer lists are taken once, then checked (and new meshes registered)
+        // within ScanBudgetMs per frame. Renderers that die meanwhile are skipped every frame anyway, the ones no longer
+        // valid are dropped when the scan finishes.
+        static void StartScan(Camera camera)
         {
             lastScanFrame = Time.frameCount;
             scanCount++;
-            stopwatch.Restart();
-
-            SceneSources.BeginScan(camera);
-
-            int registered = 0;
+            scanFrames = 0;
+            scanMs = 0;
+            scanRegistered = 0;
             scanKeep.Clear();
 
-            foreach (var renderer in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
+            stopwatch.Restart();
+            SceneSources.BeginScan(camera);
+            scanCandidates = UnityEngine.Object.FindObjectsOfType<MeshRenderer>();
+            scanSkinnedCandidates = IncludeSkinned ? UnityEngine.Object.FindObjectsOfType<SkinnedMeshRenderer>() : new SkinnedMeshRenderer[0];
+            scanCandidate = scanSkinnedCandidate = 0;
+            scanFindMs = stopwatch.Elapsed.TotalMilliseconds;
+            scanning = true;
+        }
+
+        // Returns true when the scan is complete
+        static bool ContinueScan(int layerMask, float terrainDistance)
+        {
+            if (scanFrames++ > 0) stopwatch.Restart(); // the first frame's budget includes the find
+            int checkedCount = 0;
+
+            while (scanCandidate < scanCandidates.Length)
             {
-                bool known = sources.TryGetValue(renderer, out Source source);
-                if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) continue;
-
-                Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
-                MeshEntry entry = GetMeshEntry(mesh, ref registered);
-                if (entry == null) continue;
-                entry.lastUsedScan = scanCount;
-
-                if (!known)
-                {
-                    bool isInternal = SceneSources.IsInternalSpaceObject(renderer);
-                    source = new Source
-                    {
-                        renderer = renderer,
-                        isInternal = isInternal,
-                        mask = SceneSources.CategoryMask(isInternal, SceneSources.IsTerrain(renderer), false, renderer.gameObject.layer),
-                    };
-                    sources[renderer] = source;
-                }
-
-                source.entry = entry;
-                scanKeep.Add(renderer);
+                if ((++checkedCount & 15) == 0 && stopwatch.Elapsed.TotalMilliseconds > ScanBudgetMs) break;
+                ProcessRenderer(scanCandidates[scanCandidate++], layerMask, terrainDistance);
             }
 
-            if (IncludeSkinned)
-                ScanSkinned(layerMask, terrainDistance, ref registered);
+            while (scanCandidate >= scanCandidates.Length && scanSkinnedCandidate < scanSkinnedCandidates.Length)
+            {
+                if ((++checkedCount & 15) == 0 && stopwatch.Elapsed.TotalMilliseconds > ScanBudgetMs) break;
+                ProcessSkinned(scanSkinnedCandidates[scanSkinnedCandidate++], layerMask, terrainDistance);
+            }
 
+            bool done = scanCandidate >= scanCandidates.Length && scanSkinnedCandidate >= scanSkinnedCandidates.Length;
+            if (done)
+                FinishScan();
+
+            scanMs += stopwatch.Elapsed.TotalMilliseconds;
+            maxScanFrameMs = Math.Max(maxScanFrameMs, stopwatch.Elapsed.TotalMilliseconds);
+
+            if (done)
+            {
+                LastScanMs = scanMs;
+                LastScanFindMs = scanFindMs;
+                LastScanFrames = scanFrames;
+                LastScanRenderers = scanCandidates.Length + scanSkinnedCandidates.Length;
+
+                int skinnedSources = 0;
+                foreach (var source in sources.Values)
+                    if (source.skinned != null) skinnedSources++;
+                SkinnedSourceCount = skinnedSources;
+
+                if (Time.frameCount - lastLogFrame >= LogInterval)
+                {
+                    lastLogFrame = Time.frameCount;
+                    Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {meshes.Count} meshes + {skinnedMeshes.Count} skinned ({scanRegistered} new, " +
+                              $"{scanReleased} released, {unsupportedMeshes.Count} unsupported), scan {scanMs:F1} ms over {scanFrames} frames " +
+                              $"(find {scanFindMs:F1} ms for {scanCandidates.Length + scanSkinnedCandidates.Length} renderers, longest frame {maxScanFrameMs:F1} ms)");
+                    maxScanFrameMs = 0;
+                }
+
+                scanCandidates = null;
+                scanSkinnedCandidates = null;
+            }
+
+            return done;
+        }
+
+        static void FinishScan()
+        {
             scanRemove.Clear();
             foreach (var renderer in sources.Keys)
                 if (!scanKeep.Contains(renderer)) scanRemove.Add(renderer);
@@ -240,6 +301,7 @@ namespace KSPRaytracing
             }
 
             // Meshes destroyed, or without instances for a while
+            scanReleased = 0;
             meshRemove.Clear();
             foreach (var kv in meshes)
                 if (kv.Value.mesh == null || scanCount - kv.Value.lastUsedScan >= UnusedMeshScans) meshRemove.Add(kv.Key);
@@ -248,6 +310,7 @@ namespace KSPRaytracing
                 NativePlugin.ReleaseMesh(meshes[key].id);
                 meshes.Remove(key);
             }
+            scanReleased += meshRemove.Count;
 
             meshRemove.Clear();
             foreach (var kv in skinnedMeshes)
@@ -257,59 +320,76 @@ namespace KSPRaytracing
                 NativePlugin.ReleaseMesh(skinnedMeshes[key].id);
                 skinnedMeshes.Remove(key);
             }
+            scanReleased += meshRemove.Count;
 
             SceneSources.PruneSourceInfos();
-
-            if (Time.frameCount - lastLogFrame >= LogInterval)
-            {
-                lastLogFrame = Time.frameCount;
-                Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {meshes.Count} meshes + {skinnedMeshes.Count} skinned ({registered} new, " +
-                          $"{meshRemove.Count} released, {unsupportedMeshes.Count} unsupported), scan {stopwatch.Elapsed.TotalMilliseconds:F1} ms");
-            }
         }
 
-        static void ScanSkinned(int layerMask, float terrainDistance, ref int registered)
+        static void ProcessRenderer(MeshRenderer renderer, int layerMask, float terrainDistance)
         {
-            foreach (var renderer in UnityEngine.Object.FindObjectsOfType<SkinnedMeshRenderer>())
+            bool known = sources.TryGetValue(renderer, out Source source);
+            if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) return;
+
+            Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
+            MeshEntry entry = GetMeshEntry(mesh, ref scanRegistered);
+            if (entry == null) return;
+            entry.lastUsedScan = scanCount;
+
+            if (!known)
             {
-                bool known = sources.TryGetValue(renderer, out Source source);
-                if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) continue;
-
-                SkinnedEntry skin = GetSkinnedEntry(renderer.sharedMesh, ref registered);
-                if (skin == null) continue;
-                skin.lastUsedScan = scanCount;
-
-                Transform[] bones = renderer.bones;
-                if (bones == null || bones.Length == 0 || bones.Length != skin.bindposes.Length) continue;
-
-                // New mesh (swapped, rebuilt) or bone count: new instance in the plugin
-                if (known && (source.skin != skin || source.bones.Length != bones.Length))
+                bool isInternal = SceneSources.IsInternalSpaceObject(renderer);
+                source = new Source
                 {
-                    NativePlugin.ReleaseMesh(source.skinnedId);
-                    sources.Remove(renderer);
-                    known = false;
-                }
-
-                if (!known)
-                {
-                    bool isInternal = SceneSources.IsInternalSpaceObject(renderer);
-                    source = new Source
-                    {
-                        renderer = renderer,
-                        skinned = renderer,
-                        skin = skin,
-                        isInternal = isInternal,
-                        mask = SceneSources.CategoryMask(isInternal, false, true, renderer.gameObject.layer),
-                        skinnedId = nextMeshId++,
-                        pose = new float[bones.Length * 12],
-                    };
-                    NativePlugin.CreateSkinnedInstance(source.skinnedId, skin.id, bones.Length);
-                    sources[renderer] = source;
-                }
-
-                source.bones = bones;
-                scanKeep.Add(renderer);
+                    renderer = renderer,
+                    isInternal = isInternal,
+                    mask = SceneSources.CategoryMask(isInternal, SceneSources.IsTerrain(renderer), false, renderer.gameObject.layer),
+                };
+                sources[renderer] = source;
             }
+
+            source.entry = entry;
+            scanKeep.Add(renderer);
+        }
+
+        static void ProcessSkinned(SkinnedMeshRenderer renderer, int layerMask, float terrainDistance)
+        {
+            bool known = sources.TryGetValue(renderer, out Source source);
+            if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) return;
+
+            SkinnedEntry skin = GetSkinnedEntry(renderer.sharedMesh, ref scanRegistered);
+            if (skin == null) return;
+            skin.lastUsedScan = scanCount;
+
+            Transform[] bones = renderer.bones;
+            if (bones == null || bones.Length == 0 || bones.Length != skin.bindposes.Length) return;
+
+            // New mesh (swapped, rebuilt) or bone count: new instance in the plugin
+            if (known && (source.skin != skin || source.bones.Length != bones.Length))
+            {
+                NativePlugin.ReleaseMesh(source.skinnedId);
+                sources.Remove(renderer);
+                known = false;
+            }
+
+            if (!known)
+            {
+                bool isInternal = SceneSources.IsInternalSpaceObject(renderer);
+                source = new Source
+                {
+                    renderer = renderer,
+                    skinned = renderer,
+                    skin = skin,
+                    isInternal = isInternal,
+                    mask = SceneSources.CategoryMask(isInternal, false, true, renderer.gameObject.layer),
+                    skinnedId = nextMeshId++,
+                    pose = new float[bones.Length * 12],
+                };
+                NativePlugin.CreateSkinnedInstance(source.skinnedId, skin.id, bones.Length);
+                sources[renderer] = source;
+            }
+
+            source.bones = bones;
+            scanKeep.Add(renderer);
         }
 
         // Skinned meshes are registered from their CPU copy (SceneSources only accepts readable ones)

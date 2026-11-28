@@ -303,7 +303,7 @@ namespace
     nvrhi::BindingLayoutHandle g_skinningLayout;
     nvrhi::ComputePipelineHandle g_skinningPipeline;
     std::vector<MeshReadback> g_readbacks;
-    struct NativeMesh { nvrhi::rt::AccelStructHandle blas; uint64_t geometryBytes = 0; };
+    struct NativeMesh { nvrhi::rt::AccelStructHandle blas; uint64_t geometryBytes = 0, blasBytes = 0; };
     std::unordered_map<int, NativeMesh> g_meshes;
     std::vector<InstanceData> g_frameInstances;
     std::vector<nvrhi::rt::InstanceDesc> g_instanceDescs;
@@ -312,6 +312,50 @@ namespace
     uint64_t g_tlasGeneration = ~0ull;
     uint32_t g_tlasInstances = 0, g_tlasMissingBlas = 0, g_tlasBuilds = 0;
     uint64_t g_blasBytes = 0;
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
+    // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
+
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuSectionCount };
+
+    // Keep in sync with NativePlugin.Stats (C#)
+    struct NativeStats
+    {
+        float gpuMs[GpuSectionCount];
+        int32_t staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
+        int32_t blasBuilds, refits, rebuilds, posed; // last frame
+        int64_t staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
+    };
+
+    // One set of timer queries per command list, a few in flight
+    struct TimerSet
+    {
+        nvrhi::TimerQueryHandle queries[GpuSectionCount];
+        bool used[GpuSectionCount] = {};
+        bool pending = false;
+        float frame = -1.0f;
+    };
+
+    constexpr int TimerSetCount = 8;
+    TimerSet g_timerSets[TimerSetCount];
+    int g_timerNext = 0;
+    TimerSet* g_currentTimers = nullptr; // set being recorded, null when untimed
+
+    float g_gpuAccum[GpuSectionCount] = {}; // completed sets of g_gpuAccumFrame
+    float g_gpuAccumFrame = -1.0f;
+    float g_gpuPublished[GpuSectionCount] = {};
+
+    float g_statsFrame = -1.0f;
+    int32_t g_frameBlasBuilds = 0, g_frameRefits = 0, g_frameRebuilds = 0, g_framePosed = 0;
+
+    std::mutex g_statsMutex;
+    NativeStats g_stats = {};
+
+    // Defined with the stats code below, used by the scene builds
+    void BeginSection(GpuSection section);
+    void EndSection(GpuSection section);
+    uint64_t AccelStructBytes(nvrhi::rt::IAccelStruct* as);
 
     enum RenderEvent
     {
@@ -498,6 +542,8 @@ namespace
         ReleaseShadowViews();
         ReleaseScene();
         g_shadowPipeline = nullptr;
+        for (TimerSet& set : g_timerSets) set = TimerSet();
+        g_currentTimers = nullptr;
         g_debugPipeline = nullptr;
         g_debugLayout = nullptr;
         g_debugShader = nullptr;
@@ -1181,6 +1227,7 @@ namespace
             g_poses.clear();
         }
 
+        if (!g_framePoses.empty()) BeginSection(GpuSkinning);
         for (auto& pose : g_framePoses)
         {
             auto found = g_skinnedInstances.find(pose.first);
@@ -1214,21 +1261,26 @@ namespace
             {
                 flags = flags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate;
                 instance.refits++;
+                g_frameRefits++;
             }
             else
             {
                 instance.refits = 0;
+                g_frameRebuilds++;
             }
 
             g_commandList->buildBottomLevelAccelStruct(instance.blas, &geometry, 1, flags);
             instance.built = true;
+            g_framePosed++;
         }
+        if (!g_framePoses.empty()) EndSection(GpuSkinning);
         g_framePoses.clear();
     }
 
     // D3D12 side: BLAS builds for the meshes read back, then the TLAS from the latest instance list
     void BuildScene(const std::vector<MeshGeometry>& ready)
     {
+        if (!ready.empty()) BeginSection(GpuMeshBuilds);
         for (const MeshGeometry& geometry : ready)
         {
             const uint64_t vertexBytes = geometry.positions.size() * sizeof(float);
@@ -1275,9 +1327,11 @@ namespace
             if (!blas) continue;
 
             g_commandList->buildBottomLevelAccelStruct(blas, desc.bottomLevelGeometries.data(), desc.bottomLevelGeometries.size(), desc.buildFlags);
-            g_meshes[geometry.id] = { blas, vertexBytes + indexBytes };
+            g_meshes[geometry.id] = { blas, vertexBytes + indexBytes, AccelStructBytes(blas) };
             g_blasBytes += vertexBytes + indexBytes;
+            g_frameBlasBuilds++;
         }
+        if (!ready.empty()) EndSection(GpuMeshBuilds);
 
         UpdateSkinned();
 
@@ -1339,7 +1393,9 @@ namespace
             if (!g_tlas) return;
         }
 
+        BeginSection(GpuTlas);
         g_commandList->buildTopLevelAccelStruct(g_tlas, g_instanceDescs.data(), g_instanceDescs.size(), nvrhi::rt::AccelStructBuildFlags::PreferFastBuild);
+        EndSection(GpuTlas);
         g_tlasInstances = static_cast<uint32_t>(g_instanceDescs.size());
 
         if (g_tlasBuilds++ % 600 == 0)
@@ -1347,6 +1403,145 @@ namespace
                 std::to_string(g_meshes.size()) + " meshes (" + std::to_string(g_blasBytes / (1024 * 1024)) + " MB of geometry), " +
                 std::to_string(g_skinnedInstances.size()) + " skinned, " +
                 std::to_string(g_readbacks.size()) + " being read back");
+    }
+
+    uint64_t AccelStructBytes(nvrhi::rt::IAccelStruct* as)
+    {
+        if (!as) return 0;
+        auto* resource = static_cast<ID3D12Resource*>(static_cast<void*>(as->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)));
+        return resource ? resource->GetDesc().Width : 0;
+    }
+
+    uint64_t BufferBytes(nvrhi::IBuffer* buffer)
+    {
+        return buffer ? buffer->getDesc().byteSize : 0;
+    }
+
+    void BeginSection(GpuSection section)
+    {
+        if (!g_currentTimers) return;
+        g_commandList->beginTimerQuery(g_currentTimers->queries[section]);
+    }
+
+    void EndSection(GpuSection section)
+    {
+        if (!g_currentTimers) return;
+        g_commandList->endTimerQuery(g_currentTimers->queries[section]);
+        g_currentTimers->used[section] = true;
+    }
+
+    // Completed timer sets, in submission order: a set of a newer frame publishes the previous frame's sums
+    void PollTimers()
+    {
+        for (int n = 0; n < TimerSetCount; n++)
+        {
+            TimerSet& set = g_timerSets[(g_timerNext + n) % TimerSetCount]; // oldest first
+            if (!set.pending) continue;
+
+            bool done = true;
+            for (int i = 0; i < GpuSectionCount && done; i++)
+                if (set.used[i] && !g_device->pollTimerQuery(set.queries[i])) done = false;
+            if (!done) break; // later sets can't be done either
+
+            if (set.frame != g_gpuAccumFrame)
+            {
+                if (g_gpuAccumFrame >= 0.0f) memcpy(g_gpuPublished, g_gpuAccum, sizeof(g_gpuAccum));
+                memset(g_gpuAccum, 0, sizeof(g_gpuAccum));
+                g_gpuAccumFrame = set.frame;
+            }
+
+            for (int i = 0; i < GpuSectionCount; i++)
+            {
+                if (!set.used[i]) continue;
+                g_gpuAccum[i] += g_device->getTimerQueryTime(set.queries[i]) * 1000.0f;
+                g_device->resetTimerQuery(set.queries[i]);
+                set.used[i] = false;
+            }
+            set.pending = false;
+        }
+    }
+
+    // Snapshot of the scene for KSPRT_GetStats, once per frame
+    void PublishStats()
+    {
+        NativeStats stats = {};
+        memcpy(stats.gpuMs, g_gpuPublished, sizeof(stats.gpuMs));
+
+        stats.staticMeshes = static_cast<int32_t>(g_meshes.size());
+        stats.skinnedMeshes = static_cast<int32_t>(g_skinnedMeshes.size());
+        stats.skinnedInstances = static_cast<int32_t>(g_skinnedInstances.size());
+        stats.tlasInstances = static_cast<int32_t>(g_tlasInstances);
+        stats.missingInstances = static_cast<int32_t>(g_tlasMissingBlas);
+        stats.pendingReadbacks = static_cast<int32_t>(g_readbacks.size());
+        stats.blasBuilds = g_frameBlasBuilds;
+        stats.refits = g_frameRefits;
+        stats.rebuilds = g_frameRebuilds;
+        stats.posed = g_framePosed;
+
+        for (const auto& mesh : g_meshes)
+        {
+            stats.staticGeometryBytes += mesh.second.geometryBytes;
+            stats.staticBlasBytes += mesh.second.blasBytes;
+        }
+        for (const auto& mesh : g_skinnedMeshes)
+            stats.skinnedBytes += BufferBytes(mesh.second.bindPositions) + BufferBytes(mesh.second.boneIndices) +
+                                  BufferBytes(mesh.second.boneWeights) + BufferBytes(mesh.second.indices);
+        for (const auto& instance : g_skinnedInstances)
+            stats.skinnedBytes += BufferBytes(instance.second.bones) + BufferBytes(instance.second.posed) + AccelStructBytes(instance.second.blas);
+        stats.tlasBytes = AccelStructBytes(g_tlas);
+
+        for (int i = 0; i < MaxShadowViews; i++)
+        {
+            const ShadowView& view = g_shadowViews[i];
+            if (view.input) stats.textureBytes += static_cast<int64_t>(view.input.width) * view.input.height * 16;
+            if (view.mask) stats.textureBytes += static_cast<int64_t>(view.mask.width) * view.mask.height;
+            if (g_debugViews[i].output) stats.textureBytes += static_cast<int64_t>(g_debugViews[i].output.width) * g_debugViews[i].output.height * 16;
+        }
+
+        std::lock_guard<std::mutex> lock(g_statsMutex);
+        g_stats = stats;
+    }
+
+    // Called at the start of every shadow event: new frame -> stats of the previous one published
+    void BeginStatsFrame()
+    {
+        float frame = g_time.load();
+        if (frame == g_statsFrame) return;
+
+        if (g_statsFrame >= 0.0f)
+            PublishStats();
+
+        g_statsFrame = frame;
+        g_frameBlasBuilds = g_frameRefits = g_frameRebuilds = g_framePosed = 0;
+    }
+
+    // A free timer set for this command list (none while all are in flight), with the total section started
+    void BeginTimers()
+    {
+        PollTimers();
+
+        g_currentTimers = nullptr;
+        TimerSet& set = g_timerSets[g_timerNext];
+        if (set.pending) return;
+
+        for (auto& query : set.queries)
+        {
+            if (!query) query = g_device->createTimerQuery();
+            if (!query) return;
+        }
+
+        set.frame = g_statsFrame;
+        g_currentTimers = &set;
+        g_timerNext = (g_timerNext + 1) % TimerSetCount;
+        BeginSection(GpuTotal);
+    }
+
+    void EndTimers()
+    {
+        if (!g_currentTimers) return;
+        EndSection(GpuTotal);
+        g_currentTimers->pending = true;
+        g_currentTimers = nullptr;
     }
 
     // Render thread: picks up a new output texture and the parameters of a view's debug view, returns false when it
@@ -1400,6 +1595,8 @@ namespace
         if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
             return;
 
+        BeginStatsFrame();
+
         ShadowConstants constants = {};
         if (!UpdateShadowView(index, constants))
             return;
@@ -1419,11 +1616,14 @@ namespace
         g_queue->Wait(g_fence12.Get(), g_fenceValue);
 
         g_commandList->open();
+        BeginTimers();
 
         BuildScene(ready);
         if (!g_tlas)
         {
+            EndTimers();
             g_commandList->close();
+            g_device->executeCommandList(g_commandList);
             return;
         }
 
@@ -1454,18 +1654,23 @@ namespace
         debug = debug && debugView.bindings;
 
         g_commandList->setEnableAutomaticBarriers(false); // shared textures, see CreateSharedTexture
+        BeginSection(GpuShadows);
         g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(view.bindings));
         g_commandList->setPushConstants(&constants, sizeof(constants));
         g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+        EndSection(GpuShadows);
 
         if (debug)
         {
+            BeginSection(GpuDebug);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_debugPipeline).addBindingSet(debugView.bindings));
             g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
             g_commandList->dispatch((debugConstants.width + 7) / 8, (debugConstants.height + 7) / 8);
+            EndSection(GpuDebug);
         }
 
         g_commandList->setEnableAutomaticBarriers(true);
+        EndTimers();
         g_commandList->close();
         g_device->executeCommandList(g_commandList);
 
@@ -1850,6 +2055,16 @@ KSPRT_EXPORT void KSPRT_SetTime(float time)
 KSPRT_EXPORT void* KSPRT_GetRenderEventFunc()
 {
     return reinterpret_cast<void*>(&OnRenderEvent);
+}
+
+// Stats of the last complete frame (GPU times a few frames late). size: sizeof the caller's struct, for safety.
+KSPRT_EXPORT bool KSPRT_GetStats(NativeStats* stats, int size)
+{
+    if (!stats || size != static_cast<int>(sizeof(NativeStats))) return false;
+
+    std::lock_guard<std::mutex> lock(g_statsMutex);
+    *stats = g_stats;
+    return true;
 }
 
 // For CommandBuffer.IssuePluginEventAndData: runs on Unity's render thread

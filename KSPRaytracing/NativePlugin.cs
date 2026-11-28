@@ -49,6 +49,21 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate IntPtr GetRenderEventFuncFn();
 
+        // Keep in sync with NativeStats in Plugin.cpp
+        [StructLayout(LayoutKind.Sequential)]
+        public struct Stats
+        {
+            // GPU time per stage, last frame
+            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs;
+            public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
+            public int blasBuilds, refits, rebuilds, posed; // last frame
+            public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        delegate bool GetStatsFn(out Stats stats, int size);
+
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetDebugLayerFn([MarshalAs(UnmanagedType.I1)] bool enabled);
 
@@ -91,6 +106,7 @@ namespace KSPRaytracing
         static PopLogFn popLog;
         static SetTestPatternTargetFn setTestPatternTarget;
         static SetTimeFn setTime;
+        static GetStatsFn getStats;
         static SetDebugLayerFn setDebugLayer;
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
@@ -141,6 +157,7 @@ namespace KSPRaytracing
             popLog = GetExport<PopLogFn>(module, "KSPRT_PopLog");
             setTestPatternTarget = GetExport<SetTestPatternTargetFn>(module, "KSPRT_SetTestPatternTarget");
             setTime = GetExport<SetTimeFn>(module, "KSPRT_SetTime");
+            getStats = GetExport<GetStatsFn>(module, "KSPRT_GetStats");
             setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
@@ -156,7 +173,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && setDebugLayer != null && setShadowView != null && setShadowParams != null &&
+                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setShadowView != null && setShadowParams != null &&
                      registerMesh != null && releaseMesh != null && setInstances != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -321,6 +338,13 @@ namespace KSPRaytracing
         public static void SetInstances(NativeScene.Instance[] instances, int count)
         {
             if (Initialized) setInstances(instances, count);
+        }
+
+        // Last complete frame: GPU time per stage, scene sizes, memory
+        public static bool GetStats(out Stats stats)
+        {
+            stats = default(Stats);
+            return Initialized && getStats(out stats, Marshal.SizeOf(typeof(Stats)));
         }
 
         public static void SetTime(float time)
