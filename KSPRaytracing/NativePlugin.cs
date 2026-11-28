@@ -52,6 +52,12 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetDebugLayerFn([MarshalAs(UnmanagedType.I1)] bool enabled);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance);
+
         static InitializeFn initialize;
         static GetStatusFn getStatus;
         static ShutdownFn shutdown;
@@ -59,12 +65,20 @@ namespace KSPRaytracing
         static SetTestPatternTargetFn setTestPatternTarget;
         static SetTimeFn setTime;
         static SetDebugLayerFn setDebugLayer;
+        static SetShadowViewFn setShadowView;
+        static SetShadowParamsFn setShadowParams;
 
-        // For CommandBuffer.IssuePluginEvent (runs on Unity's render thread)
+        // For CommandBuffer.IssuePluginEvent / IssuePluginEventAndData (run on Unity's render thread)
         public static IntPtr RenderEventFunc { get; private set; }
+        public static IntPtr RenderEventAndDataFunc { get; private set; }
 
         // Keep in sync with RenderEvent in Plugin.cpp
         public const int RenderEventTestPattern = 1;
+        public const int RenderEventShadows = 2; // with data: shadow view index
+
+        // Keep in sync with MaxShadowViews in Plugin.cpp
+        const int MaxShadowViews = 8;
+        static readonly bool[] shadowViewsUsed = new bool[MaxShadowViews];
 
         public static bool Load()
         {
@@ -92,13 +106,20 @@ namespace KSPRaytracing
             setTestPatternTarget = GetExport<SetTestPatternTargetFn>(module, "KSPRT_SetTestPatternTarget");
             setTime = GetExport<SetTimeFn>(module, "KSPRT_SetTime");
             setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
+            setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
+            setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
+            var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && setDebugLayer != null && getRenderEventFunc != null;
+                     setTestPatternTarget != null && setTime != null && setDebugLayer != null && setShadowView != null && setShadowParams != null &&
+                     getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
             if (Loaded)
+            {
                 RenderEventFunc = getRenderEventFunc();
+                RenderEventAndDataFunc = getRenderEventAndDataFunc();
+            }
 
             return Loaded;
         }
@@ -160,6 +181,40 @@ namespace KSPRaytracing
         {
             if (!Initialized) return;
             setTestPatternTarget(texture != null ? texture.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        // Shadow views: one per camera, -1 when all are taken
+        public static int AllocateShadowView()
+        {
+            for (int i = 0; i < MaxShadowViews; i++)
+            {
+                if (!shadowViewsUsed[i])
+                {
+                    shadowViewsUsed[i] = true;
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        public static void FreeShadowView(int view)
+        {
+            if (view < 0 || view >= MaxShadowViews) return;
+            SetShadowView(view, null, null);
+            shadowViewsUsed[view] = false;
+        }
+
+        // Ray origins (ARGBFloat) and mask (R8) of a view, picked up at its next shadow event. Call again when they're
+        // recreated.
+        public static void SetShadowView(int view, RenderTexture input, RenderTexture mask)
+        {
+            if (!Initialized) return;
+            setShadowView(view, input != null ? input.GetNativeTexturePtr() : IntPtr.Zero, mask != null ? mask.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        public static void SetShadowParams(int view, Vector3 lightDir, float maxDistance)
+        {
+            if (Initialized) setShadowParams(view, lightDir.x, lightDir.y, lightDir.z, maxDistance);
         }
 
         public static void SetTime(float time)

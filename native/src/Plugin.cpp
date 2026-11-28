@@ -6,8 +6,9 @@
 // and the D3D11 device is taken from it. Render-thread work goes through CommandBuffer.IssuePluginEvent, which only
 // needs a function pointer from this DLL (KSPRT_GetRenderEventFunc).
 //
-// Interop between the two devices: textures created on D3D12 with D3D12_HEAP_FLAG_SHARED and opened on D3D11, and a
-// shared fence (D3D12 queue Signal -> D3D11 context Wait) to order the work.
+// Interop between the two devices: textures created on D3D11 (MISC_SHARED_NTHANDLE) and opened on D3D12, copied
+// to/from Unity's textures with CopyResource on Unity's context, and a shared fence signaled and waited on by both
+// sides to order the work.
 
 // Same D3D12 headers as NVRHI (Microsoft DirectX-Headers), before the Windows SDK's D3D11/DXGI headers
 #include <directx/d3d12.h>
@@ -27,7 +28,9 @@
 #include <mutex>
 #include <string>
 
-#include "TestPattern.h" // g_TestPatternCS, compiled by dxc at build time
+// Compiled by dxc at build time
+#include "TestPattern.h" // g_TestPatternCS
+#include "ShadowStub.h"  // g_ShadowStubCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -66,7 +69,8 @@ namespace
     nvrhi::DeviceHandle g_device;
     nvrhi::CommandListHandle g_commandList;
 
-    // Shared fence: D3D12 signals after its work, D3D11 waits before using the results
+    // Shared fence, one increasing value for both directions: D3D11 signals after copying inputs, D3D12 waits before
+    // using them; D3D12 signals after its work, D3D11 waits before copying the results
     ComPtr<ID3D12Fence> g_fence12;
     ComPtr<ID3D11Fence> g_fence11;
     uint64_t g_fenceValue = 0;
@@ -82,14 +86,23 @@ namespace
     // ----------------------------------------------------------------------------------------------------------------
     // M1 test pattern: D3D12 compute writes a shared texture, D3D11 copies it into a Unity texture
 
-    struct TestPatternTarget
+    // A texture shared between both devices, mirroring one of Unity's textures (same size and format group, so
+    // D3D11 CopyResource works between them)
+    struct SharedTexture
     {
         ComPtr<ID3D11Texture2D> unityTexture; // Unity's RenderTexture
-        ComPtr<ID3D12Resource> shared12;
         ComPtr<ID3D11Texture2D> shared11;
+        ComPtr<ID3D12Resource> shared12;
         nvrhi::TextureHandle texture;
-        nvrhi::BindingSetHandle bindings;
         UINT width = 0, height = 0;
+
+        explicit operator bool() const { return texture != nullptr; }
+    };
+
+    struct TestPatternTarget
+    {
+        SharedTexture target;
+        nvrhi::BindingSetHandle bindings;
     } g_testTarget;
 
     nvrhi::ShaderHandle g_testShader;
@@ -108,9 +121,47 @@ namespace
         uint32_t padding;
     };
 
+    // ----------------------------------------------------------------------------------------------------------------
+    // M2 shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
+
+    struct ShadowConstants
+    {
+        float lightDir[3];
+        float maxDistance;
+        uint32_t width;
+        uint32_t height;
+        uint32_t padding[2];
+    };
+
+    struct ShadowView
+    {
+        SharedTexture input, mask;
+        nvrhi::BindingSetHandle bindings;
+    };
+
+    // Textures and parameters set from C# (main thread), picked up on the render thread
+    struct ShadowViewRequest
+    {
+        ID3D11Texture2D* input = nullptr; // referenced until adopted
+        ID3D11Texture2D* mask = nullptr;
+        bool pending = false;
+        float lightDir[3] = { 0, 1, 0 };
+        float maxDistance = 10000.0f;
+    };
+
+    constexpr int MaxShadowViews = 8;
+    ShadowView g_shadowViews[MaxShadowViews];
+    ShadowViewRequest g_shadowRequests[MaxShadowViews];
+    std::mutex g_shadowMutex;
+
+    nvrhi::ShaderHandle g_shadowShader;
+    nvrhi::BindingLayoutHandle g_shadowLayout;
+    nvrhi::ComputePipelineHandle g_shadowPipeline;
+
     enum RenderEvent
     {
         RenderEvent_TestPattern = 1,
+        RenderEvent_Shadows = 2, // IssuePluginEventAndData, data = shadow view index
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -240,12 +291,28 @@ namespace
         g_testTarget = TestPatternTarget();
     }
 
+    void ReleaseShadowViews()
+    {
+        std::lock_guard<std::mutex> lock(g_shadowMutex);
+        for (int i = 0; i < MaxShadowViews; i++)
+        {
+            g_shadowViews[i] = ShadowView();
+            if (g_shadowRequests[i].input) g_shadowRequests[i].input->Release();
+            if (g_shadowRequests[i].mask) g_shadowRequests[i].mask->Release();
+            g_shadowRequests[i] = ShadowViewRequest();
+        }
+    }
+
     void ReleaseAll()
     {
         if (g_device)
             g_device->waitForIdle();
 
         ReleaseTestTarget();
+        ReleaseShadowViews();
+        g_shadowPipeline = nullptr;
+        g_shadowLayout = nullptr;
+        g_shadowShader = nullptr;
         g_testPipeline = nullptr;
         g_testLayout = nullptr;
         g_testShader = nullptr;
@@ -286,39 +353,84 @@ namespace
         return g_testShader && g_testLayout && g_testPipeline;
     }
 
-    // Creates the shared texture matching Unity's texture (render thread)
-    bool AdoptTestTarget(ID3D11Texture2D* unityTexture)
+    bool CreateShadowPipeline()
     {
-        ReleaseTestTarget();
+        g_shadowShader = g_device->createShader(
+            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("ShadowStub"),
+            g_ShadowStubCS, sizeof(g_ShadowStubCS));
+
+        g_shadowLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(ShadowConstants))));
+
+        g_shadowPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_shadowShader)
+            .addBindingLayout(g_shadowLayout));
+
+        return g_shadowShader && g_shadowLayout && g_shadowPipeline;
+    }
+
+    // Typed format of a Unity texture's format group, for the shared copy (CopyResource needs the same group)
+    bool SharedFormat(DXGI_FORMAT unityFormat, DXGI_FORMAT& format, nvrhi::Format& nvrhiFormat)
+    {
+        switch (unityFormat)
+        {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            format = DXGI_FORMAT_R8G8B8A8_UNORM; nvrhiFormat = nvrhi::Format::RGBA8_UNORM; return true;
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_R8_UNORM:
+            format = DXGI_FORMAT_R8_UNORM; nvrhiFormat = nvrhi::Format::R8_UNORM; return true;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+            format = DXGI_FORMAT_R32G32B32A32_FLOAT; nvrhiFormat = nvrhi::Format::RGBA32_FLOAT; return true;
+        default:
+            return false;
+        }
+    }
+
+    // Creates a texture shared by both devices mirroring Unity's texture (render thread).
+    // Created on D3D11 and opened on D3D12: D3D11 refused to open a texture created by D3D12 (E_INVALIDARG), the
+    // D3D11 -> D3D12 direction is the well supported one.
+    // On D3D12 it's a simultaneous access resource (from MISC_SHARED): always in the COMMON layout, implicitly promoted
+    // for each use and back to COMMON after every ExecuteCommandLists, so D3D11 can use it between our command lists.
+    // NVRHI tracks it as COMMON and its automatic barriers must be off while it's used: they would transition it to
+    // another layout, which is invalid (the command list then fails to close and the device is removed).
+    bool CreateSharedTexture(ID3D11Texture2D* unityTexture, bool uav, const std::string& name, SharedTexture& result)
+    {
+        result = SharedTexture();
 
         D3D11_TEXTURE2D_DESC desc11 = {};
         unityTexture->GetDesc(&desc11);
 
-        // CopyResource needs formats from the same group: R8G8B8A8 (TYPELESS/UNORM/UNORM_SRGB)
-        if (desc11.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && desc11.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc11.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        DXGI_FORMAT format;
+        nvrhi::Format nvrhiFormat;
+        if (!SharedFormat(desc11.Format, format, nvrhiFormat) || desc11.SampleDesc.Count != 1)
         {
-            Log("test pattern: unsupported Unity texture format " + std::to_string(desc11.Format));
+            Log(name + ": unsupported Unity texture format " + std::to_string(desc11.Format) +
+                ", " + std::to_string(desc11.SampleDesc.Count) + " samples");
             return false;
         }
 
-        // Created on D3D11 and opened on D3D12: D3D11 refused to open a texture created by D3D12 (E_INVALIDARG), the
-        // D3D11 -> D3D12 direction is the well supported one
         D3D11_TEXTURE2D_DESC sharedDesc = {};
         sharedDesc.Width = desc11.Width;
         sharedDesc.Height = desc11.Height;
         sharedDesc.MipLevels = 1;
         sharedDesc.ArraySize = 1;
-        sharedDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sharedDesc.Format = format;
         sharedDesc.SampleDesc.Count = 1;
         sharedDesc.Usage = D3D11_USAGE_DEFAULT;
-        sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
         sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
         ComPtr<ID3D11Texture2D> shared11;
         HRESULT hr = g_d3d11Device->CreateTexture2D(&sharedDesc, nullptr, &shared11);
         if (FAILED(hr))
         {
-            Log("test pattern: CreateTexture2D (shared) " + Hex(hr));
+            Log(name + ": CreateTexture2D (shared) " + Hex(hr));
             return false;
         }
 
@@ -329,7 +441,7 @@ namespace
             hr = dxgiResource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &handle);
         if (FAILED(hr))
         {
-            Log("test pattern: IDXGIResource1::CreateSharedHandle " + Hex(hr));
+            Log(name + ": IDXGIResource1::CreateSharedHandle " + Hex(hr));
             return false;
         }
 
@@ -338,42 +450,56 @@ namespace
         CloseHandle(handle);
         if (FAILED(hr))
         {
-            Log("test pattern: ID3D12Device::OpenSharedHandle " + Hex(hr));
+            Log(name + ": ID3D12Device::OpenSharedHandle " + Hex(hr));
             return false;
         }
 
-        // Tracked as COMMON and never transitioned (see RenderTestPattern): simultaneous access, usable by D3D11 after
-        // every command list
         nvrhi::TextureHandle texture = g_device->createHandleForNativeTexture(nvrhi::ObjectTypes::D3D12_Resource, nvrhi::Object(shared12.Get()),
             nvrhi::TextureDesc()
                 .setWidth(desc11.Width)
                 .setHeight(desc11.Height)
-                .setFormat(nvrhi::Format::RGBA8_UNORM)
-                .setIsUAV(true)
+                .setFormat(nvrhiFormat)
+                .setIsUAV(uav)
                 .setInitialState(nvrhi::ResourceStates::Common)
                 .setKeepInitialState(true)
-                .setDebugName("TestPattern shared texture"));
-
-        nvrhi::BindingSetHandle bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, texture))
-            .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(TestPatternConstants))),
-            g_testLayout);
-
-        if (!texture || !bindings)
+                .setDebugName(name));
+        if (!texture)
         {
-            Log("test pattern: NVRHI texture or binding set creation failed");
+            Log(name + ": NVRHI texture creation failed");
             return false;
         }
 
-        g_testTarget.unityTexture = unityTexture;
-        g_testTarget.shared12 = shared12;
-        g_testTarget.shared11 = shared11;
-        g_testTarget.texture = texture;
-        g_testTarget.bindings = bindings;
-        g_testTarget.width = desc11.Width;
-        g_testTarget.height = desc11.Height;
+        result.unityTexture = unityTexture;
+        result.shared11 = shared11;
+        result.shared12 = shared12;
+        result.texture = texture;
+        result.width = desc11.Width;
+        result.height = desc11.Height;
+        return true;
+    }
 
-        Log("test pattern: shared " + std::to_string(desc11.Width) + "x" + std::to_string(desc11.Height) + " texture created");
+    bool AdoptTestTarget(ID3D11Texture2D* unityTexture)
+    {
+        ReleaseTestTarget();
+
+        SharedTexture target;
+        if (!CreateSharedTexture(unityTexture, true, "TestPattern", target))
+            return false;
+
+        nvrhi::BindingSetHandle bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, target.texture))
+            .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(TestPatternConstants))),
+            g_testLayout);
+        if (!bindings)
+        {
+            Log("test pattern: NVRHI binding set creation failed");
+            return false;
+        }
+
+        g_testTarget.target = target;
+        g_testTarget.bindings = bindings;
+
+        Log("test pattern: shared " + std::to_string(target.width) + "x" + std::to_string(target.height) + " texture created");
         return true;
     }
 
@@ -395,27 +521,130 @@ namespace
             pending->Release(); // reference taken in KSPRT_SetTestPatternTarget
         }
 
-        if (!g_testTarget.texture)
+        const SharedTexture& target = g_testTarget.target;
+        if (!target)
             return;
 
-        TestPatternConstants constants = { g_time.load(), g_testTarget.width, g_testTarget.height, 0 };
+        TestPatternConstants constants = { g_time.load(), target.width, target.height, 0 };
 
         g_commandList->open();
-        // The shared texture is a simultaneous access resource on D3D12 (D3D11 MISC_SHARED): it's implicitly promoted
-        // from COMMON and decays back to it after ExecuteCommandLists, and its enhanced barrier layout must always be
-        // COMMON. NVRHI's automatic barriers would transition it to UNORDERED_ACCESS (invalid, the command list then
-        // fails to close and the device is removed), so they're off while it's used.
-        g_commandList->setEnableAutomaticBarriers(false);
+        g_commandList->setEnableAutomaticBarriers(false); // shared texture, see CreateSharedTexture
         g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_testPipeline).addBindingSet(g_testTarget.bindings));
         g_commandList->setPushConstants(&constants, sizeof(constants));
-        g_commandList->dispatch((g_testTarget.width + 7) / 8, (g_testTarget.height + 7) / 8);
+        g_commandList->dispatch((target.width + 7) / 8, (target.height + 7) / 8);
         g_commandList->setEnableAutomaticBarriers(true);
         g_commandList->close();
         g_device->executeCommandList(g_commandList);
 
         g_queue->Signal(g_fence12.Get(), ++g_fenceValue);
         g_d3d11Context->Wait(g_fence11.Get(), g_fenceValue);
-        g_d3d11Context->CopyResource(g_testTarget.unityTexture.Get(), g_testTarget.shared11.Get());
+        g_d3d11Context->CopyResource(target.unityTexture.Get(), target.shared11.Get());
+
+        if (CheckDeviceLost())
+            return;
+
+        g_device->runGarbageCollection();
+    }
+
+    // Render thread: picks up new textures and the parameters for a shadow view, returns false when it has no textures
+    bool UpdateShadowView(int index, ShadowConstants& constants)
+    {
+        ID3D11Texture2D* input = nullptr;
+        ID3D11Texture2D* mask = nullptr;
+        bool pending;
+        {
+            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            ShadowViewRequest& request = g_shadowRequests[index];
+            pending = request.pending;
+            if (pending)
+            {
+                input = request.input;
+                mask = request.mask;
+                request.input = request.mask = nullptr;
+                request.pending = false;
+            }
+            memcpy(constants.lightDir, request.lightDir, sizeof(constants.lightDir));
+            constants.maxDistance = request.maxDistance;
+        }
+
+        ShadowView& view = g_shadowViews[index];
+
+        if (pending)
+        {
+            if (view.bindings)
+                g_device->waitForIdle(); // the previous shared textures may still be in use
+            view = ShadowView();
+
+            std::string name = "shadow view " + std::to_string(index);
+            if (input && mask &&
+                CreateSharedTexture(input, false, name + " input", view.input) &&
+                CreateSharedTexture(mask, true, name + " mask", view.mask))
+            {
+                if (view.input.width == view.mask.width && view.input.height == view.mask.height)
+                {
+                    view.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
+                        .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
+                        g_shadowLayout);
+                }
+                else
+                {
+                    Log(name + ": input and mask sizes differ");
+                }
+
+                if (view.bindings)
+                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created");
+                else
+                    view = ShadowView();
+            }
+            else
+            {
+                view = ShadowView();
+            }
+
+            if (input) input->Release(); // references taken in KSPRT_SetShadowView
+            if (mask) mask->Release();
+        }
+
+        if (!view.bindings)
+            return false;
+
+        constants.width = view.mask.width;
+        constants.height = view.mask.height;
+        return true;
+    }
+
+    // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
+    // mask, D3D11 copies it back into Unity's mask texture. The shared fence orders both directions on the GPU.
+    void RenderShadows(int index)
+    {
+        if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
+            return;
+
+        ShadowConstants constants = {};
+        if (!UpdateShadowView(index, constants))
+            return;
+
+        const ShadowView& view = g_shadowViews[index];
+
+        g_d3d11Context->CopyResource(view.input.shared11.Get(), view.input.unityTexture.Get());
+        g_d3d11Context->Signal(g_fence11.Get(), ++g_fenceValue);
+        g_d3d11Context->Flush(); // submit the copy and the signal now, D3D12 waits for them
+        g_queue->Wait(g_fence12.Get(), g_fenceValue);
+
+        g_commandList->open();
+        g_commandList->setEnableAutomaticBarriers(false); // shared textures, see CreateSharedTexture
+        g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(view.bindings));
+        g_commandList->setPushConstants(&constants, sizeof(constants));
+        g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+        g_commandList->setEnableAutomaticBarriers(true);
+        g_commandList->close();
+        g_device->executeCommandList(g_commandList);
+
+        g_queue->Signal(g_fence12.Get(), ++g_fenceValue);
+        g_d3d11Context->Wait(g_fence11.Get(), g_fenceValue);
+        g_d3d11Context->CopyResource(view.mask.unityTexture.Get(), view.mask.shared11.Get());
 
         if (CheckDeviceLost())
             return;
@@ -430,6 +659,17 @@ namespace
         switch (eventId)
         {
         case RenderEvent_TestPattern: RenderTestPattern(); break;
+        default: break;
+        }
+    }
+
+    void __stdcall OnRenderEventAndData(int eventId, void* data)
+    {
+        if (!g_device) return;
+
+        switch (eventId)
+        {
+        case RenderEvent_Shadows: RenderShadows(static_cast<int>(reinterpret_cast<intptr_t>(data))); break;
         default: break;
         }
     }
@@ -555,6 +795,9 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
     if (!CreateTestPatternPipeline())
         return Fail("test pattern pipeline creation failed");
 
+    if (!CreateShadowPipeline())
+        return Fail("shadow pipeline creation failed");
+
     g_status = "D3D12 + NVRHI device created on " + deviceInfo + ", shared fence ready";
     return true;
 }
@@ -598,6 +841,40 @@ KSPRT_EXPORT void KSPRT_SetTestPatternTarget(void* d3d11Texture)
         g_clearTestTarget.store(true);
 }
 
+// Shadow view (one per camera, 0..7): Unity's ray origin texture (ARGBFloat RenderTexture) and shadow mask
+// (R8 RenderTexture, same size), both GetNativeTexturePtr. Adopted on the render thread at the view's next shadow
+// event. nullptr releases the view.
+KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    auto* input = static_cast<ID3D11Texture2D*>(inputTexture);
+    auto* mask = static_cast<ID3D11Texture2D*>(maskTexture);
+    if (input) input->AddRef();
+    if (mask) mask->AddRef();
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    ShadowViewRequest& request = g_shadowRequests[view];
+    if (request.input) request.input->Release();
+    if (request.mask) request.mask->Release();
+    request.input = input;
+    request.mask = mask;
+    request.pending = true;
+}
+
+// Per view shadow parameters: direction towards the light (world space, normalized) and maximum ray length
+KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, float lightZ, float maxDistance)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    ShadowViewRequest& request = g_shadowRequests[view];
+    request.lightDir[0] = lightX;
+    request.lightDir[1] = lightY;
+    request.lightDir[2] = lightZ;
+    request.maxDistance = maxDistance;
+}
+
 // Enables the D3D12 debug layer for the next KSPRT_Initialize (slow, development only)
 KSPRT_EXPORT void KSPRT_SetDebugLayer(bool enabled)
 {
@@ -613,6 +890,12 @@ KSPRT_EXPORT void KSPRT_SetTime(float time)
 KSPRT_EXPORT void* KSPRT_GetRenderEventFunc()
 {
     return reinterpret_cast<void*>(&OnRenderEvent);
+}
+
+// For CommandBuffer.IssuePluginEventAndData: runs on Unity's render thread
+KSPRT_EXPORT void* KSPRT_GetRenderEventAndDataFunc()
+{
+    return reinterpret_cast<void*>(&OnRenderEventAndData);
 }
 
 KSPRT_EXPORT void KSPRT_Shutdown()

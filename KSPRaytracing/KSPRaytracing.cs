@@ -42,7 +42,7 @@ namespace KSPRaytracing
             WarnIfDeferredMissing();
 
             // D3D11: ray tracing on a separate D3D12 device through the native plugin (docs/D3D12Interop.md).
-            // M1: device creation and the interop test pattern (debug window).
+            // M2: the shadow pipeline with a stub instead of the ray tracing, and the interop test pattern (debug window).
             if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11)
             {
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
@@ -109,6 +109,7 @@ namespace KSPRaytracing
                 Camera camera = Utils.FindCamera(name);
                 if (camera != null)
                 {
+                    AddRaytracedShadows(camera);
                     if (camera.GetComponent<NativeTestPattern>() == null)
                         camera.gameObject.AddComponent<NativeTestPattern>();
                     added = true;
@@ -166,14 +167,16 @@ namespace KSPRaytracing
         {
             if (NativePlugin.Loaded)
             {
-                GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready" : "failed, see KSP.log"));
+                GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready (shadows: stub)" : "failed, see KSP.log"));
 
                 if (NativePlugin.Initialized && GUILayout.Button(NativeTestPattern.Show ? "Native test pattern: on" : "Native test pattern: off"))
                     NativeTestPattern.Show = !NativeTestPattern.Show;
             }
-            else if (!RaytracedShadows.IsSupported())
+
+            if (!RaytracedShadows.IsSupported())
             {
-                GUILayout.Label("Ray tracing not supported\n(needs -force-d3d12 and a DXR GPU)");
+                if (!NativePlugin.Loaded)
+                    GUILayout.Label("Ray tracing not supported\n(needs -force-d3d12 and a DXR GPU)");
             }
             else
             {
@@ -183,6 +186,13 @@ namespace KSPRaytracing
                 if (GUILayout.Button(ShadowMaskInjector.Replace ? "Shadow cascades: replaced" : "Shadow cascades: combined"))
                     ShadowMaskInjector.Replace = !ShadowMaskInjector.Replace;
 
+                if (GUILayout.Button(RaytracedShadows.ShowRawMask ? "Raw RT shadow mask: on" : "Raw RT shadow mask: off"))
+                    RaytracedShadows.ShowRawMask = !RaytracedShadows.ShowRawMask;
+            }
+
+            // Unity DXR backend only (the native one has no scene yet)
+            if (RaytracedShadows.IsSupported() && !RaytracedShadows.NativeMode)
+            {
                 if (GUILayout.Button(RaytracingScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
                     RaytracingScene.IncludeSkinned = !RaytracingScene.IncludeSkinned;
 
@@ -198,9 +208,6 @@ namespace KSPRaytracing
                         RaytracingScene.SkinnedRefreshFrames = skinnedFrames + 1;
                     GUILayout.EndHorizontal();
                 }
-
-                if (GUILayout.Button(RaytracedShadows.ShowRawMask ? "Raw RT shadow mask: on" : "Raw RT shadow mask: off"))
-                    RaytracedShadows.ShowRawMask = !RaytracedShadows.ShowRawMask;
 
                 if (GUILayout.Button(RaytracedShadows.WorldDebugView ? "RT world view: on" : "RT world view: off"))
                     RaytracedShadows.WorldDebugView = !RaytracedShadows.WorldDebugView;

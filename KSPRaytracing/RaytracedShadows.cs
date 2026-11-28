@@ -5,13 +5,15 @@ using UnityEngine.Rendering;
 
 namespace KSPRaytracing
 {
-    // Hardware ray traced shadows for the main directional light, using Unity 2019.4's experimental DXR API.
-    // Requires the game to run with -force-d3d12 on a DXR capable GPU. Works with forward rendering (stock KSP) and
-    // deferred rendering (Deferred mod).
+    // Hardware ray traced shadows for the main directional light. Works with forward rendering (stock KSP) and
+    // deferred rendering (Deferred mod). Two backends:
+    // - D3D12 (-force-d3d12): Unity 2019.4's experimental DXR API, scene in RaytracingScene.
+    // - D3D11 (native mode): the native plugin's own D3D12 device (docs/D3D12Interop.md). M2: the pipeline end to end
+    //   with a stub instead of the ray tracing.
     //
-    // Per camera: ray origins are reconstructed from the depth buffer, one shadow ray per pixel is traced into
-    // RaytracingScene, and the resulting mask is written into the sun's screen-space shadow mask by ShadowMaskInjector.
-    // Also hosts the ray tracing world debug view (primary rays from the camera into RaytracingScene).
+    // Per camera: ray origins are reconstructed from the depth buffer, one shadow ray per pixel is traced, and the
+    // resulting mask is written into the sun's screen-space shadow mask by ShadowMaskInjector.
+    // Also hosts the ray tracing world debug view (primary rays from the camera into RaytracingScene, D3D12 only).
     public class RaytracedShadows : MonoBehaviour
     {
         public static bool Enabled = true;
@@ -45,9 +47,12 @@ namespace KSPRaytracing
         public static Material LatestDebugMaterial { get; private set; }
         public static int LatestDebugFrame { get; private set; } = -1;
 
+        // D3D11 with the native plugin's D3D12 device
+        public static bool NativeMode => SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D11 && NativePlugin.Initialized;
+
         public static bool IsSupported()
         {
-            return SystemInfo.supportsRayTracing && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12;
+            return NativeMode || (SystemInfo.supportsRayTracing && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12);
         }
 
         const string ShadowRayGenName = "ShadowRayGen";
@@ -92,6 +97,10 @@ namespace KSPRaytracing
         CameraEvent shadowCameraEvent;
         bool shadowBufferAttached, forwardFadeAttached;
 
+        // Native mode: this camera's shadow view in the native plugin, and the textures it was given
+        int nativeView = -1;
+        RenderTexture nativeInput, nativeMask;
+
         Light mainLight;
         int lastLightSearchFrame = -1000;
         bool loggedCameraInfo = false;
@@ -114,16 +123,28 @@ namespace KSPRaytracing
 
             if (!IsSupported())
             {
-                Debug.Log("[KSPRaytracing] Ray traced shadows not supported (needs DXR and -force-d3d12)");
+                Debug.Log("[KSPRaytracing] Ray traced shadows not supported (needs DXR and -force-d3d12, or the native plugin on D3D11)");
                 Destroy(this);
                 return;
             }
 
-            if (!ShaderLoader.RayTracingShaders.TryGetValue("RaytracedShadows", out rayTracingShader) || ShaderLoader.Find("KSPRaytracing/ShadowInputs") == null)
+            bool hasRayTracingShader = ShaderLoader.RayTracingShaders.TryGetValue("RaytracedShadows", out rayTracingShader);
+            if ((!NativeMode && !hasRayTracingShader) || ShaderLoader.Find("KSPRaytracing/ShadowInputs") == null)
             {
                 Debug.LogError("[KSPRaytracing] Shaders not found in the bundle");
                 Destroy(this);
                 return;
+            }
+
+            if (NativeMode)
+            {
+                nativeView = NativePlugin.AllocateShadowView();
+                if (nativeView < 0)
+                {
+                    Debug.LogError($"[KSPRaytracing] No native shadow view left for camera {targetCamera.name}");
+                    Destroy(this);
+                    return;
+                }
             }
 
             inputsMaterial = new Material(ShaderLoader.Find("KSPRaytracing/ShadowInputs"));
@@ -137,10 +158,11 @@ namespace KSPRaytracing
             forwardFadeCommandBuffer.SetGlobalVector(ShadowFadeCenterAndTypeProperty,
                 new Vector4(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity, -1f));
 
-            RaytracingScene.AddUser();
+            if (!NativeMode)
+                RaytracingScene.AddUser();
             activeComponents++;
 
-            Debug.Log($"[KSPRaytracing] Ray traced shadows enabled on camera {targetCamera.name}");
+            Debug.Log($"[KSPRaytracing] Ray traced shadows enabled on camera {targetCamera.name}" + (NativeMode ? $" (native, view {nativeView})" : ""));
         }
 
         void UpdateCameraEvents()
@@ -233,7 +255,7 @@ namespace KSPRaytracing
             Light light = Enabled ? FindMainLight() : null;
 
             // Shared between cameras (near + far camera when KSP doesn't merge them): updated and built once per frame
-            if (light == null || !RaytracingScene.Update(layerMask, maxDistance, targetCamera))
+            if (light == null || (!NativeMode && !RaytracingScene.Update(layerMask, maxDistance, targetCamera)))
             {
                 ShadowMaskInjector.Deactivate();
                 return;
@@ -244,7 +266,7 @@ namespace KSPRaytracing
             Vector3 lightDir = -light.transform.forward;
             bool deferred = targetCamera.actualRenderingPath == RenderingPath.DeferredShading;
 
-            if (RaytracingScene.ClaimBuildThisFrame())
+            if (!NativeMode && RaytracingScene.ClaimBuildThisFrame())
             {
                 shadowCommandBuffer.BuildRayTracingAccelerationStructure(accelerationStructure);
                 if (RaytracingScene.DynamicStructure != null)
@@ -259,13 +281,29 @@ namespace KSPRaytracing
             inputsMaterial.SetFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
 
-            shadowCommandBuffer.SetRayTracingShaderPass(rayTracingShader, "KSPRaytracing");
-            BindStructures(shadowCommandBuffer);
-            shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowInputProperty, inputTexture);
-            shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowMaskProperty, shadowMask);
-            shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
-            shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
-            shadowCommandBuffer.DispatchRays(rayTracingShader, ShadowRayGenName, (uint)shadowMask.width, (uint)shadowMask.height, 1, targetCamera);
+            if (NativeMode)
+            {
+                // The native plugin copies the ray origins to its D3D12 device and the mask back, on the render thread
+                if (nativeInput != inputTexture || nativeMask != shadowMask)
+                {
+                    NativePlugin.SetShadowView(nativeView, inputTexture, shadowMask);
+                    nativeInput = inputTexture;
+                    nativeMask = shadowMask;
+                }
+
+                NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance);
+                shadowCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventShadows, (System.IntPtr)nativeView);
+            }
+            else
+            {
+                shadowCommandBuffer.SetRayTracingShaderPass(rayTracingShader, "KSPRaytracing");
+                BindStructures(shadowCommandBuffer);
+                shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowInputProperty, inputTexture);
+                shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowMaskProperty, shadowMask);
+                shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
+                shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
+                shadowCommandBuffer.DispatchRays(rayTracingShader, ShadowRayGenName, (uint)shadowMask.width, (uint)shadowMask.height, 1, targetCamera);
+            }
 
             ShadowMaskInjector.Activate(light, shadowMask);
 
@@ -280,7 +318,7 @@ namespace KSPRaytracing
             if (ShowRawMask)
                 debugCommandBuffer.Blit(shadowMask, BuiltinRenderTextureType.CameraTarget);
 
-            if (WorldDebugView && debugMaterial != null)
+            if (WorldDebugView && debugMaterial != null && !NativeMode)
                 RecordWorldDebugView(lightDir);
         }
 
@@ -358,7 +396,15 @@ namespace KSPRaytracing
             forwardFadeCommandBuffer.Release();
             shadowCommandBuffer = null;
 
-            RaytracingScene.RemoveUser();
+            if (nativeView >= 0)
+            {
+                NativePlugin.FreeShadowView(nativeView);
+                nativeView = -1;
+            }
+            else
+            {
+                RaytracingScene.RemoveUser();
+            }
 
             if (--activeComponents == 0)
                 ShadowMaskInjector.Release();
