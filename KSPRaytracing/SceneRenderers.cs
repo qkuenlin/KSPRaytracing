@@ -173,6 +173,7 @@ namespace KSPRaytracing
         static void OnLevelWasLoaded()
         {
             Clear();
+            NativeScene.OnSceneLoaded();
             snapshotFrames.Add(Time.frameCount);
             snapshotFrames.Add(Time.frameCount + SnapshotDelayFrames);
             checkFrame = Time.frameCount + CheckDelayFrames;

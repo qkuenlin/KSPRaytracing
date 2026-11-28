@@ -51,7 +51,7 @@ namespace KSPRaytracing
             public Mesh mesh;
             public int id;
             public SceneSources.MeshSignature signature;
-            public int lastUsedScan;
+            public float lastUsedTime;
         }
 
         class SkinnedEntry
@@ -59,7 +59,7 @@ namespace KSPRaytracing
             public Mesh mesh;
             public int id;
             public SceneSources.MeshSignature signature;
-            public int lastUsedScan;
+            public float lastUsedTime;
             public Matrix4x4[] bindposes;
         }
 
@@ -80,7 +80,9 @@ namespace KSPRaytracing
 
         const int ScanInterval = 30;      // frames between the starts of scans of the scene for new/changed objects
         const double ScanBudgetMs = 1.0;  // per frame, scans continue on the next frames
-        const int UnusedMeshScans = 4;    // scans a mesh stays registered without instances (terrain quads come and go)
+        // Meshes stay registered (with their BLAS) this long without instances, so objects that come back (EVA kerbals,
+        // flags, parts) don't wait for a readback again. Everything is released when a new scene loads.
+        const float UnusedMeshSeconds = 60f;
         const int LogInterval = 300;
 
         static readonly Dictionary<Renderer, Source> sources = new Dictionary<Renderer, Source>();
@@ -118,6 +120,20 @@ namespace KSPRaytracing
 
         static void Release()
         {
+            ReleaseScene();
+            SceneRenderers.Unregister();
+        }
+
+        // A new scene: nothing from the previous one is reused (called by SceneRenderers)
+        public static void OnSceneLoaded()
+        {
+            if (meshes.Count > 0 || skinnedMeshes.Count > 0)
+                Debug.Log($"[KSPRaytracing] Native scene: scene loaded, {meshes.Count} meshes and {skinnedMeshes.Count} skinned meshes released");
+            ReleaseScene();
+        }
+
+        static void ReleaseScene()
+        {
             foreach (var entry in meshes.Values)
                 NativePlugin.ReleaseMesh(entry.id);
             foreach (var entry in skinnedMeshes.Values)
@@ -135,7 +151,6 @@ namespace KSPRaytracing
             scanning = false;
             scanCandidates.Clear();
             scanSkinnedCandidates.Clear();
-            SceneRenderers.Unregister();
         }
 
         // Called by every camera, does the work once per frame
@@ -317,7 +332,7 @@ namespace KSPRaytracing
             scanReleased = 0;
             meshRemove.Clear();
             foreach (var kv in meshes)
-                if (kv.Value.mesh == null || scanCount - kv.Value.lastUsedScan >= UnusedMeshScans) meshRemove.Add(kv.Key);
+                if (kv.Value.mesh == null || Time.unscaledTime - kv.Value.lastUsedTime >= UnusedMeshSeconds) meshRemove.Add(kv.Key);
             foreach (int key in meshRemove)
             {
                 NativePlugin.ReleaseMesh(meshes[key].id);
@@ -327,7 +342,7 @@ namespace KSPRaytracing
 
             meshRemove.Clear();
             foreach (var kv in skinnedMeshes)
-                if (kv.Value.mesh == null || scanCount - kv.Value.lastUsedScan >= UnusedMeshScans) meshRemove.Add(kv.Key);
+                if (kv.Value.mesh == null || Time.unscaledTime - kv.Value.lastUsedTime >= UnusedMeshSeconds) meshRemove.Add(kv.Key);
             foreach (int key in meshRemove)
             {
                 NativePlugin.ReleaseMesh(skinnedMeshes[key].id);
@@ -346,7 +361,7 @@ namespace KSPRaytracing
             Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
             MeshEntry entry = GetMeshEntry(mesh, ref scanRegistered);
             if (entry == null) return;
-            entry.lastUsedScan = scanCount;
+            entry.lastUsedTime = Time.unscaledTime;
 
             if (!known)
             {
@@ -371,7 +386,7 @@ namespace KSPRaytracing
 
             SkinnedEntry skin = GetSkinnedEntry(renderer.sharedMesh, ref scanRegistered);
             if (skin == null) return;
-            skin.lastUsedScan = scanCount;
+            skin.lastUsedTime = Time.unscaledTime;
 
             Transform[] bones = renderer.bones;
             if (bones == null || bones.Length == 0 || bones.Length != skin.bindposes.Length) return;
