@@ -37,9 +37,34 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void ShutdownFn();
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate int PopLogFn(StringBuilder buffer, int size);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetTestPatternTargetFn(IntPtr d3d11Texture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetTimeFn(float time);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate IntPtr GetRenderEventFuncFn();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetDebugLayerFn([MarshalAs(UnmanagedType.I1)] bool enabled);
+
         static InitializeFn initialize;
         static GetStatusFn getStatus;
         static ShutdownFn shutdown;
+        static PopLogFn popLog;
+        static SetTestPatternTargetFn setTestPatternTarget;
+        static SetTimeFn setTime;
+        static SetDebugLayerFn setDebugLayer;
+
+        // For CommandBuffer.IssuePluginEvent (runs on Unity's render thread)
+        public static IntPtr RenderEventFunc { get; private set; }
+
+        // Keep in sync with RenderEvent in Plugin.cpp
+        public const int RenderEventTestPattern = 1;
 
         public static bool Load()
         {
@@ -63,8 +88,18 @@ namespace KSPRaytracing
             initialize = GetExport<InitializeFn>(module, "KSPRT_Initialize");
             getStatus = GetExport<GetStatusFn>(module, "KSPRT_GetStatus");
             shutdown = GetExport<ShutdownFn>(module, "KSPRT_Shutdown");
+            popLog = GetExport<PopLogFn>(module, "KSPRT_PopLog");
+            setTestPatternTarget = GetExport<SetTestPatternTargetFn>(module, "KSPRT_SetTestPatternTarget");
+            setTime = GetExport<SetTimeFn>(module, "KSPRT_SetTime");
+            setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
+            var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
 
-            Loaded = initialize != null && getStatus != null && shutdown != null;
+            Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
+                     setTestPatternTarget != null && setTime != null && setDebugLayer != null && getRenderEventFunc != null;
+
+            if (Loaded)
+                RenderEventFunc = getRenderEventFunc();
+
             return Loaded;
         }
 
@@ -81,10 +116,12 @@ namespace KSPRaytracing
         }
 
         // Creates the D3D12 device next to Unity's D3D11 device (taken from any texture's native pointer)
-        public static bool Initialize()
+        public static bool Initialize(bool debugLayer)
         {
             if (Initialized) return true;
             if (!Load()) return false;
+
+            setDebugLayer(debugLayer);
 
             Initialized = initialize(Texture2D.whiteTexture.GetNativeTexturePtr());
             Debug.Log($"[KSPRaytracing] Native D3D12: {GetStatus()}");
@@ -99,6 +136,35 @@ namespace KSPRaytracing
             var buffer = new StringBuilder(length + 1);
             getStatus(buffer, buffer.Capacity);
             return buffer.ToString();
+        }
+
+        // Copies the native plugin's messages (including NVRHI's) into KSP.log, call once per frame
+        public static void DrainLog()
+        {
+            if (!Loaded) return;
+
+            var buffer = new StringBuilder(256);
+            for (int i = 0; i < 100; i++)
+            {
+                int length = popLog(null, 0);
+                if (length < 0) break;
+
+                buffer.Capacity = Math.Max(buffer.Capacity, length + 1);
+                buffer.Length = 0;
+                popLog(buffer, buffer.Capacity);
+                Debug.Log($"[KSPRaytracing] Native: {buffer}");
+            }
+        }
+
+        public static void SetTestPatternTarget(RenderTexture texture)
+        {
+            if (!Initialized) return;
+            setTestPatternTarget(texture != null ? texture.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        public static void SetTime(float time)
+        {
+            if (Initialized) setTime(time);
         }
 
         public static void Shutdown()

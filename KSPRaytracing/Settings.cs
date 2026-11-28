@@ -20,6 +20,9 @@ namespace KSPRaytracing
 
         [Persistent] public bool warnWithoutDeferred = true;
 
+        // D3D11 native plugin: D3D12 debug layer messages in KSP.log (slow, needs the Windows "Graphics Tools" feature)
+        [Persistent] public bool nativeDebugLayer = true;
+
         [Persistent] public KeyCode guiModifierKey1 = KeyCode.LeftControl;
         [Persistent] public KeyCode guiModifierKey2 = KeyCode.LeftAlt;
         [Persistent] public KeyCode guiKey = KeyCode.R;

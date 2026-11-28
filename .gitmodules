@@ -1,0 +1,3 @@
+[submodule "native/external/nvrhi"]
+	path = native/external/nvrhi
+	url = https://github.com/NVIDIA-RTX/NVRHI.git

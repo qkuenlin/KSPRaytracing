@@ -1,19 +1,54 @@
 cmake_minimum_required(VERSION 3.20)
 project(KSPRaytracingNative LANGUAGES CXX)
 
-# Native D3D12 side of KSPRaytracing: a D3D12 device next to Unity's D3D11 device (see docs/D3D12Interop.md)
+# Native D3D12 side of KSPRaytracing: a D3D12 device next to Unity's D3D11 device (see docs/D3D12Interop.md),
+# with NVRHI on top for the D3D12 boilerplate (command lists, barriers, descriptors, acceleration structures).
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>") # static CRT, no redistributable needed
+# Static CRT for us and NVRHI: no Visual C++ redistributable needed by players
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# NVRHI: D3D12 backend only (fetches Microsoft's DirectX-Headers at configure time)
+set(NVRHI_WITH_DX12 ON CACHE BOOL "" FORCE)
+set(NVRHI_WITH_VULKAN OFF CACHE BOOL "" FORCE)
+set(NVRHI_WITH_VALIDATION OFF CACHE BOOL "" FORCE)
+set(NVRHI_WITH_RTXMU OFF CACHE BOOL "" FORCE)
+set(NVRHI_INSTALL OFF CACHE BOOL "" FORCE)
+set(NVRHI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+add_subdirectory(external/nvrhi EXCLUDE_FROM_ALL)
+
+# Shaders: compiled with dxc into headers embedded in the DLL
+set(SHADER_MODEL 6_5) # inline RayQuery
+# Windows SDK dxc (newest SDK first)
+file(GLOB SDK_DXC_DIRS LIST_DIRECTORIES true "C:/Program Files (x86)/Windows Kits/10/bin/10.*/x64")
+list(SORT SDK_DXC_DIRS COMPARE NATURAL ORDER DESCENDING)
+find_program(DXC dxc HINTS ${SDK_DXC_DIRS} REQUIRED)
+message(STATUS "dxc: ${DXC}")
+
+set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+set(SHADER_HEADERS)
+foreach(SHADER TestPattern)
+    set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
+    set(OUT "${SHADER_OUT}/${SHADER}.h")
+    add_custom_command(OUTPUT "${OUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
+        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -Fh "${OUT}" -Vn g_${SHADER}CS "${SRC}"
+        DEPENDS "${SRC}"
+        COMMENT "dxc ${SHADER}.hlsl")
+    list(APPEND SHADER_HEADERS "${OUT}")
+endforeach()
 
 add_library(KSPRaytracingNative SHARED
     src/Plugin.cpp
+    ${SHADER_HEADERS}
 )
 
+target_include_directories(KSPRaytracingNative PRIVATE "${SHADER_OUT}")
 target_compile_definitions(KSPRaytracingNative PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(KSPRaytracingNative PRIVATE /W4 /permissive-)
-target_link_libraries(KSPRaytracingNative PRIVATE d3d11 d3d12 dxgi dxguid)
+# nvrhi_d3d12 brings DirectX-Headers (<directx/d3d12.h>) and DirectX-Guids
+target_link_libraries(KSPRaytracingNative PRIVATE nvrhi nvrhi_d3d12 d3d11 dxgi)
 
 # Copy into the repo's GameData and, if KSPDir.props exists, into the KSP install.
 # PluginData, not Plugins: KSP tries to load every .dll elsewhere in GameData as a C# assembly, which fails on a native

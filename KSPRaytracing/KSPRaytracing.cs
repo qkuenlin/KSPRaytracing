@@ -42,10 +42,14 @@ namespace KSPRaytracing
             WarnIfDeferredMissing();
 
             // D3D11: ray tracing on a separate D3D12 device through the native plugin (docs/D3D12Interop.md).
-            // M0: only creates the device and reports what the GPU supports.
+            // M1: device creation and the interop test pattern (debug window).
             if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11)
             {
-                NativePlugin.Initialize();
+                if (NativePlugin.Initialize(settings.nativeDebugLayer))
+                {
+                    SceneManager.sceneLoaded += OnSceneLoadedNative;
+                    OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
+                }
                 return;
             }
 
@@ -84,7 +88,36 @@ namespace KSPRaytracing
         void OnDestroy()
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            SceneManager.sceneLoaded -= OnSceneLoadedNative;
             GameEvents.OnCameraChange.Remove(OnCameraChange);
+        }
+
+        void Update()
+        {
+            NativePlugin.DrainLog();
+            NativePlugin.SetTime(Time.time);
+        }
+
+        // D3D11 + native plugin: KSP uses a single local camera, "Camera 00" (and "Main Camera" in the editors)
+        void OnSceneLoadedNative(Scene scene, LoadSceneMode mode)
+        {
+            Debug.Log("[KSPRaytracing] Cameras: " + string.Join(", ", Camera.allCameras.Select(c => $"{c.name} (depth {c.depth})")));
+
+            bool added = false;
+            foreach (string name in new[] { "Camera 00", "Main Camera" })
+            {
+                Camera camera = Utils.FindCamera(name);
+                if (camera != null)
+                {
+                    if (camera.GetComponent<NativeTestPattern>() == null)
+                        camera.gameObject.AddComponent<NativeTestPattern>();
+                    added = true;
+                }
+            }
+
+            // Other scenes (main menu): Unity's main camera, for the interop test pattern
+            if (!added && Camera.main != null && Camera.main.GetComponent<NativeTestPattern>() == null)
+                Camera.main.gameObject.AddComponent<NativeTestPattern>();
         }
 
         void OnSceneLoaded(Scene scene, LoadSceneMode mode)
@@ -131,7 +164,14 @@ namespace KSPRaytracing
 
         void DrawWindow(int id)
         {
-            if (!RaytracedShadows.IsSupported())
+            if (NativePlugin.Loaded)
+            {
+                GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready" : "failed, see KSP.log"));
+
+                if (NativePlugin.Initialized && GUILayout.Button(NativeTestPattern.Show ? "Native test pattern: on" : "Native test pattern: off"))
+                    NativeTestPattern.Show = !NativeTestPattern.Show;
+            }
+            else if (!RaytracedShadows.IsSupported())
             {
                 GUILayout.Label("Ray tracing not supported\n(needs -force-d3d12 and a DXR GPU)");
             }
