@@ -22,6 +22,7 @@
 #include <nvrhi/d3d12.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -428,6 +429,19 @@ namespace
         case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
         case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
         case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: return "BuildRaytracingAccelerationStructure";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: return "CopyTiles";
+        case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
+        case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
+        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: return "CopyRaytracingAccelerationStructure";
+        case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EmitRaytracingAccelerationStructurePostbuildInfo";
+        case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DispatchRays";
+        case D3D12_AUTO_BREADCRUMB_OP_BARRIER: return "Barrier";
         default: return "other";
         }
     }
@@ -450,9 +464,13 @@ namespace
                 UINT completed = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
                 if (completed >= node->BreadcrumbCount) continue; // finished command lists aren't interesting
 
-                std::string ops;
-                for (UINT i = 0; i < node->BreadcrumbCount && i < 32; i++)
-                    ops += std::string(i ? ", " : "") + (i == completed ? ">" : "") + BreadcrumbOpName(node->pCommandHistory[i]);
+                // Around the first operation that didn't complete (marked with >), with indices
+                UINT first = completed > 12 ? completed - 12 : 0;
+                UINT last = completed + 12 < node->BreadcrumbCount ? completed + 12 : node->BreadcrumbCount;
+                std::string ops = first > 0 ? "... " : "";
+                for (UINT i = first; i < last; i++)
+                    ops += std::string(i > first ? ", " : "") + (i == completed ? ">" : "") + std::to_string(i) + ":" + BreadcrumbOpName(node->pCommandHistory[i]);
+                if (last < node->BreadcrumbCount) ops += ", ...";
 
                 Log(std::string("DRED: command list '") + (node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?") +
                     "' completed " + std::to_string(completed) + "/" + std::to_string(node->BreadcrumbCount) + " ops: " + ops);
@@ -969,6 +987,23 @@ namespace
             }
         }
 
+        // Non-finite or absurd positions (broken modded meshes) make acceleration structures fault on some drivers:
+        // triangles using them are dropped below
+        std::vector<bool> badVertex;
+        int badVertices = 0;
+        for (int i = 0; i < request.vertexCount; i++)
+        {
+            const float* position = &geometry.positions[static_cast<size_t>(i) * 3];
+            if (!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]) ||
+                std::fabs(position[0]) > 1e7f || std::fabs(position[1]) > 1e7f || std::fabs(position[2]) > 1e7f)
+            {
+                if (badVertex.empty()) badVertex.assign(request.vertexCount, false);
+                badVertex[i] = true;
+                badVertices++;
+            }
+        }
+        int droppedTriangles = 0;
+
         const UINT indexSize = request.index32 ? 4 : 2;
 
         for (size_t s = 0; s + 2 < request.submeshes.size(); s += 3)
@@ -988,24 +1023,48 @@ namespace
             uint32_t outStart = static_cast<uint32_t>(geometry.indices.size());
             uint32_t maxIndex = geometry.vertexCount - baseVertex;
 
-            for (uint32_t i = 0; i < count; i++)
+            for (uint32_t t = 0; t < count; t += 3)
             {
-                uint32_t index;
-                if (request.index32) memcpy(&index, indices + (static_cast<size_t>(start) + i) * 4, 4);
-                else { uint16_t i16; memcpy(&i16, indices + (static_cast<size_t>(start) + i) * 2, 2); index = i16; }
-
-                if (index >= maxIndex)
+                uint32_t triangle[3];
+                for (uint32_t k = 0; k < 3; k++)
                 {
-                    Log("scene: mesh " + std::to_string(request.id) + " has indices out of range");
-                    return false;
+                    uint32_t index;
+                    if (request.index32) memcpy(&index, indices + (static_cast<size_t>(start) + t + k) * 4, 4);
+                    else { uint16_t i16; memcpy(&i16, indices + (static_cast<size_t>(start) + t + k) * 2, 2); index = i16; }
+
+                    if (index >= maxIndex)
+                    {
+                        Log("scene: mesh " + std::to_string(request.id) + " has indices out of range");
+                        return false;
+                    }
+                    triangle[k] = index;
                 }
-                geometry.indices.push_back(index);
+
+                if (!badVertex.empty() && (badVertex[triangle[0] + baseVertex] || badVertex[triangle[1] + baseVertex] || badVertex[triangle[2] + baseVertex]))
+                {
+                    droppedTriangles++;
+                    continue;
+                }
+                geometry.indices.insert(geometry.indices.end(), triangle, triangle + 3);
             }
 
-            geometry.ranges.push_back({ outStart, count, baseVertex });
+            uint32_t kept = static_cast<uint32_t>(geometry.indices.size()) - outStart;
+            if (kept > 0)
+                geometry.ranges.push_back({ outStart, kept, baseVertex });
         }
 
+        if (badVertices > 0)
+            Log("scene: mesh " + std::to_string(request.id) + " has " + std::to_string(badVertices) + " non-finite or huge vertices, " +
+                std::to_string(droppedTriangles) + " triangles dropped");
+
         return !geometry.ranges.empty();
+    }
+
+    bool IsSane(const float* values, size_t count, float limit)
+    {
+        for (size_t i = 0; i < count; i++)
+            if (!std::isfinite(values[i]) || std::fabs(values[i]) > limit) return false;
+        return true;
     }
 
     // Render thread, D3D11 side of the scene updates: applies releases, copies newly registered meshes to staging
@@ -1238,6 +1297,14 @@ namespace
             if (meshFound == g_skinnedMeshes.end() || pose.second.size() != static_cast<size_t>(instance.boneCount) * 12) continue;
             const SkinnedMesh& mesh = meshFound->second;
 
+            static int badPoseWarnings = 0;
+            if (!IsSane(pose.second.data(), pose.second.size(), 1e7f))
+            {
+                if (badPoseWarnings++ < 10)
+                    Log("scene: skinned instance " + std::to_string(pose.first) + " has non-finite or huge bone matrices, pose skipped");
+                continue;
+            }
+
             // 3x4 matrices as rows of float4: same layout
             g_commandList->writeBuffer(instance.bones, pose.second.data(), pose.second.size() * 4);
 
@@ -1352,6 +1419,14 @@ namespace
         g_tlasMissingBlas = 0;
         for (const InstanceData& instance : g_frameInstances)
         {
+            static int badTransformWarnings = 0;
+            if (!IsSane(instance.transform, 12, 1e7f))
+            {
+                if (badTransformWarnings++ < 10)
+                    Log("scene: instance of mesh " + std::to_string(instance.meshId) + " has a non-finite or huge transform, skipped");
+                continue;
+            }
+
             nvrhi::rt::IAccelStruct* blas = nullptr;
             auto mesh = g_meshes.find(instance.meshId);
             if (mesh != g_meshes.end())
@@ -1984,6 +2059,12 @@ KSPRT_EXPORT void KSPRT_RegisterSkinnedMesh(int id, const float* positions, cons
                                             const int* indices, int indexCount)
 {
     if (!positions || !boneIndices || !boneWeights || !indices || vertexCount <= 0 || indexCount < 3) return;
+
+    if (!IsSane(positions, static_cast<size_t>(vertexCount) * 3, 1e7f) || !IsSane(boneWeights, static_cast<size_t>(vertexCount) * 4, 1e3f))
+    {
+        Log("scene: skinned mesh " + std::to_string(id) + " has non-finite or huge positions or weights, not used");
+        return;
+    }
 
     SkinnedMeshData data;
     data.id = id;

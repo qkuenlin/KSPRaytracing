@@ -28,6 +28,10 @@ namespace KSPRaytracing
         public static int LastScanRenderers { get; private set; }
         public static int SourceCount => sources.Count;
         public static int SkinnedSourceCount { get; private set; }
+
+        // Filters of the latest update, for SceneRenderers' check
+        public static int LastLayerMask { get; private set; }
+        public static float LastTerrainDistance { get; private set; }
         static readonly System.Diagnostics.Stopwatch updateStopwatch = new System.Diagnostics.Stopwatch();
 
         // Keep in sync with InstanceData in Plugin.cpp
@@ -94,12 +98,16 @@ namespace KSPRaytracing
 
         // Scan in progress
         static bool scanning;
-        static MeshRenderer[] scanCandidates;
-        static SkinnedMeshRenderer[] scanSkinnedCandidates;
+        static readonly List<MeshRenderer> scanCandidates = new List<MeshRenderer>();
+        static readonly List<SkinnedMeshRenderer> scanSkinnedCandidates = new List<SkinnedMeshRenderer>();
         static int scanCandidate, scanSkinnedCandidate, scanFrames, scanRegistered, scanReleased;
         static double scanMs, scanFindMs, maxScanFrameMs;
 
-        public static void AddUser() => users++;
+        public static void AddUser()
+        {
+            if (users++ == 0)
+                SceneRenderers.Register();
+        }
 
         public static void RemoveUser()
         {
@@ -125,8 +133,9 @@ namespace KSPRaytracing
             lastUpdateFrame = -1;
             lastScanFrame = -1000;
             scanning = false;
-            scanCandidates = null;
-            scanSkinnedCandidates = null;
+            scanCandidates.Clear();
+            scanSkinnedCandidates.Clear();
+            SceneRenderers.Unregister();
         }
 
         // Called by every camera, does the work once per frame
@@ -135,8 +144,11 @@ namespace KSPRaytracing
             if (lastUpdateFrame == Time.frameCount) return;
             lastUpdateFrame = Time.frameCount;
             updateStopwatch.Restart();
+            LastLayerMask = layerMask;
+            LastTerrainDistance = terrainDistance;
 
-            if (!scanning && Time.frameCount - lastScanFrame >= ScanInterval)
+            // Periodic scans, and right away when KSP events changed the scene
+            if (!scanning && (Time.frameCount - lastScanFrame >= ScanInterval || SceneRenderers.ConsumeScanRequest()))
                 StartScan(camera);
             if (scanning && ContinueScan(layerMask, terrainDistance))
                 scanning = false;
@@ -229,8 +241,7 @@ namespace KSPRaytracing
 
             stopwatch.Restart();
             SceneSources.BeginScan(camera);
-            scanCandidates = UnityEngine.Object.FindObjectsOfType<MeshRenderer>();
-            scanSkinnedCandidates = IncludeSkinned ? UnityEngine.Object.FindObjectsOfType<SkinnedMeshRenderer>() : new SkinnedMeshRenderer[0];
+            SceneRenderers.Collect(scanCandidates, scanSkinnedCandidates, IncludeSkinned);
             scanCandidate = scanSkinnedCandidate = 0;
             scanFindMs = stopwatch.Elapsed.TotalMilliseconds;
             scanning = true;
@@ -242,19 +253,20 @@ namespace KSPRaytracing
             if (scanFrames++ > 0) stopwatch.Restart(); // the first frame's budget includes the find
             int checkedCount = 0;
 
-            while (scanCandidate < scanCandidates.Length)
-            {
-                if ((++checkedCount & 15) == 0 && stopwatch.Elapsed.TotalMilliseconds > ScanBudgetMs) break;
-                ProcessRenderer(scanCandidates[scanCandidate++], layerMask, terrainDistance);
-            }
-
-            while (scanCandidate >= scanCandidates.Length && scanSkinnedCandidate < scanSkinnedCandidates.Length)
+            // Skinned first (a few dozen, kerbals appear in the scan's first frame), then the meshes, dynamic ones first
+            while (scanSkinnedCandidate < scanSkinnedCandidates.Count)
             {
                 if ((++checkedCount & 15) == 0 && stopwatch.Elapsed.TotalMilliseconds > ScanBudgetMs) break;
                 ProcessSkinned(scanSkinnedCandidates[scanSkinnedCandidate++], layerMask, terrainDistance);
             }
 
-            bool done = scanCandidate >= scanCandidates.Length && scanSkinnedCandidate >= scanSkinnedCandidates.Length;
+            while (scanSkinnedCandidate >= scanSkinnedCandidates.Count && scanCandidate < scanCandidates.Count)
+            {
+                if ((++checkedCount & 15) == 0 && stopwatch.Elapsed.TotalMilliseconds > ScanBudgetMs) break;
+                ProcessRenderer(scanCandidates[scanCandidate++], layerMask, terrainDistance);
+            }
+
+            bool done = scanCandidate >= scanCandidates.Count && scanSkinnedCandidate >= scanSkinnedCandidates.Count;
             if (done)
                 FinishScan();
 
@@ -266,7 +278,7 @@ namespace KSPRaytracing
                 LastScanMs = scanMs;
                 LastScanFindMs = scanFindMs;
                 LastScanFrames = scanFrames;
-                LastScanRenderers = scanCandidates.Length + scanSkinnedCandidates.Length;
+                LastScanRenderers = scanCandidates.Count + scanSkinnedCandidates.Count;
 
                 int skinnedSources = 0;
                 foreach (var source in sources.Values)
@@ -278,12 +290,13 @@ namespace KSPRaytracing
                     lastLogFrame = Time.frameCount;
                     Debug.Log($"[KSPRaytracing] Native scene: {sources.Count} instances, {meshes.Count} meshes + {skinnedMeshes.Count} skinned ({scanRegistered} new, " +
                               $"{scanReleased} released, {unsupportedMeshes.Count} unsupported), scan {scanMs:F1} ms over {scanFrames} frames " +
-                              $"(find {scanFindMs:F1} ms for {scanCandidates.Length + scanSkinnedCandidates.Length} renderers, longest frame {maxScanFrameMs:F1} ms)");
+                              $"(collect {scanFindMs:F1} ms: {scanCandidates.Count + scanSkinnedCandidates.Count} candidates from {SceneRenderers.GroupCount} groups, " +
+                              $"{SceneRenderers.SnapshotCount} in the scene snapshot, {SceneRenderers.TerrainCount} terrain quads; longest frame {maxScanFrameMs:F1} ms)");
                     maxScanFrameMs = 0;
                 }
 
-                scanCandidates = null;
-                scanSkinnedCandidates = null;
+                scanCandidates.Clear();
+                scanSkinnedCandidates.Clear();
             }
 
             return done;

@@ -52,6 +52,7 @@
     <Compile Include="NativePlugin.cs" />
     <Compile Include="NativeTestPattern.cs" />
     <Compile Include="NativeScene.cs" />
+    <Compile Include="SceneRenderers.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildBinPath)\Microsoft.CSharp.targets" />
   <!-- Copy the plugin (and the default config if missing) into the KSP install -->

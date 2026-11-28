@@ -164,7 +164,8 @@ namespace KSPRaytracing
                 $"  {latest.staticMeshes} meshes, {latest.skinnedMeshes} skinned meshes for {latest.skinnedInstances} skinned renderers" +
                 (latest.pendingReadbacks > 0 ? $"\n  {latest.pendingReadbacks} meshes being read back" : "") + "\n" +
                 $"CPU: update {statsUpdateMsSum / n:F2} ms per frame ({NativeScene.SourceCount} renderers, {NativeScene.SkinnedSourceCount} skinned)\n" +
-                $"  scan {NativeScene.LastScanMs:F1} ms over {NativeScene.LastScanFrames} frames (find {NativeScene.LastScanFindMs:F1} ms, {NativeScene.LastScanRenderers} renderers)\n" +
+                $"  scan {NativeScene.LastScanMs:F1} ms over {NativeScene.LastScanFrames} frames (collect {NativeScene.LastScanFindMs:F1} ms, {NativeScene.LastScanRenderers} candidates)\n" +
+                $"  candidates: {SceneRenderers.GroupCount} groups, {SceneRenderers.SnapshotCount} scene snapshot, {SceneRenderers.TerrainCount} terrain quads\n" +
                 $"GPU memory: {Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)}\n" +
                 $"  BLAS {Megabytes(latest.staticBlasBytes)}, geometry {Megabytes(latest.staticGeometryBytes)}, skinned {Megabytes(latest.skinnedBytes)}\n" +
                 $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}";
@@ -277,6 +278,10 @@ namespace KSPRaytracing
                 {
                     if (GUILayout.Button(NativeScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
                         NativeScene.IncludeSkinned = !NativeScene.IncludeSkinned;
+
+                    // Logs the valid renderers the event based collection misses (one full scene search)
+                    if (GUILayout.Button("Check scene renderers"))
+                        SceneRenderers.RequestCheck();
                 }
                 else
                 {
