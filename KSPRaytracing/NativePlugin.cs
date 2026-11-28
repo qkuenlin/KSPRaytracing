@@ -68,6 +68,9 @@ namespace KSPRaytracing
         delegate void SetDebugLayerFn([MarshalAs(UnmanagedType.I1)] bool enabled);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetSkinnedRefitFn([MarshalAs(UnmanagedType.I1)] bool enabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -108,6 +111,7 @@ namespace KSPRaytracing
         static SetTimeFn setTime;
         static GetStatsFn getStats;
         static SetDebugLayerFn setDebugLayer;
+        static SetSkinnedRefitFn setSkinnedRefit;
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
         static RegisterMeshFn registerMesh;
@@ -159,6 +163,7 @@ namespace KSPRaytracing
             setTime = GetExport<SetTimeFn>(module, "KSPRT_SetTime");
             getStats = GetExport<GetStatsFn>(module, "KSPRT_GetStats");
             setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
+            setSkinnedRefit = GetExport<SetSkinnedRefitFn>(module, "KSPRT_SetSkinnedRefit");
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
@@ -173,7 +178,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setShadowView != null && setShadowParams != null &&
+                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
                      registerMesh != null && releaseMesh != null && setInstances != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -345,6 +350,18 @@ namespace KSPRaytracing
         {
             stats = default(Stats);
             return Initialized && getStats(out stats, Marshal.SizeOf(typeof(Stats)));
+        }
+
+        // Skinned BLASes refit every frame, or fully rebuilt (diagnostics)
+        static bool skinnedRefit = true;
+        public static bool SkinnedRefit
+        {
+            get => skinnedRefit;
+            set
+            {
+                skinnedRefit = value;
+                if (Loaded) setSkinnedRefit(value);
+            }
         }
 
         public static void SetTime(float time)

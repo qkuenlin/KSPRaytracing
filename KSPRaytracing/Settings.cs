@@ -26,6 +26,9 @@ namespace KSPRaytracing
         // D3D11 native plugin: skinned meshes (kerbals, flags, launch clamp hoses), skinned on the GPU every frame
         [Persistent] public bool nativeIncludeSkinned = true;
 
+        // D3D11 native plugin: skinned BLASes refit every frame (false: fully rebuilt every frame, slower)
+        [Persistent] public bool nativeSkinnedRefit = true;
+
         [Persistent] public KeyCode guiModifierKey1 = KeyCode.LeftControl;
         [Persistent] public KeyCode guiModifierKey2 = KeyCode.LeftAlt;
         [Persistent] public KeyCode guiKey = KeyCode.R;

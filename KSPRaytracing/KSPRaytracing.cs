@@ -57,6 +57,7 @@ namespace KSPRaytracing
             {
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
                 {
+                    NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
                     SceneManager.sceneLoaded += OnSceneLoadedNative;
                     GameEvents.OnCameraChange.Add(OnCameraChange);
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
@@ -278,6 +279,9 @@ namespace KSPRaytracing
                 {
                     if (GUILayout.Button(NativeScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
                         NativeScene.IncludeSkinned = !NativeScene.IncludeSkinned;
+
+                    if (NativeScene.IncludeSkinned && GUILayout.Button(NativePlugin.SkinnedRefit ? "Skinned BLAS: refit" : "Skinned BLAS: rebuild"))
+                        NativePlugin.SkinnedRefit = !NativePlugin.SkinnedRefit;
 
                     // Logs the valid renderers the event based collection misses (one full scene search)
                     if (GUILayout.Button("Check scene renderers"))

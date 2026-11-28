@@ -86,6 +86,7 @@ namespace
     // log, and DRED breadcrumbs / page fault info logged when the device is removed
     bool g_debugLayer = false;
     bool g_deviceLost = false;
+    std::atomic<bool> g_skinnedRefit { true }; // false: skinned BLASes are fully rebuilt every frame (diagnostics)
     DWORD g_infoQueueCookie = 0;
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -304,6 +305,43 @@ namespace
     nvrhi::BindingLayoutHandle g_skinningLayout;
     nvrhi::ComputePipelineHandle g_skinningPipeline;
     std::vector<MeshReadback> g_readbacks;
+
+    // Released scene resources (BLASes, skinned buffers, replaced TLASes), destroyed once the GPU is done with every
+    // command list that may still use them. NVRHI keeps a TLAS's BLASes alive only until the TLAS is rebuilt on the
+    // CPU, while the GPU may still be tracing the previous frame's TLAS: a BLAS released meanwhile was freed under it
+    // (GPU page fault, device removed, seen with heavy GPU load).
+    struct RetiredResources
+    {
+        uint64_t fenceValue; // the shared fence reaches it once the GPU finished the work submitted before the release
+        std::vector<nvrhi::RefCountPtr<nvrhi::IResource>> resources;
+    };
+    std::deque<RetiredResources> g_retired;
+    size_t g_retiredCount = 0;
+
+    void Retire(nvrhi::IResource* resource)
+    {
+        if (!resource) return;
+
+        // Every command list submitted so far signals the fence at most at g_fenceValue; the one being recorded now
+        // signals at most 2 above it (D3D11 then D3D12)
+        uint64_t value = g_fenceValue + 2;
+        if (g_retired.empty() || g_retired.back().fenceValue != value)
+            g_retired.push_back({ value, {} });
+        g_retired.back().resources.emplace_back(resource);
+        g_retiredCount++;
+    }
+
+    void CollectRetired()
+    {
+        if (g_retired.empty() || !g_fence12) return;
+
+        uint64_t completed = g_fence12->GetCompletedValue();
+        while (!g_retired.empty() && g_retired.front().fenceValue <= completed)
+        {
+            g_retiredCount -= g_retired.front().resources.size();
+            g_retired.pop_front();
+        }
+    }
     struct NativeMesh { nvrhi::rt::AccelStructHandle blas; uint64_t geometryBytes = 0, blasBytes = 0; };
     std::unordered_map<int, NativeMesh> g_meshes;
     std::vector<InstanceData> g_frameInstances;
@@ -482,10 +520,19 @@ namespace
         {
             char va[32];
             snprintf(va, sizeof(va), "0x%llX", static_cast<unsigned long long>(pageFault.PageFaultVA));
-            std::string names;
-            for (auto* node = pageFault.pHeadExistingAllocationNode; node; node = node->pNext)
-                names += std::string(names.empty() ? "" : ", ") + (node->ObjectNameA ? node->ObjectNameA : "?");
-            Log(std::string("DRED: page fault at ") + va + ", allocations nearby: " + (names.empty() ? "none" : names));
+
+            auto describe = [](const D3D12_DRED_ALLOCATION_NODE* head)
+            {
+                std::string names;
+                int count = 0;
+                for (auto* node = head; node && count < 20; node = node->pNext, count++)
+                    names += std::string(names.empty() ? "" : ", ") + (node->ObjectNameA ? node->ObjectNameA : "?") +
+                             " (type " + std::to_string(static_cast<int>(node->AllocationType)) + ")";
+                return names.empty() ? std::string("none") : names;
+            };
+
+            Log(std::string("DRED: page fault at ") + va + ", live allocations there: " + describe(pageFault.pHeadExistingAllocationNode) +
+                "; recently freed there: " + describe(pageFault.pHeadRecentFreedAllocationNode));
         }
     }
 
@@ -533,6 +580,8 @@ namespace
         g_tlasCapacity = 0;
         g_tlasGeneration = ~0ull;
         g_blasBytes = 0;
+        g_retired.clear();
+        g_retiredCount = 0;
     }
 
     void ReleaseShadowViews()
@@ -1089,8 +1138,26 @@ namespace
 
         for (int id : releases)
         {
-            g_skinnedMeshes.erase(id);
-            g_skinnedInstances.erase(id);
+            auto skinnedMesh = g_skinnedMeshes.find(id);
+            if (skinnedMesh != g_skinnedMeshes.end())
+            {
+                Retire(skinnedMesh->second.bindPositions);
+                Retire(skinnedMesh->second.boneIndices);
+                Retire(skinnedMesh->second.boneWeights);
+                Retire(skinnedMesh->second.indices);
+                g_skinnedMeshes.erase(skinnedMesh);
+            }
+
+            auto skinnedInstance = g_skinnedInstances.find(id);
+            if (skinnedInstance != g_skinnedInstances.end())
+            {
+                Retire(skinnedInstance->second.blas);
+                Retire(skinnedInstance->second.posed);
+                Retire(skinnedInstance->second.bones);
+                Retire(skinnedInstance->second.bindings);
+                g_skinnedInstances.erase(skinnedInstance);
+            }
+
             g_framePoses.erase(id);
             for (size_t i = 0; i < g_pendingSkinnedMeshes.size(); i++)
             {
@@ -1113,6 +1180,7 @@ namespace
             if (mesh != g_meshes.end())
             {
                 g_blasBytes -= mesh->second.geometryBytes;
+                Retire(mesh->second.blas);
                 g_meshes.erase(mesh);
             }
             for (size_t i = 0; i < g_readbacks.size(); i++)
@@ -1324,7 +1392,7 @@ namespace
             nvrhi::rt::GeometryDesc geometry = nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque);
 
             auto flags = nvrhi::rt::AccelStructBuildFlags::AllowUpdate | nvrhi::rt::AccelStructBuildFlags::PreferFastBuild;
-            if (instance.built && instance.refits < SkinnedRebuildInterval)
+            if (instance.built && instance.refits < SkinnedRebuildInterval && g_skinnedRefit.load())
             {
                 flags = flags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate;
                 instance.refits++;
@@ -1460,6 +1528,7 @@ namespace
             size_t capacity = 1024;
             while (capacity < g_instanceDescs.size()) capacity *= 2;
 
+            Retire(g_tlas);
             g_tlas = g_device->createAccelStruct(nvrhi::rt::AccelStructDesc()
                 .setTopLevelMaxInstances(capacity)
                 .setBuildFlags(nvrhi::rt::AccelStructBuildFlags::PreferFastBuild)
@@ -1476,7 +1545,7 @@ namespace
         if (g_tlasBuilds++ % 600 == 0)
             Log("scene: " + std::to_string(g_tlasInstances) + " instances, " + std::to_string(g_tlasMissingBlas) + " waiting for their mesh, " +
                 std::to_string(g_meshes.size()) + " meshes (" + std::to_string(g_blasBytes / (1024 * 1024)) + " MB of geometry), " +
-                std::to_string(g_skinnedInstances.size()) + " skinned, " +
+                std::to_string(g_skinnedInstances.size()) + " skinned, " + std::to_string(g_retiredCount) + " retired, " +
                 std::to_string(g_readbacks.size()) + " being read back");
     }
 
@@ -1671,6 +1740,7 @@ namespace
             return;
 
         BeginStatsFrame();
+        CollectRetired();
 
         ShadowConstants constants = {};
         if (!UpdateShadowView(index, constants))
@@ -2125,6 +2195,12 @@ KSPRT_EXPORT void KSPRT_SetInstances(const InstanceData* instances, int count)
 KSPRT_EXPORT void KSPRT_SetDebugLayer(bool enabled)
 {
     g_debugLayer = enabled;
+}
+
+// Skinned BLASes refit every frame (true) or fully rebuilt every frame (false, slower, for diagnostics)
+KSPRT_EXPORT void KSPRT_SetSkinnedRefit(bool enabled)
+{
+    g_skinnedRefit.store(enabled);
 }
 
 KSPRT_EXPORT void KSPRT_SetTime(float time)
