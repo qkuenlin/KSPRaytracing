@@ -27,10 +27,13 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 // Compiled by dxc at build time
 #include "TestPattern.h" // g_TestPatternCS
-#include "ShadowStub.h"  // g_ShadowStubCS
+#include "ShadowRays.h"  // g_ShadowRaysCS
+#include "WorldDebugRays.h" // g_WorldDebugRaysCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -122,7 +125,7 @@ namespace
     };
 
     // ----------------------------------------------------------------------------------------------------------------
-    // M2 shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
+    // Shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
 
     struct ShadowConstants
     {
@@ -137,6 +140,7 @@ namespace
     {
         SharedTexture input, mask;
         nvrhi::BindingSetHandle bindings;
+        nvrhi::rt::IAccelStruct* boundScene = nullptr; // TLAS in the bindings
     };
 
     // Textures and parameters set from C# (main thread), picked up on the render thread
@@ -149,14 +153,110 @@ namespace
         float maxDistance = 10000.0f;
     };
 
+    // World debug view, per shadow view: primary rays from the camera into the scene, written to Unity's ARGBFloat
+    // texture in the format KSPRaytracing/WorldDebug.shader displays
+    struct DebugConstants
+    {
+        float projection[4];
+        float cameraPos[4];
+        float cameraToWorld[12]; // 3 rows, xyz used
+        float lightDir[3];
+        float maxDistance;
+        float shadowMaxDistance;
+        uint32_t mode;
+        uint32_t width;
+        uint32_t height;
+    };
+
+    struct DebugView
+    {
+        SharedTexture output;
+        nvrhi::BindingSetHandle bindings;
+        nvrhi::rt::IAccelStruct* boundScene = nullptr;
+    };
+
+    struct DebugViewRequest
+    {
+        ID3D11Texture2D* output = nullptr; // referenced until adopted
+        bool pending = false;
+        bool enabled = false;              // traced at the view's shadow events while true
+        DebugConstants constants = {};
+    };
+
     constexpr int MaxShadowViews = 8;
     ShadowView g_shadowViews[MaxShadowViews];
+    DebugView g_debugViews[MaxShadowViews];
+    DebugViewRequest g_debugRequests[MaxShadowViews];
     ShadowViewRequest g_shadowRequests[MaxShadowViews];
     std::mutex g_shadowMutex;
 
     nvrhi::ShaderHandle g_shadowShader;
     nvrhi::BindingLayoutHandle g_shadowLayout;
     nvrhi::ComputePipelineHandle g_shadowPipeline;
+
+    nvrhi::ShaderHandle g_debugShader;
+    nvrhi::BindingLayoutHandle g_debugLayout;
+    nvrhi::ComputePipelineHandle g_debugPipeline;
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // M3 scene: one BLAS per Unity mesh, read from Unity's own GPU buffers (works for non-readable meshes too), and a
+    // TLAS rebuilt from the instance list C# sends every frame
+
+    enum PositionFormat { PositionFloat32 = 0, PositionFloat16 = 1 };
+
+    struct MeshRequest
+    {
+        int id = 0;
+        ComPtr<ID3D11Buffer> vertexBuffer, indexBuffer; // Unity's (position stream / index buffer)
+        int vertexCount = 0, stride = 0, positionOffset = 0, positionFormat = PositionFloat32;
+        bool index32 = false;
+        std::vector<int> submeshes; // index start, index count, base vertex per submesh
+    };
+
+    // Unity's buffers copied to staging buffers, read back once the GPU got there (Map with DO_NOT_WAIT, no stall)
+    struct MeshReadback
+    {
+        MeshRequest request;
+        ComPtr<ID3D11Buffer> vertexStaging, indexStaging;
+    };
+
+    // Positions (float3) and 32 bit indices of a mesh read back, waiting for its BLAS build
+    struct MeshGeometry
+    {
+        int id = 0;
+        std::vector<float> positions;
+        std::vector<uint32_t> indices;
+        struct Range { uint32_t indexStart, indexCount, baseVertex; };
+        std::vector<Range> ranges;
+        uint32_t vertexCount = 0;
+    };
+
+    // Keep in sync with NativeScene.Instance (C#)
+    struct InstanceData
+    {
+        float transform[12]; // 3x4 row major, object to world
+        int meshId;
+        uint32_t mask;
+    };
+
+    // Set from C# (main thread)
+    std::mutex g_sceneMutex;
+    std::vector<MeshRequest> g_meshRequests;
+    std::vector<int> g_meshReleases;
+    std::vector<InstanceData> g_instances;
+    uint64_t g_instancesGeneration = 0;
+
+    // Render thread only
+    std::vector<MeshReadback> g_readbacks;
+    struct NativeMesh { nvrhi::rt::AccelStructHandle blas; uint64_t geometryBytes = 0; };
+    std::unordered_map<int, NativeMesh> g_meshes;
+    std::vector<InstanceData> g_frameInstances;
+    std::vector<nvrhi::rt::InstanceDesc> g_instanceDescs;
+    nvrhi::rt::AccelStructHandle g_tlas;
+    size_t g_tlasCapacity = 0;
+    uint64_t g_tlasGeneration = ~0ull;
+    uint32_t g_tlasInstances = 0, g_tlasMissingBlas = 0, g_tlasBuilds = 0;
+    uint64_t g_blasBytes = 0;
 
     enum RenderEvent
     {
@@ -291,6 +391,25 @@ namespace
         g_testTarget = TestPatternTarget();
     }
 
+    void ReleaseScene()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_sceneMutex);
+            g_meshRequests.clear();
+            g_meshReleases.clear();
+            g_instances.clear();
+        }
+
+        g_readbacks.clear();
+        g_meshes.clear();
+        g_frameInstances.clear();
+        g_instanceDescs.clear();
+        g_tlas = nullptr;
+        g_tlasCapacity = 0;
+        g_tlasGeneration = ~0ull;
+        g_blasBytes = 0;
+    }
+
     void ReleaseShadowViews()
     {
         std::lock_guard<std::mutex> lock(g_shadowMutex);
@@ -300,6 +419,10 @@ namespace
             if (g_shadowRequests[i].input) g_shadowRequests[i].input->Release();
             if (g_shadowRequests[i].mask) g_shadowRequests[i].mask->Release();
             g_shadowRequests[i] = ShadowViewRequest();
+
+            g_debugViews[i] = DebugView();
+            if (g_debugRequests[i].output) g_debugRequests[i].output->Release();
+            g_debugRequests[i] = DebugViewRequest();
         }
     }
 
@@ -310,7 +433,11 @@ namespace
 
         ReleaseTestTarget();
         ReleaseShadowViews();
+        ReleaseScene();
         g_shadowPipeline = nullptr;
+        g_debugPipeline = nullptr;
+        g_debugLayout = nullptr;
+        g_debugShader = nullptr;
         g_shadowLayout = nullptr;
         g_shadowShader = nullptr;
         g_testPipeline = nullptr;
@@ -356,12 +483,13 @@ namespace
     bool CreateShadowPipeline()
     {
         g_shadowShader = g_device->createShader(
-            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("ShadowStub"),
-            g_ShadowStubCS, sizeof(g_ShadowStubCS));
+            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("ShadowRays"),
+            g_ShadowRaysCS, sizeof(g_ShadowRaysCS));
 
         g_shadowLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(ShadowConstants))));
 
@@ -369,7 +497,24 @@ namespace
             .setComputeShader(g_shadowShader)
             .addBindingLayout(g_shadowLayout));
 
-        return g_shadowShader && g_shadowLayout && g_shadowPipeline;
+        if (!g_shadowShader || !g_shadowLayout || !g_shadowPipeline)
+            return false;
+
+        g_debugShader = g_device->createShader(
+            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("WorldDebugRays"),
+            g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS));
+
+        g_debugLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(DebugConstants))));
+
+        g_debugPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_debugShader)
+            .addBindingLayout(g_debugLayout));
+
+        return g_debugShader && g_debugLayout && g_debugPipeline;
     }
 
     // Typed format of a Unity texture's format group, for the shared copy (CopyResource needs the same group)
@@ -582,21 +727,13 @@ namespace
             {
                 if (view.input.width == view.mask.width && view.input.height == view.mask.height)
                 {
-                    view.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
-                        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
-                        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
-                        .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
-                        g_shadowLayout);
+                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created");
                 }
                 else
                 {
                     Log(name + ": input and mask sizes differ");
-                }
-
-                if (view.bindings)
-                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created");
-                else
                     view = ShadowView();
+                }
             }
             else
             {
@@ -607,11 +744,384 @@ namespace
             if (mask) mask->Release();
         }
 
-        if (!view.bindings)
+        if (!view.input || !view.mask)
             return false;
 
         constants.width = view.mask.width;
         constants.height = view.mask.height;
+        return true;
+    }
+
+    float HalfToFloat(uint16_t h)
+    {
+        uint32_t sign = (h & 0x8000u) << 16, exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
+        uint32_t bits;
+        if (exponent == 0)
+        {
+            if (mantissa == 0) bits = sign;
+            else
+            {
+                // Subnormal: normalize
+                exponent = 127 - 15 + 1;
+                while ((mantissa & 0x400) == 0) { mantissa <<= 1; exponent--; }
+                bits = sign | (exponent << 23) | ((mantissa & 0x3FF) << 13);
+            }
+        }
+        else if (exponent == 31) bits = sign | 0x7F800000u | (mantissa << 13);
+        else bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+
+        float result;
+        memcpy(&result, &bits, sizeof(result));
+        return result;
+    }
+
+    ComPtr<ID3D11Buffer> CreateStagingCopy(ID3D11Buffer* source)
+    {
+        D3D11_BUFFER_DESC desc = {};
+        source->GetDesc(&desc);
+
+        D3D11_BUFFER_DESC stagingDesc = {};
+        stagingDesc.ByteWidth = desc.ByteWidth;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        ComPtr<ID3D11Buffer> staging;
+        if (FAILED(g_d3d11Device->CreateBuffer(&stagingDesc, nullptr, &staging)))
+            return nullptr;
+
+        g_d3d11Context->CopyResource(staging.Get(), source);
+        return staging;
+    }
+
+    // Positions and indices from the mapped Unity buffers, validated (an index out of range would read outside the
+    // vertex buffer on the GPU)
+    bool ExtractGeometry(const MeshRequest& request, const uint8_t* vertices, UINT vertexBytes, const uint8_t* indices, UINT indexBytes, MeshGeometry& geometry)
+    {
+        const int positionBytes = request.positionFormat == PositionFloat16 ? 6 : 12;
+        if (request.vertexCount <= 0 || request.stride < positionBytes || request.positionOffset + positionBytes > request.stride ||
+            static_cast<uint64_t>(request.vertexCount) * request.stride > vertexBytes)
+        {
+            Log("scene: mesh " + std::to_string(request.id) + " vertex layout doesn't match its buffer (" + std::to_string(request.vertexCount) +
+                " vertices, stride " + std::to_string(request.stride) + ", " + std::to_string(vertexBytes) + " bytes)");
+            return false;
+        }
+
+        // Unity's vertex buffers are usually exactly vertexCount * stride: anything else hints at a layout computed wrong
+        // in C# (scrambled geometry). Logged, not rejected: a buffer can also be larger than needed.
+        static int strideWarnings = 0;
+        if (vertexBytes % request.vertexCount == 0 && vertexBytes / request.vertexCount != static_cast<UINT>(request.stride) && strideWarnings < 20)
+        {
+            strideWarnings++;
+            Log("scene: mesh " + std::to_string(request.id) + " stride " + std::to_string(request.stride) + " but its buffer has " +
+                std::to_string(vertexBytes / request.vertexCount) + " bytes per vertex");
+        }
+
+        geometry.id = request.id;
+        geometry.vertexCount = static_cast<uint32_t>(request.vertexCount);
+        geometry.positions.resize(static_cast<size_t>(request.vertexCount) * 3);
+
+        for (int i = 0; i < request.vertexCount; i++)
+        {
+            const uint8_t* v = vertices + static_cast<size_t>(i) * request.stride + request.positionOffset;
+            float* out = &geometry.positions[static_cast<size_t>(i) * 3];
+
+            if (request.positionFormat == PositionFloat16)
+            {
+                uint16_t h[3];
+                memcpy(h, v, sizeof(h));
+                out[0] = HalfToFloat(h[0]); out[1] = HalfToFloat(h[1]); out[2] = HalfToFloat(h[2]);
+            }
+            else
+            {
+                memcpy(out, v, 12);
+            }
+        }
+
+        const UINT indexSize = request.index32 ? 4 : 2;
+
+        for (size_t s = 0; s + 2 < request.submeshes.size(); s += 3)
+        {
+            uint32_t start = static_cast<uint32_t>(request.submeshes[s]);
+            uint32_t count = static_cast<uint32_t>(request.submeshes[s + 1]);
+            uint32_t baseVertex = static_cast<uint32_t>(request.submeshes[s + 2]);
+
+            if (count < 3) continue;
+            if ((static_cast<uint64_t>(start) + count) * indexSize > indexBytes || baseVertex >= geometry.vertexCount)
+            {
+                Log("scene: mesh " + std::to_string(request.id) + " submesh outside its index buffer");
+                return false;
+            }
+
+            count -= count % 3;
+            uint32_t outStart = static_cast<uint32_t>(geometry.indices.size());
+            uint32_t maxIndex = geometry.vertexCount - baseVertex;
+
+            for (uint32_t i = 0; i < count; i++)
+            {
+                uint32_t index;
+                if (request.index32) memcpy(&index, indices + (static_cast<size_t>(start) + i) * 4, 4);
+                else { uint16_t i16; memcpy(&i16, indices + (static_cast<size_t>(start) + i) * 2, 2); index = i16; }
+
+                if (index >= maxIndex)
+                {
+                    Log("scene: mesh " + std::to_string(request.id) + " has indices out of range");
+                    return false;
+                }
+                geometry.indices.push_back(index);
+            }
+
+            geometry.ranges.push_back({ outStart, count, baseVertex });
+        }
+
+        return !geometry.ranges.empty();
+    }
+
+    // Render thread, D3D11 side of the scene updates: applies releases, copies newly registered meshes to staging
+    // buffers, and reads back the ones the GPU is done copying (without waiting)
+    void UpdateSceneReadbacks(std::vector<MeshGeometry>& ready)
+    {
+        std::vector<MeshRequest> requests;
+        std::vector<int> releases;
+        {
+            std::lock_guard<std::mutex> lock(g_sceneMutex);
+            requests.swap(g_meshRequests);
+            releases.swap(g_meshReleases);
+        }
+
+        for (int id : releases)
+        {
+            auto mesh = g_meshes.find(id);
+            if (mesh != g_meshes.end())
+            {
+                g_blasBytes -= mesh->second.geometryBytes;
+                g_meshes.erase(mesh);
+            }
+            for (size_t i = 0; i < g_readbacks.size(); i++)
+            {
+                if (g_readbacks[i].request.id == id)
+                {
+                    g_readbacks.erase(g_readbacks.begin() + i);
+                    break;
+                }
+            }
+            for (size_t i = 0; i < requests.size(); i++)
+            {
+                if (requests[i].id == id)
+                {
+                    requests.erase(requests.begin() + i);
+                    break;
+                }
+            }
+        }
+
+        for (MeshRequest& request : requests)
+        {
+            MeshReadback readback;
+            readback.vertexStaging = CreateStagingCopy(request.vertexBuffer.Get());
+            readback.indexStaging = CreateStagingCopy(request.indexBuffer.Get());
+            if (!readback.vertexStaging || !readback.indexStaging)
+            {
+                Log("scene: staging buffers for mesh " + std::to_string(request.id) + " failed");
+                continue;
+            }
+
+            // Unity's buffers aren't needed anymore
+            request.vertexBuffer.Reset();
+            request.indexBuffer.Reset();
+            readback.request = std::move(request);
+            g_readbacks.push_back(std::move(readback));
+        }
+
+        for (size_t i = 0; i < g_readbacks.size();)
+        {
+            MeshReadback& readback = g_readbacks[i];
+
+            D3D11_MAPPED_SUBRESOURCE vertices = {}, indices = {};
+            HRESULT hr = g_d3d11Context->Map(readback.vertexStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &vertices);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { i++; continue; }
+
+            if (SUCCEEDED(hr))
+            {
+                hr = g_d3d11Context->Map(readback.indexStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &indices);
+                if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+                {
+                    g_d3d11Context->Unmap(readback.vertexStaging.Get(), 0);
+                    i++;
+                    continue;
+                }
+
+                if (SUCCEEDED(hr))
+                {
+                    D3D11_BUFFER_DESC vertexDesc = {}, indexDesc = {};
+                    readback.vertexStaging->GetDesc(&vertexDesc);
+                    readback.indexStaging->GetDesc(&indexDesc);
+
+                    MeshGeometry geometry;
+                    if (ExtractGeometry(readback.request, static_cast<const uint8_t*>(vertices.pData), vertexDesc.ByteWidth,
+                                        static_cast<const uint8_t*>(indices.pData), indexDesc.ByteWidth, geometry))
+                        ready.push_back(std::move(geometry));
+
+                    g_d3d11Context->Unmap(readback.indexStaging.Get(), 0);
+                }
+                g_d3d11Context->Unmap(readback.vertexStaging.Get(), 0);
+            }
+
+            if (FAILED(hr))
+                Log("scene: mesh " + std::to_string(readback.request.id) + " readback failed " + Hex(hr));
+
+            g_readbacks.erase(g_readbacks.begin() + i);
+        }
+    }
+
+    // D3D12 side: BLAS builds for the meshes read back, then the TLAS from the latest instance list
+    void BuildScene(const std::vector<MeshGeometry>& ready)
+    {
+        for (const MeshGeometry& geometry : ready)
+        {
+            const uint64_t vertexBytes = geometry.positions.size() * sizeof(float);
+            const uint64_t indexBytes = geometry.indices.size() * sizeof(uint32_t);
+
+            nvrhi::BufferHandle vertexBuffer = g_device->createBuffer(nvrhi::BufferDesc()
+                .setByteSize(vertexBytes)
+                .setIsAccelStructBuildInput(true)
+                .setInitialState(nvrhi::ResourceStates::AccelStructBuildInput)
+                .setKeepInitialState(true)
+                .setDebugName("mesh vertices"));
+            nvrhi::BufferHandle indexBuffer = g_device->createBuffer(nvrhi::BufferDesc()
+                .setByteSize(indexBytes)
+                .setIsAccelStructBuildInput(true)
+                .setInitialState(nvrhi::ResourceStates::AccelStructBuildInput)
+                .setKeepInitialState(true)
+                .setDebugName("mesh indices"));
+            if (!vertexBuffer || !indexBuffer) continue;
+
+            g_commandList->writeBuffer(vertexBuffer, geometry.positions.data(), vertexBytes);
+            g_commandList->writeBuffer(indexBuffer, geometry.indices.data(), indexBytes);
+
+            nvrhi::rt::AccelStructDesc desc;
+            desc.setDebugName("mesh " + std::to_string(geometry.id));
+            desc.setBuildFlags(nvrhi::rt::AccelStructBuildFlags::PreferFastTrace);
+
+            for (const MeshGeometry::Range& range : geometry.ranges)
+            {
+                nvrhi::rt::GeometryTriangles triangles;
+                triangles.setIndexBuffer(indexBuffer)
+                    .setIndexFormat(nvrhi::Format::R32_UINT)
+                    .setIndexOffset(static_cast<uint64_t>(range.indexStart) * sizeof(uint32_t))
+                    .setIndexCount(range.indexCount)
+                    .setVertexBuffer(vertexBuffer)
+                    .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
+                    .setVertexOffset(static_cast<uint64_t>(range.baseVertex) * 12)
+                    .setVertexStride(12)
+                    .setVertexCount(geometry.vertexCount - range.baseVertex);
+
+                desc.addBottomLevelGeometry(nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque));
+            }
+
+            nvrhi::rt::AccelStructHandle blas = g_device->createAccelStruct(desc);
+            if (!blas) continue;
+
+            g_commandList->buildBottomLevelAccelStruct(blas, desc.bottomLevelGeometries.data(), desc.bottomLevelGeometries.size(), desc.buildFlags);
+            g_meshes[geometry.id] = { blas, vertexBytes + indexBytes };
+            g_blasBytes += vertexBytes + indexBytes;
+        }
+
+        uint64_t generation;
+        {
+            std::lock_guard<std::mutex> lock(g_sceneMutex);
+            generation = g_instancesGeneration;
+            if (generation != g_tlasGeneration)
+                g_frameInstances = g_instances;
+        }
+
+        // Rebuilt for every new instance list, and once more when new BLASes arrive with an unchanged list
+        if (generation == g_tlasGeneration && ready.empty() && g_tlas)
+            return;
+        g_tlasGeneration = generation;
+
+        g_instanceDescs.clear();
+        g_tlasMissingBlas = 0;
+        for (const InstanceData& instance : g_frameInstances)
+        {
+            auto blas = g_meshes.find(instance.meshId);
+            if (blas == g_meshes.end())
+            {
+                g_tlasMissingBlas++; // still being read back
+                continue;
+            }
+
+            nvrhi::rt::InstanceDesc desc;
+            desc.setTransform(instance.transform)
+                .setInstanceMask(instance.mask & 0xFF)
+                .setInstanceID(instance.mask & 0xFFFFFF) // category, read back by the world debug view
+                .setFlags(nvrhi::rt::InstanceFlags::TriangleCullDisable | nvrhi::rt::InstanceFlags::ForceOpaque)
+                .setBLAS(blas->second.blas);
+            g_instanceDescs.push_back(desc);
+        }
+
+        if (!g_tlas || g_instanceDescs.size() > g_tlasCapacity)
+        {
+            size_t capacity = 1024;
+            while (capacity < g_instanceDescs.size()) capacity *= 2;
+
+            g_tlas = g_device->createAccelStruct(nvrhi::rt::AccelStructDesc()
+                .setTopLevelMaxInstances(capacity)
+                .setBuildFlags(nvrhi::rt::AccelStructBuildFlags::PreferFastBuild)
+                .setDebugName("scene TLAS"));
+            g_tlasCapacity = g_tlas ? capacity : 0;
+            if (!g_tlas) return;
+        }
+
+        g_commandList->buildTopLevelAccelStruct(g_tlas, g_instanceDescs.data(), g_instanceDescs.size(), nvrhi::rt::AccelStructBuildFlags::PreferFastBuild);
+        g_tlasInstances = static_cast<uint32_t>(g_instanceDescs.size());
+
+        if (g_tlasBuilds++ % 600 == 0)
+            Log("scene: " + std::to_string(g_tlasInstances) + " instances, " + std::to_string(g_tlasMissingBlas) + " waiting for their mesh, " +
+                std::to_string(g_meshes.size()) + " meshes (" + std::to_string(g_blasBytes / (1024 * 1024)) + " MB of geometry), " +
+                std::to_string(g_readbacks.size()) + " being read back");
+    }
+
+    // Render thread: picks up a new output texture and the parameters of a view's debug view, returns false when it
+    // isn't traced this frame
+    bool UpdateDebugView(int index, DebugConstants& constants)
+    {
+        ID3D11Texture2D* output = nullptr;
+        bool pending, enabled;
+        {
+            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            DebugViewRequest& request = g_debugRequests[index];
+            pending = request.pending;
+            if (pending)
+            {
+                output = request.output;
+                request.output = nullptr;
+                request.pending = false;
+            }
+            enabled = request.enabled;
+            constants = request.constants;
+        }
+
+        DebugView& view = g_debugViews[index];
+
+        if (pending)
+        {
+            if (view.bindings)
+                g_device->waitForIdle(); // the previous shared texture may still be in use
+            view = DebugView();
+
+            if (output)
+            {
+                if (CreateSharedTexture(output, true, "debug view " + std::to_string(index), view.output))
+                    Log("debug view " + std::to_string(index) + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " output created");
+                output->Release(); // reference taken in KSPRT_SetDebugView
+            }
+        }
+
+        if (!enabled || !view.output)
+            return false;
+
+        constants.width = view.output.width;
+        constants.height = view.output.height;
         return true;
     }
 
@@ -626,7 +1136,14 @@ namespace
         if (!UpdateShadowView(index, constants))
             return;
 
-        const ShadowView& view = g_shadowViews[index];
+        ShadowView& view = g_shadowViews[index];
+
+        DebugConstants debugConstants = {};
+        bool debug = UpdateDebugView(index, debugConstants);
+        DebugView& debugView = g_debugViews[index];
+
+        std::vector<MeshGeometry> ready;
+        UpdateSceneReadbacks(ready);
 
         g_d3d11Context->CopyResource(view.input.shared11.Get(), view.input.unityTexture.Get());
         g_d3d11Context->Signal(g_fence11.Get(), ++g_fenceValue);
@@ -634,10 +1151,52 @@ namespace
         g_queue->Wait(g_fence12.Get(), g_fenceValue);
 
         g_commandList->open();
+
+        BuildScene(ready);
+        if (!g_tlas)
+        {
+            g_commandList->close();
+            return;
+        }
+
+        // The TLAS build must finish before the rays, issued now since automatic barriers are off for the dispatch
+        g_commandList->setAccelStructState(g_tlas, nvrhi::ResourceStates::AccelStructRead);
+        g_commandList->commitBarriers();
+
+        if (!view.bindings || view.boundScene != g_tlas.Get())
+        {
+            view.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
+                g_shadowLayout);
+            view.boundScene = g_tlas.Get();
+        }
+
+        if (debug && (!debugView.bindings || debugView.boundScene != g_tlas.Get()))
+        {
+            debugView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, debugView.output.texture))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(DebugConstants))),
+                g_debugLayout);
+            debugView.boundScene = g_tlas.Get();
+        }
+        debug = debug && debugView.bindings;
+
         g_commandList->setEnableAutomaticBarriers(false); // shared textures, see CreateSharedTexture
         g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(view.bindings));
         g_commandList->setPushConstants(&constants, sizeof(constants));
         g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+
+        if (debug)
+        {
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_debugPipeline).addBindingSet(debugView.bindings));
+            g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
+            g_commandList->dispatch((debugConstants.width + 7) / 8, (debugConstants.height + 7) / 8);
+        }
+
         g_commandList->setEnableAutomaticBarriers(true);
         g_commandList->close();
         g_device->executeCommandList(g_commandList);
@@ -645,6 +1204,8 @@ namespace
         g_queue->Signal(g_fence12.Get(), ++g_fenceValue);
         g_d3d11Context->Wait(g_fence11.Get(), g_fenceValue);
         g_d3d11Context->CopyResource(view.mask.unityTexture.Get(), view.mask.shared11.Get());
+        if (debug)
+            g_d3d11Context->CopyResource(debugView.output.unityTexture.Get(), debugView.output.shared11.Get());
 
         if (CheckDeviceLost())
             return;
@@ -873,6 +1434,89 @@ KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, fl
     request.lightDir[1] = lightY;
     request.lightDir[2] = lightZ;
     request.maxDistance = maxDistance;
+}
+
+// World debug view of a shadow view: Unity's output texture (ARGBFloat RenderTexture, GetNativeTexturePtr), adopted
+// at the view's next shadow event. nullptr releases it.
+KSPRT_EXPORT void KSPRT_SetDebugView(int view, void* outputTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    auto* output = static_cast<ID3D11Texture2D*>(outputTexture);
+    if (output) output->AddRef();
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    DebugViewRequest& request = g_debugRequests[view];
+    if (request.output) request.output->Release();
+    request.output = output;
+    request.pending = true;
+}
+
+// Per frame debug view parameters (main thread). enabled = 0 stops tracing it. projection: P[0][0], P[1][1], P[0][2],
+// P[1][2]; cameraPos: xyz + near plane; cameraToWorld: 3x3 rotation, row major.
+KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const float* projection, const float* cameraPos, const float* cameraToWorld,
+                                       float lightX, float lightY, float lightZ, float maxDistance, float shadowMaxDistance)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    DebugViewRequest& request = g_debugRequests[view];
+    request.enabled = enabled != 0;
+    if (!request.enabled || !projection || !cameraPos || !cameraToWorld) return;
+
+    DebugConstants& c = request.constants;
+    memcpy(c.projection, projection, sizeof(c.projection));
+    memcpy(c.cameraPos, cameraPos, sizeof(c.cameraPos));
+    for (int row = 0; row < 3; row++)
+    {
+        for (int column = 0; column < 3; column++)
+            c.cameraToWorld[row * 4 + column] = cameraToWorld[row * 3 + column];
+        c.cameraToWorld[row * 4 + 3] = 0.0f;
+    }
+    c.lightDir[0] = lightX;
+    c.lightDir[1] = lightY;
+    c.lightDir[2] = lightZ;
+    c.maxDistance = maxDistance;
+    c.shadowMaxDistance = shadowMaxDistance;
+    c.mode = static_cast<uint32_t>(mode);
+}
+
+// Registers a mesh (main thread): Unity's vertex buffer holding the positions (Mesh.GetNativeVertexBufferPtr of the
+// position stream) and index buffer, with the layout. positionFormat: 0 = float3, 1 = half4. submeshes: index start,
+// index count, base vertex per submesh. Read back and built into a BLAS on the render thread over the next frames.
+// Ids are never reused.
+KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuffer, int vertexCount, int stride, int positionOffset,
+                                     int positionFormat, int index32, int submeshCount, const int* submeshes)
+{
+    if (!vertexBuffer || !indexBuffer || submeshCount <= 0 || !submeshes) return;
+
+    MeshRequest request;
+    request.id = id;
+    request.vertexBuffer = static_cast<ID3D11Buffer*>(vertexBuffer); // ComPtr assignment: AddRef
+    request.indexBuffer = static_cast<ID3D11Buffer*>(indexBuffer);
+    request.vertexCount = vertexCount;
+    request.stride = stride;
+    request.positionOffset = positionOffset;
+    request.positionFormat = positionFormat;
+    request.index32 = index32 != 0;
+    request.submeshes.assign(submeshes, submeshes + submeshCount * 3);
+
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_meshRequests.push_back(std::move(request));
+}
+
+KSPRT_EXPORT void KSPRT_ReleaseMesh(int id)
+{
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_meshReleases.push_back(id);
+}
+
+// Replaces the instance list (main thread, once per frame), used by the next TLAS build
+KSPRT_EXPORT void KSPRT_SetInstances(const InstanceData* instances, int count)
+{
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_instances.assign(instances, instances + (count > 0 && instances ? count : 0));
+    g_instancesGeneration++;
 }
 
 // Enables the D3D12 debug layer for the next KSPRT_Initialize (slow, development only)

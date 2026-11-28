@@ -58,6 +58,23 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void RegisterMeshFn(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
+                                     int positionFormat, int index32, int submeshCount, [In] int[] submeshes);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void ReleaseMeshFn(int id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetDebugViewFn(int view, IntPtr outputTexture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetDebugParamsFn(int view, int enabled, int mode, [In] float[] projection, [In] float[] cameraPos, [In] float[] cameraToWorld,
+                                       float lightX, float lightY, float lightZ, float maxDistance, float shadowMaxDistance);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetInstancesFn([In] NativeScene.Instance[] instances, int count);
+
         static InitializeFn initialize;
         static GetStatusFn getStatus;
         static ShutdownFn shutdown;
@@ -67,6 +84,12 @@ namespace KSPRaytracing
         static SetDebugLayerFn setDebugLayer;
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
+        static RegisterMeshFn registerMesh;
+        static ReleaseMeshFn releaseMesh;
+        static SetInstancesFn setInstances;
+        static SetDebugViewFn setDebugView;
+        static SetDebugParamsFn setDebugParams;
+        static readonly float[] debugProjection = new float[4], debugCameraPos = new float[4], debugCameraToWorld = new float[9];
 
         // For CommandBuffer.IssuePluginEvent / IssuePluginEventAndData (run on Unity's render thread)
         public static IntPtr RenderEventFunc { get; private set; }
@@ -108,11 +131,17 @@ namespace KSPRaytracing
             setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
+            registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
+            releaseMesh = GetExport<ReleaseMeshFn>(module, "KSPRT_ReleaseMesh");
+            setInstances = GetExport<SetInstancesFn>(module, "KSPRT_SetInstances");
+            setDebugView = GetExport<SetDebugViewFn>(module, "KSPRT_SetDebugView");
+            setDebugParams = GetExport<SetDebugParamsFn>(module, "KSPRT_SetDebugParams");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && setDebugLayer != null && setShadowView != null && setShadowParams != null &&
+                     registerMesh != null && releaseMesh != null && setInstances != null && setDebugView != null && setDebugParams != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
             if (Loaded)
@@ -201,6 +230,7 @@ namespace KSPRaytracing
         {
             if (view < 0 || view >= MaxShadowViews) return;
             SetShadowView(view, null, null);
+            SetDebugView(view, null);
             shadowViewsUsed[view] = false;
         }
 
@@ -212,9 +242,53 @@ namespace KSPRaytracing
             setShadowView(view, input != null ? input.GetNativeTexturePtr() : IntPtr.Zero, mask != null ? mask.GetNativeTexturePtr() : IntPtr.Zero);
         }
 
+        // World debug view of a shadow view: output texture (ARGBFloat, for KSPRaytracing/WorldDebug), call again when
+        // it's recreated
+        public static void SetDebugView(int view, RenderTexture output)
+        {
+            if (Initialized) setDebugView(view, output != null ? output.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        // Per frame: traced at the view's shadow events while enabled
+        public static void SetDebugParams(int view, bool enabled, int mode, Vector4 projection, Vector4 cameraPos, Matrix4x4 cameraToWorld,
+                                          Vector3 lightDir, float maxDistance, float shadowMaxDistance)
+        {
+            if (!Initialized) return;
+
+            for (int i = 0; i < 4; i++)
+            {
+                debugProjection[i] = projection[i];
+                debugCameraPos[i] = cameraPos[i];
+            }
+            for (int row = 0; row < 3; row++)
+                for (int column = 0; column < 3; column++)
+                    debugCameraToWorld[row * 3 + column] = cameraToWorld[row, column];
+
+            setDebugParams(view, enabled ? 1 : 0, mode, debugProjection, debugCameraPos, debugCameraToWorld,
+                           lightDir.x, lightDir.y, lightDir.z, maxDistance, shadowMaxDistance);
+        }
+
         public static void SetShadowParams(int view, Vector3 lightDir, float maxDistance)
         {
             if (Initialized) setShadowParams(view, lightDir.x, lightDir.y, lightDir.z, maxDistance);
+        }
+
+        // Scene (see NativeScene): Unity's GPU buffers of a mesh and its layout, read back by the plugin into a BLAS
+        public static void RegisterMesh(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
+                                        int positionFormat, bool index32, int[] submeshes)
+        {
+            if (Initialized)
+                registerMesh(id, vertexBuffer, indexBuffer, vertexCount, stride, positionOffset, positionFormat, index32 ? 1 : 0, submeshes.Length / 3, submeshes);
+        }
+
+        public static void ReleaseMesh(int id)
+        {
+            if (Initialized) releaseMesh(id);
+        }
+
+        public static void SetInstances(NativeScene.Instance[] instances, int count)
+        {
+            if (Initialized) setInstances(instances, count);
         }
 
         public static void SetTime(float time)

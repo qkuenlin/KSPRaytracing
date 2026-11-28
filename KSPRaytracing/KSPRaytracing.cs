@@ -42,12 +42,13 @@ namespace KSPRaytracing
             WarnIfDeferredMissing();
 
             // D3D11: ray tracing on a separate D3D12 device through the native plugin (docs/D3D12Interop.md).
-            // M2: the shadow pipeline with a stub instead of the ray tracing, and the interop test pattern (debug window).
+            // M3: ray traced shadows from the plugin's own scene, and the interop test pattern (debug window).
             if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11)
             {
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
                 {
                     SceneManager.sceneLoaded += OnSceneLoadedNative;
+                    GameEvents.OnCameraChange.Add(OnCameraChange);
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
                 }
                 return;
@@ -167,7 +168,7 @@ namespace KSPRaytracing
         {
             if (NativePlugin.Loaded)
             {
-                GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready (shadows: stub)" : "failed, see KSP.log"));
+                GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready" : "failed, see KSP.log"));
 
                 if (NativePlugin.Initialized && GUILayout.Button(NativeTestPattern.Show ? "Native test pattern: on" : "Native test pattern: off"))
                     NativeTestPattern.Show = !NativeTestPattern.Show;
@@ -188,25 +189,25 @@ namespace KSPRaytracing
 
                 if (GUILayout.Button(RaytracedShadows.ShowRawMask ? "Raw RT shadow mask: on" : "Raw RT shadow mask: off"))
                     RaytracedShadows.ShowRawMask = !RaytracedShadows.ShowRawMask;
-            }
 
-            // Unity DXR backend only (the native one has no scene yet)
-            if (RaytracedShadows.IsSupported() && !RaytracedShadows.NativeMode)
-            {
-                if (GUILayout.Button(RaytracingScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
-                    RaytracingScene.IncludeSkinned = !RaytracingScene.IncludeSkinned;
-
-                // Skinned pose refresh interval, 0 = only when the scene is rebuilt (~every 2 s)
-                if (RaytracingScene.IncludeSkinned)
+                // Unity DXR backend only (the native one has no skinned meshes yet)
+                if (!RaytracedShadows.NativeMode)
                 {
-                    GUILayout.BeginHorizontal();
-                    int skinnedFrames = RaytracingScene.SkinnedRefreshFrames;
-                    GUILayout.Label(skinnedFrames > 0 ? $"Skinned refresh: {skinnedFrames} fr" : "Skinned refresh: ~2 s");
-                    if (GUILayout.Button("-", GUILayout.Width(25)))
-                        RaytracingScene.SkinnedRefreshFrames = Math.Max(0, skinnedFrames - 1);
-                    if (GUILayout.Button("+", GUILayout.Width(25)))
-                        RaytracingScene.SkinnedRefreshFrames = skinnedFrames + 1;
-                    GUILayout.EndHorizontal();
+                    if (GUILayout.Button(RaytracingScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
+                        RaytracingScene.IncludeSkinned = !RaytracingScene.IncludeSkinned;
+
+                    // Skinned pose refresh interval, 0 = only when the scene is rebuilt (~every 2 s)
+                    if (RaytracingScene.IncludeSkinned)
+                    {
+                        GUILayout.BeginHorizontal();
+                        int skinnedFrames = RaytracingScene.SkinnedRefreshFrames;
+                        GUILayout.Label(skinnedFrames > 0 ? $"Skinned refresh: {skinnedFrames} fr" : "Skinned refresh: ~2 s");
+                        if (GUILayout.Button("-", GUILayout.Width(25)))
+                            RaytracingScene.SkinnedRefreshFrames = Math.Max(0, skinnedFrames - 1);
+                        if (GUILayout.Button("+", GUILayout.Width(25)))
+                            RaytracingScene.SkinnedRefreshFrames = skinnedFrames + 1;
+                        GUILayout.EndHorizontal();
+                    }
                 }
 
                 if (GUILayout.Button(RaytracedShadows.WorldDebugView ? "RT world view: on" : "RT world view: off"))

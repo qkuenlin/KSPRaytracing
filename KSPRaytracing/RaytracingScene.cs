@@ -73,8 +73,6 @@ namespace KSPRaytracing
         const int DisposalDelayFrames = 5;       // frames in flight that may still use a replaced structure or mesh
         const int MaxRetiredMeshes = 600;        // forces a rebuild so replaced skinned meshes can be freed
 
-        const int InternalSpaceLayer = 20, IVAKerbalsLayer = 16, EVALayer = 17, PartsLayer = 0, PhysicalObjectsLayer = 19, LocalSceneryLayer = 15;
-
         static InstanceMaskMode maskMode = InstanceMaskMode.Categories;
         static bool maskModeChanged = false;
 
@@ -83,7 +81,7 @@ namespace KSPRaytracing
             public Renderer source;
             public MeshFilter sourceFilter;      // null for skinned sources
             public Mesh sourceMesh;
-            public MeshSignature signature;
+            public SceneSources.MeshSignature signature;
             public bool isTerrain, isSkinned, isInternal;
             public int layer;
             public int sourceInstanceId;
@@ -98,55 +96,9 @@ namespace KSPRaytracing
             public int retiredFrame = -1;
         }
 
-        // Detects meshes rebuilt in place (same Mesh object, new vertex/index buffers), e.g. fairings when deployed
-        struct MeshSignature
-        {
-            public int vertexCount, subMeshCount;
-            public long indexCount;
-            public Bounds bounds;
-
-            public static MeshSignature From(Mesh mesh)
-            {
-                return new MeshSignature
-                {
-                    vertexCount = mesh.vertexCount,
-                    subMeshCount = mesh.subMeshCount,
-                    indexCount = TotalIndexCount(mesh),
-                    bounds = mesh.bounds
-                };
-            }
-
-            public bool Matches(Mesh mesh)
-            {
-                return mesh.vertexCount == vertexCount && mesh.subMeshCount == subMeshCount && mesh.bounds == bounds
-                    && TotalIndexCount(mesh) == indexCount;
-            }
-
-            static long TotalIndexCount(Mesh mesh)
-            {
-                long count = 0;
-                for (int i = 0; i < mesh.subMeshCount; i++) count += (long)mesh.GetIndexCount(i);
-                return count;
-            }
-        }
-
-        // Per-renderer facts that don't change from scan to scan, so a scan only does a few cheap native calls per renderer
-        class SourceInfo
-        {
-            public bool isTerrain, isSkinned;
-            public MeshFilter filter;
-
-            public InternalSpace internalSpaceChecked;
-            public bool isInternal;
-
-            public Mesh classifiedMesh;
-            public bool classified, usable;
-        }
-
         static readonly Dictionary<Renderer, Proxy> activeProxies = new Dictionary<Renderer, Proxy>();
         static readonly List<Proxy> retiredProxies = new List<Proxy>();
         static readonly HashSet<Renderer> proxyRenderers = new HashSet<Renderer>();
-        static readonly Dictionary<Renderer, SourceInfo> sourceInfos = new Dictionary<Renderer, SourceInfo>();
 
         static readonly Queue<KeyValuePair<int, RayTracingAccelerationStructure>> pendingDisposal = new Queue<KeyValuePair<int, RayTracingAccelerationStructure>>();
         static readonly List<KeyValuePair<int, Mesh>> retiredMeshes = new List<KeyValuePair<int, Mesh>>();
@@ -163,12 +115,7 @@ namespace KSPRaytracing
         static int users = 0;
         static int lastUpdateFrame = -1, lastBuildFrame = -1, lastScanFrame = -1000, lastRecreateFrame = -1000;
         static int lastStructureFrame = -1000, lastSkinnedRefreshFrame = -1000, warmupRebuildFrame = -1;
-        static int scansSincePrune = 0;
         static bool lastUpdateResult = false;
-
-        // Per-scan camera info for the pixel size test
-        static Vector3 scanCameraPos;
-        static float scanPixelsPerRadian;
 
         // Logging
         const int LogInterval = 300;
@@ -211,7 +158,7 @@ namespace KSPRaytracing
 
             activeProxies.Clear();
             proxyRenderers.Clear();
-            sourceInfos.Clear();
+            SceneSources.Clear();
             lastUpdateFrame = -1;
             lastBuildFrame = -1;
         }
@@ -283,8 +230,7 @@ namespace KSPRaytracing
             lastScanFrame = Time.frameCount;
             stopwatch.Restart();
 
-            scanCameraPos = camera.transform.position;
-            scanPixelsPerRadian = camera.pixelHeight / (2f * Mathf.Tan(0.5f * camera.fieldOfView * Mathf.Deg2Rad));
+            SceneSources.BeginScan(camera);
 
             var meshRenderers = Object.FindObjectsOfType<MeshRenderer>();
             var skinnedRenderers = IncludeSkinned ? Object.FindObjectsOfType<SkinnedMeshRenderer>() : new SkinnedMeshRenderer[0];
@@ -296,7 +242,7 @@ namespace KSPRaytracing
             foreach (var renderer in skinnedRenderers)
                 if (IsValidSource(renderer, layerMask, terrainDistance)) sources.Add(renderer);
 
-            PruneSourceInfos();
+            SceneSources.PruneSourceInfos();
             float scanMs = (float)stopwatch.Elapsed.TotalMilliseconds;
 
             if (!dirty && (sources.Count != activeProxies.Count || sources.Any(r => !activeProxies.ContainsKey(r))))
@@ -456,141 +402,11 @@ namespace KSPRaytracing
         // ------------------------------------------------------------------------------------------------------------
         // Sources
 
-        static SourceInfo GetSourceInfo(Renderer renderer)
-        {
-            if (!sourceInfos.TryGetValue(renderer, out SourceInfo info))
-            {
-                info = new SourceInfo
-                {
-                    isTerrain = renderer.GetComponent<PQ>() != null,
-                    isSkinned = renderer is SkinnedMeshRenderer,
-                };
-
-                if (!info.isSkinned)
-                    info.filter = renderer.GetComponent<MeshFilter>();
-
-                sourceInfos[renderer] = info;
-            }
-
-            return info;
-        }
-
-        static void PruneSourceInfos()
-        {
-            if (++scansSincePrune < 10) return;
-            scansSincePrune = 0;
-
-            foreach (var key in sourceInfos.Keys.Where(k => k == null).ToList())
-                sourceInfos.Remove(key);
-        }
-
+        // Proxies are never sources themselves
         static bool IsValidSource(Renderer renderer, int layerMask, float terrainDistance)
         {
-            if (renderer == null || proxyRenderers.Contains(renderer) || !renderer.enabled) return false;
-
-            var gameObject = renderer.gameObject;
-            if (!gameObject.activeInHierarchy) return false;
-
-            var info = GetSourceInfo(renderer);
-            int layer = gameObject.layer;
-
-            bool isInternal = false;
-            if (IncludeInternals && (layer == InternalSpaceLayer || layer == IVAKerbalsLayer) && FlightGlobals.ActiveVessel != null)
-            {
-                if (info.internalSpaceChecked != InternalSpace.Instance)
-                {
-                    info.internalSpaceChecked = InternalSpace.Instance;
-                    info.isInternal = IsInternalSpaceObject(renderer);
-                }
-                isInternal = info.isInternal;
-            }
-
-            if (!isInternal && (layerMask & (1 << layer)) == 0) return false;
-
-            if (info.isTerrain)
-            {
-                // Only terrain quads that can matter for rays of the configured length
-                if (renderer.bounds.SqrDistance(scanCameraPos) > terrainDistance * terrainDistance) return false;
-            }
-            else if (MinPixelSize > 0f && !isInternal &&
-                     ProjectedPixelSize(renderer.bounds) < (activeProxies.ContainsKey(renderer) ? 0.5f * MinPixelSize : MinPixelSize))
-            {
-                return false;
-            }
-
-            Mesh mesh = info.isSkinned ? ((SkinnedMeshRenderer)renderer).sharedMesh : info.filter != null ? info.filter.sharedMesh : null;
-
-            if (!info.classified || mesh != info.classifiedMesh)
-            {
-                info.classified = true;
-                info.classifiedMesh = mesh;
-                info.usable = IsUsableMesh(mesh, info.isSkinned) && (info.isTerrain || IsVisibleGeometry(renderer));
-            }
-
-            return info.usable;
-        }
-
-        static bool IsUsableMesh(Mesh mesh, bool skinned)
-        {
-            if (mesh == null || mesh.vertexCount == 0 || mesh.subMeshCount == 0) return false;
-
-            // Skinned proxies are copies of the source mesh with the pose written in (see CreateProxy)
-            if (skinned && !mesh.isReadable) return false;
-
-            for (int i = 0; i < mesh.subMeshCount; i++)
-                if (mesh.GetTopology(i) != MeshTopology.Triangles) return false;
-
-            return true;
-        }
-
-        // Lots of real geometry doesn't cast shadowmap shadows (e.g. the launchpad slab and roads),
-        // so filter out invisible helpers explicitly instead of relying on shadowCastingMode
-        static bool IsVisibleGeometry(Renderer renderer)
-        {
-            var materials = renderer.sharedMaterials;
-            if (materials == null || materials.Length == 0) return false;
-
-            foreach (var material in materials)
-            {
-                if (material == null || material.shader == null) continue;
-
-                string shaderName = material.shader.name;
-
-                // Dummy quad attached to cameras by the Deferred mod's ForwardRenderingCompatibility, and depth masks hiding water/air in parts
-                if (shaderName == "Deferred/DummyForwardShader" || shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask"))
-                    return false;
-
-                // Transparent effects that also opt out of shadows (glows, plumes, decals...)
-                if (renderer.shadowCastingMode == ShadowCastingMode.Off && material.renderQueue >= (int)RenderQueue.Transparent)
-                    return false;
-            }
-
-            return true;
-        }
-
-        static bool IsInternalSpaceObject(Renderer renderer)
-        {
-            int layer = renderer.gameObject.layer;
-            return (layer == InternalSpaceLayer || layer == IVAKerbalsLayer) &&
-                   InternalSpace.Instance != null && renderer.transform.IsChildOf(InternalSpace.Instance.transform);
-        }
-
-        static float ProjectedPixelSize(Bounds bounds)
-        {
-            float radius = bounds.extents.magnitude;
-            float distance = Mathf.Max(Vector3.Distance(scanCameraPos, bounds.center), 1e-3f);
-            return 2f * radius / distance * scanPixelsPerRadian;
-        }
-
-        static Mesh GetSourceMesh(Renderer renderer, out MeshFilter filter)
-        {
-            filter = null;
-
-            if (renderer is SkinnedMeshRenderer skinned)
-                return skinned.sharedMesh;
-
-            filter = renderer.GetComponent<MeshFilter>();
-            return filter != null ? filter.sharedMesh : null;
+            return renderer != null && !proxyRenderers.Contains(renderer) &&
+                   SceneSources.IsValidSource(renderer, layerMask, terrainDistance, activeProxies.ContainsKey(renderer));
         }
 
         static bool IsSourceAlive(Proxy proxy)
@@ -627,17 +443,17 @@ namespace KSPRaytracing
                 Object.DontDestroyOnLoad(proxyRoot);
             }
 
-            var sourceMesh = GetSourceMesh(source, out MeshFilter filter);
+            var sourceMesh = SceneSources.GetSourceMesh(source, out MeshFilter filter);
 
             var proxy = new Proxy
             {
                 source = source,
                 sourceFilter = filter,
                 sourceMesh = sourceMesh,
-                signature = MeshSignature.From(sourceMesh),
+                signature = SceneSources.MeshSignature.From(sourceMesh),
                 isTerrain = source.GetComponent<PQ>() != null,
                 isSkinned = source is SkinnedMeshRenderer,
-                isInternal = IsInternalSpaceObject(source),
+                isInternal = SceneSources.IsInternalSpaceObject(source),
                 layer = source.gameObject.layer,
                 sourceInstanceId = source.GetInstanceID(),
             };
@@ -749,13 +565,7 @@ namespace KSPRaytracing
                 return id == 0 ? 1u : id;
             }
 
-            if (proxy.isInternal) return MaskIVA;
-            if (proxy.isTerrain) return MaskTerrain;
-            if (proxy.isSkinned) return MaskSkinned;
-            if (proxy.layer == EVALayer) return MaskKerbals;
-            if (proxy.layer == PartsLayer || proxy.layer == PhysicalObjectsLayer) return MaskParts;
-            if (proxy.layer == LocalSceneryLayer) return MaskScenery;
-            return MaskOther;
+            return SceneSources.CategoryMask(proxy.isInternal, proxy.isTerrain, proxy.isSkinned, proxy.layer);
         }
 
         static Material[] GetProxyMaterials(int count)
