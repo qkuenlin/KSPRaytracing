@@ -41,6 +41,14 @@ namespace KSPRaytracing
 
             WarnIfDeferredMissing();
 
+            // D3D11: ray tracing on a separate D3D12 device through the native plugin (docs/D3D12Interop.md).
+            // M0: only creates the device and reports what the GPU supports.
+            if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11)
+            {
+                NativePlugin.Initialize();
+                return;
+            }
+
             if (!RaytracedShadows.IsSupported())
             {
                 Debug.Log($"[KSPRaytracing] Ray tracing not supported on this device ({SystemInfo.graphicsDeviceVersion}), start KSP with -force-d3d12 on a DXR capable GPU");

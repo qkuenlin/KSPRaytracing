@@ -48,6 +48,7 @@
     <Compile Include="RaytracedShadows.cs" />
     <Compile Include="ShadowMaskInjector.cs" />
     <Compile Include="RTWorldDebugOverlay.cs" />
+    <Compile Include="NativePlugin.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildBinPath)\Microsoft.CSharp.targets" />
   <!-- Copy the plugin (and the default config if missing) into the KSP install -->

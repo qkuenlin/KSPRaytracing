@@ -1,6 +1,9 @@
 # Local machine settings (KSP install path), see KSPDir.props.example
 KSPDir.props
 
+# Native plugin build
+native/build/
+
 # C# build output
 KSPRaytracing/bin/
 KSPRaytracing/obj/
@@ -13,6 +16,8 @@ GameData/KSPRaytracing/Plugins/*
 GameData/KSPRaytracing/Shaders/*
 !GameData/KSPRaytracing/Plugins/.gitkeep
 !GameData/KSPRaytracing/Shaders/.gitkeep
+GameData/KSPRaytracing/PluginData/*
+!GameData/KSPRaytracing/PluginData/.gitkeep
 
 # Unity shader project
 shaders/KSPRaytracingShaders/[Ll]ibrary/
