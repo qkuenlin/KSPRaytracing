@@ -9,6 +9,7 @@
 #include <NRD.h>
 #include <NRDIntegration.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -134,6 +135,8 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
     common.resourceSize[0] = common.resourceSizePrev[0] = common.rectSize[0] = common.rectSizePrev[0] = frame.width;
     common.resourceSize[1] = common.resourceSizePrev[1] = common.rectSize[1] = common.rectSizePrev[1] = frame.height;
     common.frameIndex = frame.frameIndex;
+    common.disocclusionThreshold = frame.disocclusionThreshold;
+    common.splitScreen = frame.splitScreen;
     common.accumulationMode = frame.restart || created ? nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
 
     nrd::Result result = integration.SetCommonSettings(common);
@@ -145,6 +148,8 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
 
     nrd::SigmaSettings sigma = {};
     memcpy(sigma.lightDirection, frame.lightDirection, sizeof(sigma.lightDirection));
+    sigma.planeDistanceSensitivity = frame.planeDistanceSensitivity;
+    sigma.maxStabilizedFrameNum = std::min(frame.maxStabilizedFrameNum, nrd::SIGMA_MAX_HISTORY_FRAME_NUM);
     result = integration.SetDenoiserSettings(SigmaIdentifier, &sigma);
     if (result != nrd::Result::SUCCESS)
     {

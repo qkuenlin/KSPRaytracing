@@ -28,6 +28,12 @@ namespace Denoiser
         uint32_t frameIndex = 0;
         bool restart = false;    // history cleared (new view, camera cut)
 
+        // Tuning (NRD's defaults, except 7 stabilized frames instead of 5)
+        float planeDistanceSensitivity = 0.02f; // SIGMA: allowed deviation from the local tangent plane
+        uint32_t maxStabilizedFrameNum = 7;     // SIGMA: temporal stabilization frames, 0 = off, max 7
+        float disocclusionThreshold = 0.01f;    // relative depth difference that drops the history
+        float splitScreen = 0.0f;               // [0; 1] noisy input shown left of this fraction of the screen
+
         ID3D12Resource* viewZ = nullptr;           // R32F
         ID3D12Resource* normalRoughness = nullptr; // R10G10B10A2, NRD_FrontEnd_PackNormalAndRoughness
         ID3D12Resource* motion = nullptr;          // RGBA16F, pixelUvPrev = pixelUv + xy

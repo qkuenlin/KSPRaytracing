@@ -34,6 +34,9 @@ namespace KSPRaytracing
         [Persistent] public float sunSizeScale = 1f;
         [Persistent] public int shadowSamples = 4;
         [Persistent] public bool shadowDenoiser = true;
+        [Persistent] public float sigmaPlaneDistanceSensitivity = 0.02f;
+        [Persistent] public int sigmaMaxStabilizedFrames = 7;
+        [Persistent] public float sigmaDisocclusionThreshold = 0.01f;
 
         // D3D11 native plugin: Parallax Continued scatter instances smaller than this (meters) are left out (grass)
         [Persistent] public float parallaxMinScatterSize = 1f;

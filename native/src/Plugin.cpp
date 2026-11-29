@@ -701,6 +701,17 @@ namespace
     std::atomic<int> g_guideDebugMode { 0 };
     std::atomic<bool> g_sigma { false }; // shadow rays in SIGMA mode (one ray, closest hit, penumbra), see ShadowRays.hlsl
 
+    // SIGMA tuning (debug window), see Denoiser::Frame
+    struct SigmaTuning
+    {
+        float planeDistanceSensitivity = 0.02f;
+        uint32_t maxStabilizedFrameNum = 7;
+        float disocclusionThreshold = 0.01f;
+        float splitScreen = 0.0f;
+    };
+    std::mutex g_sigmaTuningMutex;
+    SigmaTuning g_sigmaTuning;
+
     // Blue noise tile sampling the sun's disc (ShadowRays.hlsl), uploaded at the first shadow event
     constexpr int BlueNoiseSize = 64;
     nvrhi::TextureHandle g_blueNoise;
@@ -3301,6 +3312,13 @@ namespace
             }
             memcpy(frame.lightDirection, constants.lightDir, sizeof(frame.lightDirection));
             frame.frameIndex = view.sigmaFrame++;
+            {
+                std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
+                frame.planeDistanceSensitivity = g_sigmaTuning.planeDistanceSensitivity;
+                frame.maxStabilizedFrameNum = g_sigmaTuning.maxStabilizedFrameNum;
+                frame.disocclusionThreshold = g_sigmaTuning.disocclusionThreshold;
+                frame.splitScreen = g_sigmaTuning.splitScreen;
+            }
             frame.restart = !view.sigmaHistory;
             frame.viewZ = NativeResource(view.viewZ);
             frame.normalRoughness = NativeResource(view.normalRoughness);
@@ -3589,6 +3607,17 @@ KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const
         request.cameraToWorld[row * 4 + 3] = 0.0f;
     }
     memcpy(request.viewProj, viewProj, sizeof(request.viewProj));
+}
+
+// SIGMA tuning: plane distance sensitivity, stabilized frames (0-7), disocclusion threshold, split screen (0-1, noisy
+// input left of it)
+KSPRT_EXPORT void KSPRT_SetSigmaSettings(float planeDistanceSensitivity, int maxStabilizedFrameNum, float disocclusionThreshold, float splitScreen)
+{
+    std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
+    g_sigmaTuning.planeDistanceSensitivity = std::max(planeDistanceSensitivity, 0.0f);
+    g_sigmaTuning.maxStabilizedFrameNum = static_cast<uint32_t>(std::clamp(maxStabilizedFrameNum, 0, 7));
+    g_sigmaTuning.disocclusionThreshold = std::max(disocclusionThreshold, 0.0f);
+    g_sigmaTuning.splitScreen = std::clamp(splitScreen, 0.0f, 1.0f);
 }
 
 // Shadow rays in SIGMA mode: one ray per pixel, closest occluder, penumbra for NRD SIGMA

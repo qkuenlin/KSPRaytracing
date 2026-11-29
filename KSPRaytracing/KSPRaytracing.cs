@@ -63,6 +63,10 @@ namespace KSPRaytracing
                     RaytracedShadows.SunSizeScale = settings.sunSizeScale;
                     RaytracedShadows.ShadowSamples = settings.shadowSamples;
                     NativePlugin.Sigma = settings.shadowDenoiser;
+                    NativePlugin.SigmaPlaneDistanceSensitivity = settings.sigmaPlaneDistanceSensitivity;
+                    NativePlugin.SigmaMaxStabilizedFrames = settings.sigmaMaxStabilizedFrames;
+                    NativePlugin.SigmaDisocclusionThreshold = settings.sigmaDisocclusionThreshold;
+                    NativePlugin.SendSigmaSettings();
                     NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
                     NativeScene.ParallaxMinScatterRange = settings.parallaxMinScatterRange;
                     NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
@@ -215,6 +219,7 @@ namespace KSPRaytracing
                     NativePlugin.Initialize(settings.nativeDebugLayer);
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
                     NativePlugin.Sigma = NativePlugin.Sigma;                                           // native settings again
+                    NativePlugin.SendSigmaSettings();
                     NativeScene.ParallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;
                     NativeScene.ParallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
                     NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
@@ -235,19 +240,46 @@ namespace KSPRaytracing
             RaytracedShadows.SunSizeScale = Stepper("Sun size", RaytracedShadows.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
             if (!NativePlugin.Sigma) // the denoiser traces one ray per pixel
                 RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
+            else
+                DrawSigmaSettings();
 
             if (GUILayout.Button("Save soft shadow settings"))
             {
                 settings.sunSizeScale = RaytracedShadows.SunSizeScale;
                 settings.shadowSamples = RaytracedShadows.ShadowSamples;
                 settings.shadowDenoiser = NativePlugin.Sigma;
+                settings.sigmaPlaneDistanceSensitivity = NativePlugin.SigmaPlaneDistanceSensitivity;
+                settings.sigmaMaxStabilizedFrames = NativePlugin.SigmaMaxStabilizedFrames;
+                settings.sigmaDisocclusionThreshold = NativePlugin.SigmaDisocclusionThreshold;
                 var culture = System.Globalization.CultureInfo.InvariantCulture;
                 settings.Save(new System.Collections.Generic.Dictionary<string, string>
                 {
                     ["sunSizeScale"] = settings.sunSizeScale.ToString(culture),
                     ["shadowSamples"] = settings.shadowSamples.ToString(culture),
                     ["shadowDenoiser"] = settings.shadowDenoiser ? "true" : "false",
+                    ["sigmaPlaneDistanceSensitivity"] = settings.sigmaPlaneDistanceSensitivity.ToString(culture),
+                    ["sigmaMaxStabilizedFrames"] = settings.sigmaMaxStabilizedFrames.ToString(culture),
+                    ["sigmaDisocclusionThreshold"] = settings.sigmaDisocclusionThreshold.ToString(culture),
                 });
+            }
+        }
+
+        // SIGMA tuning, live (sent when changed); the split screen isn't saved, it's only for comparing
+        void DrawSigmaSettings()
+        {
+            float plane = Stepper("SIGMA plane distance", NativePlugin.SigmaPlaneDistanceSensitivity, 0.005f, 0f, 0.2f, "{0:F3}");
+            int frames = (int)Stepper("SIGMA stabilized frames", NativePlugin.SigmaMaxStabilizedFrames, 1f, 0f, 7f, "{0:F0}");
+            float disocclusion = Stepper("SIGMA disocclusion", NativePlugin.SigmaDisocclusionThreshold, 0.0025f, 0.0025f, 0.05f, "{0:F4}");
+            float split = Stepper("Split screen (noisy left)", NativePlugin.SigmaSplitScreen, 0.25f, 0f, 1f, "{0:F2}");
+
+            if (plane != NativePlugin.SigmaPlaneDistanceSensitivity || frames != NativePlugin.SigmaMaxStabilizedFrames ||
+                disocclusion != NativePlugin.SigmaDisocclusionThreshold || split != NativePlugin.SigmaSplitScreen)
+            {
+                NativePlugin.SigmaPlaneDistanceSensitivity = plane;
+                NativePlugin.SigmaMaxStabilizedFrames = frames;
+                NativePlugin.SigmaDisocclusionThreshold = disocclusion;
+                NativePlugin.SigmaSplitScreen = split;
+                NativePlugin.SendSigmaSettings();
             }
         }
 

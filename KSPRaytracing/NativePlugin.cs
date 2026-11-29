@@ -83,6 +83,9 @@ namespace KSPRaytracing
         delegate void SetSigmaFn([MarshalAs(UnmanagedType.I1)] bool enabled);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetSigmaSettingsFn(float planeDistanceSensitivity, int maxStabilizedFrameNum, float disocclusionThreshold, float splitScreen);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -156,6 +159,7 @@ namespace KSPRaytracing
         static SetShadowCameraFn setShadowCamera;
         static SetGuideDebugModeFn setGuideDebugMode;
         static SetSigmaFn setSigma;
+        static SetSigmaSettingsFn setSigmaSettings;
         static RegisterMeshFn registerMesh;
         static RegisterTextureFn registerTexture;
         static ReplaceMeshFn replaceMesh;
@@ -236,6 +240,7 @@ namespace KSPRaytracing
             setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
             setSigma = GetExport<SetSigmaFn>(module, "KSPRT_SetSigma");
+            setSigmaSettings = GetExport<SetSigmaSettingsFn>(module, "KSPRT_SetSigmaSettings");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
             replaceMesh = GetExport<ReplaceMeshFn>(module, "KSPRT_ReplaceMesh");
@@ -257,7 +262,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null &&
+                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null && setSigmaSettings != null &&
                      registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -420,6 +425,17 @@ namespace KSPRaytracing
                 sigma = value;
                 if (Loaded) setSigma(value);
             }
+        }
+
+        // SIGMA tuning (NRD's defaults), sent with SendSigmaSettings
+        public static float SigmaPlaneDistanceSensitivity = 0.02f;
+        public static int SigmaMaxStabilizedFrames = 7;
+        public static float SigmaDisocclusionThreshold = 0.01f;
+        public static float SigmaSplitScreen = 0f;
+
+        public static void SendSigmaSettings()
+        {
+            if (Loaded) setSigmaSettings(SigmaPlaneDistanceSensitivity, SigmaMaxStabilizedFrames, SigmaDisocclusionThreshold, SigmaSplitScreen);
         }
 
         // Denoiser guide debug view replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit,
