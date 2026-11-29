@@ -62,6 +62,7 @@ namespace KSPRaytracing
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
                     RaytracedShadows.SunSizeScale = settings.sunSizeScale;
                     RaytracedShadows.ShadowSamples = settings.shadowSamples;
+                    NativePlugin.Sigma = settings.shadowDenoiser;
                     NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
                     NativeScene.ParallaxMinScatterRange = settings.parallaxMinScatterRange;
                     NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
@@ -139,6 +140,7 @@ namespace KSPRaytracing
                 statsSum.gpuTlasMs += stats.gpuTlasMs;
                 statsSum.gpuShadowsMs += stats.gpuShadowsMs;
                 statsSum.gpuDebugMs += stats.gpuDebugMs;
+                statsSum.gpuDenoiseMs += stats.gpuDenoiseMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -169,7 +171,8 @@ namespace KSPRaytracing
                 $"  shadow rays {s.gpuShadowsMs / n:F2}, TLAS {s.gpuTlasMs / n:F2}\n" +
                 $"  skinning + refit {s.gpuSkinningMs / n:F2} ({s.posed / n:F0} posed: {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds)\n" +
                 $"  mesh BLAS builds {s.gpuMeshBuildsMs / n:F2} ({s.blasBuilds / n:F1} per frame)" +
-                (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") + "\n" +
+                (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") +
+                (s.gpuDenoiseMs > 0f ? $"\n  SIGMA denoiser {s.gpuDenoiseMs / n:F2}" : "") + "\n" +
                 $"Scene: {latest.tlasInstances} instances in the TLAS" + (latest.missingInstances > 0 ? $" ({latest.missingInstances} waiting)" : "") + "\n" +
                 $"  {latest.staticMeshes} meshes, {latest.skinnedMeshes} skinned meshes for {latest.skinnedInstances} skinned renderers" +
                 (latest.pendingReadbacks > 0 ? $"\n  {latest.pendingReadbacks} meshes being read back" : "") + "\n" +
@@ -211,7 +214,8 @@ namespace KSPRaytracing
                 {
                     NativePlugin.Initialize(settings.nativeDebugLayer);
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
-                    NativeScene.ParallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;           // native settings again
+                    NativePlugin.Sigma = NativePlugin.Sigma;                                           // native settings again
+                    NativeScene.ParallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;
                     NativeScene.ParallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
                     NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
                 }
@@ -229,17 +233,20 @@ namespace KSPRaytracing
         {
             GUILayout.Label($"Soft shadows (sun radius {RaytracedShadows.SunAngularRadius * Mathf.Rad2Deg:F2}°)");
             RaytracedShadows.SunSizeScale = Stepper("Sun size", RaytracedShadows.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
-            RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
+            if (!NativePlugin.Sigma) // the denoiser traces one ray per pixel
+                RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
 
             if (GUILayout.Button("Save soft shadow settings"))
             {
                 settings.sunSizeScale = RaytracedShadows.SunSizeScale;
                 settings.shadowSamples = RaytracedShadows.ShadowSamples;
+                settings.shadowDenoiser = NativePlugin.Sigma;
                 var culture = System.Globalization.CultureInfo.InvariantCulture;
                 settings.Save(new System.Collections.Generic.Dictionary<string, string>
                 {
                     ["sunSizeScale"] = settings.sunSizeScale.ToString(culture),
                     ["shadowSamples"] = settings.shadowSamples.ToString(culture),
+                    ["shadowDenoiser"] = settings.shadowDenoiser ? "true" : "false",
                 });
             }
         }
@@ -418,7 +425,7 @@ namespace KSPRaytracing
                     DrawSoftShadowSettings();
 
                     // Denoiser guides shown in place of the shadow mask
-                    if (GUILayout.Button(NativePlugin.Sigma ? "SIGMA input: on (1 ray, penumbra)" : "SIGMA input: off"))
+                    if (GUILayout.Button(NativePlugin.Sigma ? "Denoiser (SIGMA): on" : "Denoiser (SIGMA): off"))
                         NativePlugin.Sigma = !NativePlugin.Sigma;
 
                     string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };

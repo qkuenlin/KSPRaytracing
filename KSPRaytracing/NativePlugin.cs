@@ -54,7 +54,7 @@ namespace KSPRaytracing
         public struct Stats
         {
             // GPU time per stage, last frame
-            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs;
+            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs;
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -411,7 +411,7 @@ namespace KSPRaytracing
         }
 
         // Shadow rays in SIGMA mode: one ray per pixel, closest occluder, penumbra for the denoiser
-        static bool sigma;
+        static bool sigma = true;
         public static bool Sigma
         {
             get => sigma;

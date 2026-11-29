@@ -10,11 +10,13 @@
 
 Texture2D<float4> Input : register(t0);
 RaytracingAccelerationStructure Scene : register(t1);
+Texture2D<float2> BlueNoise : register(t4); // 64x64 tile, two independent channels
 RWTexture2D<float> Mask : register(u0);
 RWTexture2D<float> Penumbra : register(u1);
 
 static const uint FlagSigma = 1;        // SIGMA input (see the top)
 static const uint FlagShowPenumbra = 2; // debug: the mask shows the penumbra size instead (1 m = white), black where lit
+static const uint FlagNoMask = 4;       // SIGMA mode with the denoiser: the mask is written by SigmaResolve.hlsl
 
 struct Constants
 {
@@ -31,14 +33,6 @@ struct Constants
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
-uint Hash(uint x)
-{
-    x ^= x >> 16; x *= 0x7feb352d;
-    x ^= x >> 15; x *= 0x846ca68b;
-    x ^= x >> 16;
-    return x;
-}
-
 // Orthonormal basis around n (Duff et al. 2017)
 void Basis(float3 n, out float3 t, out float3 b)
 {
@@ -49,10 +43,12 @@ void Basis(float3 n, out float3 t, out float3 b)
     b = float3(c, s + n.y * n.y * a, -n.y);
 }
 
-// Direction i of n towards the sun's disc: R2 low discrepancy sequence, shifted per pixel and frame (Cranley-Patterson)
-float3 SunDirection(uint i, float2 shift, float3 tangent, float3 bitangent)
+// Direction of sample i towards the sun's disc: the pixel's blue noise shifted along the R2 low discrepancy sequence
+// by frame and sample (spatially blue noise every frame, evenly spread over the disc through frames and samples)
+float3 SunDirection(uint i, float2 noise, uint samples, float3 tangent, float3 bitangent)
 {
-    float2 u = frac(shift + float2(0.7548776662, 0.5698402910) * (float)(i + 1));
+    uint index = (g_Constants.frame & 1023) * samples + i; // wrapped: float precision of the R2 products
+    float2 u = frac(noise + float2(0.7548776662, 0.5698402910) * (float)index);
     float cosTheta = lerp(1.0, g_Constants.cosSunRadius, u.x); // uniform over the cone's solid angle
     float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
     float phi = 6.2831853 * u.y;
@@ -80,14 +76,13 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float3 tangent, bitangent;
     Basis(g_Constants.lightDir, tangent, bitangent);
-    uint seed = Hash(id.x + Hash(id.y + Hash(g_Constants.frame)));
-    float2 shift = float2(seed & 0xFFFF, seed >> 16) / 65536.0;
+    float2 noise = BlueNoise[id.xy & 63];
 
     bool soft = g_Constants.cosSunRadius < 1.0;
 
     if (g_Constants.flags & FlagSigma)
     {
-        ray.Direction = soft ? SunDirection(0, shift, tangent, bitangent) : g_Constants.lightDir;
+        ray.Direction = soft ? SunDirection(0, noise, 1, tangent, bitangent) : g_Constants.lightDir;
 
         // Closest occluder: its distance sets the penumbra size
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
@@ -100,6 +95,8 @@ void main(uint3 id : SV_DispatchThreadID)
         float penumbra = SIGMA_FrontEnd_PackPenumbra(hit ? query.CommittedRayT() : NRD_FP16_MAX, tanSunRadius);
 
         Penumbra[id.xy] = penumbra;
+        if (g_Constants.flags & FlagNoMask)
+            return;
         if (g_Constants.flags & FlagShowPenumbra)
             Mask[id.xy] = hit ? saturate(penumbra) : 0.0;
         else
@@ -111,7 +108,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint lit = 0;
     for (uint i = 0; i < samples; i++)
     {
-        ray.Direction = soft ? SunDirection(i, shift, tangent, bitangent) : g_Constants.lightDir;
+        ray.Direction = soft ? SunDirection(i, noise, samples, tangent, bitangent) : g_Constants.lightDir;
 
         // Any hit is enough, alpha cut materials are tested. Back faces are culled where culling is enabled, terrain
         // only: both faces of everything else occlude

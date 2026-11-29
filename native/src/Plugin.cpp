@@ -15,12 +15,14 @@
 
 #include "Bridge/Bridge.h"
 #include "Denoiser/Denoiser.h"
+#include "BlueNoise.h"
 
 #include <nvrhi/nvrhi.h>
 #include <nvrhi/d3d12.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +42,7 @@
 #include "WorldDebugRays.h" // g_WorldDebugRaysCS
 #include "Skinning.h"   // g_SkinningCS
 #include "Guides.h"     // g_GuidesCS
+#include "SigmaResolve.h" // g_SigmaResolveCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -152,6 +155,13 @@ namespace
         nvrhi::TextureHandle viewZ, normalRoughness, motion;
         nvrhi::BindingSetHandle guideBindings;
         uint32_t guideBoundVersion = 0;
+
+        // SIGMA: its output (R8, also its history), the camera of the previous denoised frame
+        nvrhi::TextureHandle sigmaOutput;
+        nvrhi::BindingSetHandle resolveBindings;
+        uint32_t sigmaFrame = 0;
+        bool sigmaHistory = false, sigmaFailed = false;
+        float sigmaPrevViewToClip[16] = {}, sigmaPrevWorldToView[16] = {};
         float prevViewProj[16] = {};
         bool hasPrev = false;
         uint32_t boundVersion = 0; // g_bindingsVersion of the bindings (TLAS, geometry infos, pools)
@@ -690,6 +700,15 @@ namespace
     nvrhi::BufferHandle g_guidesConstants;
     std::atomic<int> g_guideDebugMode { 0 };
     std::atomic<bool> g_sigma { false }; // shadow rays in SIGMA mode (one ray, closest hit, penumbra), see ShadowRays.hlsl
+
+    // Blue noise tile sampling the sun's disc (ShadowRays.hlsl), uploaded at the first shadow event
+    constexpr int BlueNoiseSize = 64;
+    nvrhi::TextureHandle g_blueNoise;
+    std::vector<float> g_blueNoiseData; // RG, until uploaded
+
+    nvrhi::ShaderHandle g_resolveShader;
+    nvrhi::BindingLayoutHandle g_resolveLayout;
+    nvrhi::ComputePipelineHandle g_resolvePipeline;
     constexpr int GuideDebugPenumbra = 5;  // the guide debug view shown by the shadow rays themselves
     std::vector<nvrhi::rt::InstanceDesc> g_instanceDescs;
     nvrhi::rt::AccelStructHandle g_tlas;
@@ -707,7 +726,7 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -884,6 +903,11 @@ namespace
         g_skinningPipeline = nullptr;
         g_skinningLayout = nullptr;
         g_skinningShader = nullptr;
+        g_blueNoise = nullptr;
+        g_blueNoiseData.clear();
+        g_resolvePipeline = nullptr;
+        g_resolveLayout = nullptr;
+        g_resolveShader = nullptr;
         g_guidesPipeline = nullptr;
         g_guidesLayout = nullptr;
         g_guidesShader = nullptr;
@@ -1012,10 +1036,30 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(ShadowConstants))));
+
+        // Two independent channels
+        {
+            auto start = std::chrono::steady_clock::now();
+            std::vector<float> x = BlueNoise::Generate(BlueNoiseSize, 0x1234567u), y = BlueNoise::Generate(BlueNoiseSize, 0x89ABCDEu);
+            g_blueNoiseData.resize(static_cast<size_t>(BlueNoiseSize) * BlueNoiseSize * 2);
+            for (size_t i = 0; i < x.size(); i++)
+            {
+                g_blueNoiseData[i * 2] = x[i];
+                g_blueNoiseData[i * 2 + 1] = y[i];
+            }
+            g_blueNoise = g_device->createTexture(nvrhi::TextureDesc()
+                .setWidth(BlueNoiseSize).setHeight(BlueNoiseSize).setFormat(nvrhi::Format::RG32_FLOAT)
+                .setInitialState(nvrhi::ResourceStates::ShaderResource).setKeepInitialState(true)
+                .setDebugName("blue noise"));
+            if (!g_blueNoise) return false;
+            Log("blue noise " + std::to_string(BlueNoiseSize) + "x" + std::to_string(BlueNoiseSize) + " generated in " +
+                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()) + " ms");
+        }
 
         g_shadowPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
             .setComputeShader(g_shadowShader)
@@ -1073,6 +1117,19 @@ namespace
             .setMaxVersions(16)
             .setDebugName("guide constants"));
         if (!g_guidesShader || !g_guidesLayout || !g_guidesPipeline || !g_guidesConstants)
+            return false;
+
+        g_resolveShader = LoadShader("SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS));
+        g_resolveLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 8)));
+        g_resolvePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_resolveShader)
+            .addBindingLayout(g_resolveLayout));
+        if (!g_resolveShader || !g_resolveLayout || !g_resolvePipeline)
             return false;
 
         g_skinningShader = LoadShader("Skinning", g_SkinningCS, sizeof(g_SkinningCS));
@@ -1251,6 +1308,7 @@ namespace
             if (view.bindings)
                 g_device->waitForIdle(); // the previous shared textures may still be in use
             view = ShadowView();
+            Denoiser::Destroy(index);
 
             std::string name = "shadow view " + std::to_string(index);
             if (input && mask &&
@@ -1284,7 +1342,8 @@ namespace
                         view.viewZ = target(nvrhi::Format::R32_FLOAT, "viewZ");
                         view.normalRoughness = target(nvrhi::Format::R10G10B10A2_UNORM, "normal roughness");
                         view.motion = target(nvrhi::Format::RGBA16_FLOAT, "motion");
-                        if (!view.viewZ || !view.normalRoughness || !view.motion)
+                        view.sigmaOutput = target(nvrhi::Format::R8_UNORM, "SIGMA output");
+                        if (!view.viewZ || !view.normalRoughness || !view.motion || !view.sigmaOutput)
                         {
                             Log(name + ": denoiser input textures failed, no denoising guides");
                             view.guide = SharedTexture();
@@ -3018,6 +3077,42 @@ namespace
         return true;
     }
 
+    // NRD's matrices (column vectors, column-major) for a frame camera: view space z forward (positive depth), and clip
+    // y flipped, as our textures store the bottom row first (NRD's uv from clip has y down)
+    void NrdMatrices(const FrameCamera& camera, float viewToClip[16], float worldToView[16])
+    {
+        const float p00 = camera.projection[0], p11 = camera.projection[1], p02 = camera.projection[2], p12 = camera.projection[3];
+        const float rows[4][4] = {
+            { p00, 0.0f, -p02, 0.0f },
+            { 0.0f, -p11, p12, 0.0f },
+            { 0.0f, 0.0f, 0.0f, std::max(camera.cameraPos[3], 0.01f) }, // infinite far plane, depth = near / z
+            { 0.0f, 0.0f, 1.0f, 0.0f },
+        };
+
+        // Camera space (Unity: z backward) = R^T (p - c), then z flipped
+        float view[4][4] = {};
+        for (int i = 0; i < 3; i++)
+        {
+            const float sign = i == 2 ? -1.0f : 1.0f;
+            for (int j = 0; j < 3; j++)
+                view[i][j] = sign * camera.cameraToWorld[j * 4 + i];
+            view[i][3] = -(view[i][0] * camera.cameraPos[0] + view[i][1] * camera.cameraPos[1] + view[i][2] * camera.cameraPos[2]);
+        }
+        view[3][3] = 1.0f;
+
+        for (int column = 0; column < 4; column++)
+            for (int row = 0; row < 4; row++)
+            {
+                viewToClip[column * 4 + row] = rows[row][column];
+                worldToView[column * 4 + row] = view[row][column];
+            }
+    }
+
+    ID3D12Resource* NativeResource(nvrhi::ITexture* texture)
+    {
+        return static_cast<ID3D12Resource*>(static_cast<void*>(texture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)));
+    }
+
     // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
     // mask, D3D11 copies it back into Unity's mask texture. The shared fence orders both directions on the GPU.
     void RenderShadows(int index)
@@ -3067,6 +3162,12 @@ namespace
         // Everything the rays read has to be ready (TLAS build, uploads of geometry infos, pools and textures), issued now
         // since automatic barriers are off for the dispatches
         g_commandList->setAccelStructState(g_tlas, nvrhi::ResourceStates::AccelStructRead);
+        if (!g_blueNoiseData.empty())
+        {
+            g_commandList->writeTexture(g_blueNoise, 0, 0, g_blueNoiseData.data(), static_cast<size_t>(BlueNoiseSize) * 2 * sizeof(float));
+            g_blueNoiseData.clear();
+        }
+        g_commandList->setTextureState(g_blueNoise, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
         g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
         if (g_prevTransformBuffer)
             g_commandList->setBufferState(g_prevTransformBuffer, nvrhi::ResourceStates::ShaderResource);
@@ -3084,6 +3185,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(4, g_blueNoise))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.penumbra))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
@@ -3112,7 +3214,7 @@ namespace
         // UAV barrier between two dispatches writing it)
         const FrameCamera& camera = g_frameCameras[index];
         const int guideDebugMode = g_guideDebugMode.load();
-        bool guidesDebug = false;
+        bool guidesDebug = false, guidesRan = false;
         if (view.guide && camera.valid && g_guidesPipeline && g_prevTransformBuffer)
         {
             if (!view.guideBindings || view.guideBoundVersion != g_bindingsVersion)
@@ -3153,9 +3255,15 @@ namespace
 
                 memcpy(view.prevViewProj, camera.viewProj, sizeof(view.prevViewProj));
                 view.hasPrev = true;
+                guidesRan = true;
                 guidesDebug = guideDebugMode > 0 && guideDebugMode < GuideDebugPenumbra;
             }
         }
+
+        // SIGMA denoises the single ray: the shadow rays leave the mask to SigmaResolve.hlsl
+        const bool denoise = (constants.flags & 1u) && !(constants.flags & 2u) && guidesRan && view.sigmaOutput &&
+                             g_resolvePipeline && !view.sigmaFailed;
+        if (denoise) constants.flags |= 4u; // FlagNoMask
 
         if (!guidesDebug)
         {
@@ -3173,6 +3281,81 @@ namespace
             g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
             g_commandList->dispatch((debugConstants.width + 7) / 8, (debugConstants.height + 7) / 8);
             EndSection(GpuDebug);
+        }
+
+        if (denoise && !guidesDebug)
+        {
+            Denoiser::Frame frame;
+            frame.width = static_cast<uint16_t>(constants.width);
+            frame.height = static_cast<uint16_t>(constants.height);
+            NrdMatrices(camera, frame.viewToClip, frame.worldToView);
+            if (view.sigmaHistory)
+            {
+                memcpy(frame.viewToClipPrev, view.sigmaPrevViewToClip, sizeof(frame.viewToClipPrev));
+                memcpy(frame.worldToViewPrev, view.sigmaPrevWorldToView, sizeof(frame.worldToViewPrev));
+            }
+            else
+            {
+                memcpy(frame.viewToClipPrev, frame.viewToClip, sizeof(frame.viewToClipPrev));
+                memcpy(frame.worldToViewPrev, frame.worldToView, sizeof(frame.worldToViewPrev));
+            }
+            memcpy(frame.lightDirection, constants.lightDir, sizeof(frame.lightDirection));
+            frame.frameIndex = view.sigmaFrame++;
+            frame.restart = !view.sigmaHistory;
+            frame.viewZ = NativeResource(view.viewZ);
+            frame.normalRoughness = NativeResource(view.normalRoughness);
+            frame.motion = NativeResource(view.motion);
+            frame.penumbra = NativeResource(view.penumbra);
+            frame.output = NativeResource(view.sigmaOutput);
+
+            BeginSection(GpuDenoise);
+            g_commandList->commitBarriers();
+            auto* native = static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(
+                g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
+
+            std::string error;
+            bool denoised = Denoiser::Denoise(index, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
+
+            // NRD bound its own descriptor heaps and pipelines
+            g_commandList->clearState();
+
+            if (denoised)
+            {
+                // SIGMA's last pass wrote its output as a UAV, read as a UAV next: no transition to order them
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                native->ResourceBarrier(1, &barrier);
+
+                if (!view.resolveBindings || !view.sigmaHistory)
+                {
+                    view.resolveBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
+                        .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.sigmaOutput))
+                        .addItem(nvrhi::BindingSetItem::PushConstants(0, 8)),
+                        g_resolveLayout);
+                }
+
+                const uint32_t size[2] = { constants.width, constants.height };
+                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_resolvePipeline).addBindingSet(view.resolveBindings));
+                g_commandList->setPushConstants(size, sizeof(size));
+                g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+
+                memcpy(view.sigmaPrevViewToClip, frame.viewToClip, sizeof(view.sigmaPrevViewToClip));
+                memcpy(view.sigmaPrevWorldToView, frame.worldToView, sizeof(view.sigmaPrevWorldToView));
+                view.sigmaHistory = true;
+            }
+            else
+            {
+                // The mask wasn't written this frame: the raw rays again from the next one
+                Log("shadow view " + std::to_string(index) + ": SIGMA failed (" + error + "), raw shadow rays instead");
+                view.sigmaFailed = true;
+            }
+            EndSection(GpuDenoise);
+        }
+        else
+        {
+            view.sigmaHistory = false; // history restarts when denoising resumes
         }
 
         g_commandList->setEnableAutomaticBarriers(true);
@@ -3213,6 +3396,7 @@ namespace
             { "WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS), std::addressof(g_debugShader), std::addressof(g_debugPipeline), g_debugLayout, true },
             { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
             { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
+            { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
         };
 
         std::string report;
@@ -3314,12 +3498,8 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
     if (!CreateShadowPipeline())
         return Fail("shadow pipeline creation failed");
 
-    // NRD (SIGMA shadow denoiser): created at a test size for now, sized per shadow view once it's used
-    std::string denoiserError;
-    if (Denoiser::Create(g_d3d12Device, KSPD3D12_GetQueue(), 256, 256, denoiserError))
-        Log(Denoiser::LibraryInfo() + ": SIGMA created");
-    else
-        Log(Denoiser::LibraryInfo() + ": " + denoiserError + ", shadows not denoised");
+    // NRD (SIGMA shadow denoiser): an instance per shadow view, created at its first denoised frame
+    Log(Denoiser::LibraryInfo() + " linked, SIGMA shadow denoiser available");
 
     g_status = "NVRHI on " + deviceInfo;
     return true;

@@ -50,7 +50,7 @@ add_subdirectory(external/NRD EXCLUDE_FROM_ALL)
 
 set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADER_HEADERS)
-foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning Guides)
+foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning Guides SigmaResolve)
     set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"
@@ -66,6 +66,8 @@ add_library(KSPRaytracingNative SHARED
     src/Plugin.cpp
     src/Bridge/Bridge.cpp
     src/Bridge/Bridge.h
+    src/BlueNoise.cpp
+    src/BlueNoise.h
     src/Denoiser/Denoiser.cpp
     src/Denoiser/Denoiser.h
     ${SHADER_HEADERS}

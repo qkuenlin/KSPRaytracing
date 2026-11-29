@@ -33,6 +33,7 @@ namespace KSPRaytracing
         [Persistent] public bool nativeSkinnedRefit = true;
         [Persistent] public float sunSizeScale = 1f;
         [Persistent] public int shadowSamples = 4;
+        [Persistent] public bool shadowDenoiser = true;
 
         // D3D11 native plugin: Parallax Continued scatter instances smaller than this (meters) are left out (grass)
         [Persistent] public float parallaxMinScatterSize = 1f;

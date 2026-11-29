@@ -9,18 +9,38 @@
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
+struct ID3D12GraphicsCommandList;
+struct ID3D12Resource;
 
 namespace Denoiser
 {
     // NRD's version and normal encoding, for the log
     std::string LibraryInfo();
 
-    // Creates (or recreates, for a new size) the SIGMA instance and its resources on the device. Render thread.
-    // Returns false with the reason in error.
-    bool Create(ID3D12Device* device, ID3D12CommandQueue* queue, uint16_t width, uint16_t height, std::string& error);
+    // One frame of SIGMA for a view. Matrices in NRD's conventions: column vectors, column-major storage, non
+    // jittered. Every texture is in the UNORDERED_ACCESS state and is left in it.
+    struct Frame
+    {
+        uint16_t width = 0, height = 0;
+        float viewToClip[16], viewToClipPrev[16];
+        float worldToView[16], worldToViewPrev[16];
+        float lightDirection[3]; // towards the light, world space
+        uint32_t frameIndex = 0;
+        bool restart = false;    // history cleared (new view, camera cut)
 
-    // Releases everything NRD holds (waits for the queue), before the device goes
-    void Destroy();
+        ID3D12Resource* viewZ = nullptr;           // R32F
+        ID3D12Resource* normalRoughness = nullptr; // R10G10B10A2, NRD_FrontEnd_PackNormalAndRoughness
+        ID3D12Resource* motion = nullptr;          // RGBA16F, pixelUvPrev = pixelUv + xy
+        ID3D12Resource* penumbra = nullptr;        // R16F, SIGMA_FrontEnd_PackPenumbra
+        ID3D12Resource* output = nullptr;          // R8, SIGMA_BackEnd_UnpackShadow to read; also SIGMA's history
+    };
 
-    bool IsCreated();
+    // Records SIGMA into the command list (render thread), creating or resizing the view's instance as needed. NRD
+    // binds its own descriptor heaps and pipelines: the caller restores its own state afterwards. Returns false with
+    // the reason in error.
+    bool Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
+                 const Frame& frame, std::string& error);
+
+    // Releases one view's instance, or every one (view < 0), before the device goes. Waits for the queue.
+    void Destroy(int view = -1);
 }
