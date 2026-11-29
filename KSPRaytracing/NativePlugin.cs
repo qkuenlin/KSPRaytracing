@@ -90,7 +90,16 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterScatterGroupFn(int id, IntPtr buffer, int count, int stride, int meshId, int materialSet, float scale,
                                              float normalX, float normalY, float normalZ, [In] float[] vertices, int vertexCount,
-                                             [In] int[] triangles, int indexCount);
+                                             [In] int[] triangles, int indexCount, float cullDistance);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetCameraPositionFn(float x, float y, float z);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetClutterLimitFn(int count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetClutterDistanceFn(float distance);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMaterialSetFn(int id, [In] NativeScene.MaterialEntry[] entries, int count);
@@ -136,6 +145,9 @@ namespace KSPRaytracing
         static RegisterTextureFn registerTexture;
         static RegisterScatterGroupFn registerScatterGroup;
         static SetScatterMinSizeFn setScatterMinSize;
+        static SetCameraPositionFn setCameraPosition;
+        static SetClutterLimitFn setClutterLimit;
+        static SetClutterDistanceFn setClutterDistance;
         static RegisterMaterialSetFn registerMaterialSet;
         static ReleaseMeshFn releaseMesh;
         static SetInstancesFn setInstances;
@@ -193,6 +205,9 @@ namespace KSPRaytracing
             registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
             registerScatterGroup = GetExport<RegisterScatterGroupFn>(module, "KSPRT_RegisterScatterGroup");
             setScatterMinSize = GetExport<SetScatterMinSizeFn>(module, "KSPRT_SetScatterMinSize");
+            setCameraPosition = GetExport<SetCameraPositionFn>(module, "KSPRT_SetCameraPosition");
+            setClutterLimit = GetExport<SetClutterLimitFn>(module, "KSPRT_SetClutterLimit");
+            setClutterDistance = GetExport<SetClutterDistanceFn>(module, "KSPRT_SetClutterDistance");
             registerMaterialSet = GetExport<RegisterMaterialSetFn>(module, "KSPRT_RegisterMaterialSet");
             releaseMesh = GetExport<ReleaseMeshFn>(module, "KSPRT_ReleaseMesh");
             setInstances = GetExport<SetInstancesFn>(module, "KSPRT_SetInstances");
@@ -207,7 +222,7 @@ namespace KSPRaytracing
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
-                     registerMesh != null && registerTexture != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
+                     registerMesh != null && registerTexture != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
@@ -352,12 +367,30 @@ namespace KSPRaytracing
 
         // Alpha testing: a texture of alpha cut materials (read back once), and the materials of a renderer
         // Parallax scatter group: its per quad instance buffer (PositionData), read back once, see NativeScene.Parallax
+        // cullDistance: instances farther from the camera are left out (ground clutter), 0 = none
         public static void RegisterScatterGroup(int id, IntPtr buffer, int count, int stride, int meshId, int materialSet, float scale,
-                                                Vector3 localNormal, float[] vertices, int[] triangles)
+                                                Vector3 localNormal, float[] vertices, int[] triangles, float cullDistance)
         {
             if (Initialized)
                 registerScatterGroup(id, buffer, count, stride, meshId, materialSet, scale, localNormal.x, localNormal.y, localNormal.z,
-                                     vertices, vertices != null ? vertices.Length / 3 : 0, triangles, triangles != null ? triangles.Length : 0);
+                                     vertices, vertices != null ? vertices.Length / 3 : 0, triangles, triangles != null ? triangles.Length : 0, cullDistance);
+        }
+
+        // The camera position for culling scatter instances, every frame
+        public static void SetCameraPosition(Vector3 position)
+        {
+            if (Initialized) setCameraPosition(position.x, position.y, position.z);
+        }
+
+        public static void SetClutterLimit(int count)
+        {
+            if (Loaded) setClutterLimit(count);
+        }
+
+        // Ground clutter instances farther from the camera are left out
+        public static void SetClutterDistance(float distance)
+        {
+            if (Loaded) setClutterDistance(distance);
         }
 
         public static void SetScatterMinSize(float size)

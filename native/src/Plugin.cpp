@@ -446,6 +446,7 @@ namespace
         float normal[3] = { 0, 1, 0 };   // planet normal in the quad's rotated space, unless aligned to the terrain
         std::vector<float> vertices;    // quad mesh, for scatters aligned to the terrain
         std::vector<int> triangles;
+        float cullDistance = 0.0f;      // ground clutter: instances farther from the camera are left out, 0 = none
     };
 
     struct ScatterReadback
@@ -459,7 +460,15 @@ namespace
         int meshId = 0, materialSet = -1;
         std::vector<float> locals; // 3x4 row major per instance, quad relative
         std::vector<float> scales; // largest axis scale per instance, for the size filter
+        float cullDistance = 0.0f; // ground clutter, see ScatterGroupRequest
     };
+
+    // Ground clutter instances in the TLAS at most (trees come first in the instance list), and the camera position its
+    // instances are culled around (g_sceneMutex)
+    std::atomic<int> g_clutterLimit { 100000 };
+    std::atomic<float> g_clutterDistance { 200.0f }; // live, groups registered with a cull distance are clutter
+    float g_cameraPosition[3] = {};
+    uint32_t g_tlasClutterInstances = 0;
 
     // Scatter instances smaller than this (mesh diameter times their scale, meters) are left out: Parallax's grass and
     // flowers are millions of instances (a TLAS of them needed 2.4 GB of build scratch memory)
@@ -1661,6 +1670,7 @@ namespace
                 ScatterGroup group;
                 group.meshId = request.meshId;
                 group.materialSet = request.materialSet;
+                group.cullDistance = request.cullDistance;
                 group.locals.reserve(static_cast<size_t>(request.count) * 12);
 
                 const auto* data = static_cast<const ParallaxPositionData*>(mapped.pData);
@@ -2348,11 +2358,13 @@ namespace
         UpdateSkinned();
 
         uint64_t generation;
+        float camera[3];
         {
             std::lock_guard<std::mutex> lock(g_sceneMutex);
             generation = g_instancesGeneration;
             if (generation != g_tlasGeneration)
                 g_frameInstances = g_instances;
+            memcpy(camera, g_cameraPosition, sizeof(camera));
         }
 
         // Rebuilt for every new instance list, and once more when new BLASes or alpha data arrive with an unchanged list
@@ -2368,7 +2380,9 @@ namespace
         g_tlasInputsBuilding.clear();
         g_tlasMissingBlas = 0;
         g_tlasScatterInstances = 0;
+        g_tlasClutterInstances = 0;
         g_tlasDroppedInstances = 0;
+        const uint32_t clutterLimit = static_cast<uint32_t>(std::max(0, g_clutterLimit.load()));
         const float scatterMinSize = g_scatterMinSize.load();
         for (size_t input = 0; input < g_frameInstances.size(); input++)
         {
@@ -2393,15 +2407,12 @@ namespace
                 const std::vector<float>& locals = scatter->second.locals;
                 const std::vector<float>& scales = scatter->second.scales;
                 const float diameter = 2.0f * mesh->second.radius;
+                const bool clutter = scatter->second.cullDistance > 0.0f;
+                const float cullDistance = g_clutterDistance.load();
                 for (size_t k = 0; k + 12 <= locals.size(); k += 12)
                 {
                     if (diameter * scales[k / 12] < scatterMinSize)
                         continue;
-                    if (g_instanceDescs.size() >= MaxTlasInstances)
-                    {
-                        g_tlasDroppedInstances++;
-                        continue;
-                    }
 
                     const float* l = &locals[k];
                     float m[12];
@@ -2411,6 +2422,26 @@ namespace
                             m[i * 4 + j] = g[i * 4 + 0] * l[0 * 4 + j] + g[i * 4 + 1] * l[1 * 4 + j] + g[i * 4 + 2] * l[2 * 4 + j];
                         m[i * 4 + 3] += g[i * 4 + 3];
                     }
+
+                    // Ground clutter: around the camera only, within its own budget
+                    if (clutter)
+                    {
+                        float dx = m[3] - camera[0], dy = m[7] - camera[1], dz = m[11] - camera[2];
+                        if (dx * dx + dy * dy + dz * dz > cullDistance * cullDistance)
+                            continue;
+                        if (g_tlasClutterInstances >= clutterLimit)
+                        {
+                            g_tlasDroppedInstances++;
+                            continue;
+                        }
+                    }
+
+                    if (g_instanceDescs.size() >= MaxTlasInstances)
+                    {
+                        g_tlasDroppedInstances++;
+                        continue;
+                    }
+                    if (clutter) g_tlasClutterInstances++;
 
                     nvrhi::rt::InstanceDesc desc;
                     desc.setTransform(m)
@@ -2516,7 +2547,8 @@ namespace
                 std::to_string(g_meshes.size()) + " meshes (" + std::to_string(g_blasBytes / (1024 * 1024)) + " MB of geometry), " +
                 std::to_string(g_skinnedInstances.size()) + " skinned, " + std::to_string(g_retiredCount) + " retired, " +
                 std::to_string(g_textures.size()) + " alpha textures, " + std::to_string(g_geometryInfos.size()) + " alpha geometries, " +
-                std::to_string(g_scatterGroups.size()) + " scatter groups (" + std::to_string(g_tlasScatterInstances) + " instances), " +
+                std::to_string(g_scatterGroups.size()) + " scatter groups (" + std::to_string(g_tlasScatterInstances) + " instances, " +
+                std::to_string(g_tlasClutterInstances) + " ground clutter), " +
                 std::to_string(g_readbacks.size()) + " being read back");
     }
 
@@ -3172,6 +3204,27 @@ KSPRT_EXPORT void KSPRT_SetSkinnedPose(int id, const float* matrices, int boneCo
     g_poses[id].assign(matrices, matrices + boneCount * 12);
 }
 
+// Camera position (world, main thread, every frame): ground clutter instances are culled around it
+KSPRT_EXPORT void KSPRT_SetCameraPosition(float x, float y, float z)
+{
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_cameraPosition[0] = x;
+    g_cameraPosition[1] = y;
+    g_cameraPosition[2] = z;
+}
+
+// Ground clutter instances farther from the camera than this are left out (meters)
+KSPRT_EXPORT void KSPRT_SetClutterDistance(float distance)
+{
+    g_clutterDistance.store(distance);
+}
+
+// Ground clutter instances in the TLAS at most
+KSPRT_EXPORT void KSPRT_SetClutterLimit(int count)
+{
+    g_clutterLimit.store(count);
+}
+
 // Parallax scatter instances smaller than this (mesh diameter times instance scale, meters) are left out
 KSPRT_EXPORT void KSPRT_SetScatterMinSize(float size)
 {
@@ -3184,7 +3237,7 @@ KSPRT_EXPORT void KSPRT_SetScatterMinSize(float size)
 // Released with KSPRT_ReleaseMesh. Instances with this id as mesh id place the group with the quad's transform.
 KSPRT_EXPORT void KSPRT_RegisterScatterGroup(int id, void* buffer, int count, int stride, int meshId, int materialSet, float scale,
                                              float normalX, float normalY, float normalZ, const float* vertices, int vertexCount,
-                                             const int* triangles, int indexCount)
+                                             const int* triangles, int indexCount, float cullDistance)
 {
     if (!buffer || count <= 0 || stride <= 0) return;
 
@@ -3199,6 +3252,7 @@ KSPRT_EXPORT void KSPRT_RegisterScatterGroup(int id, void* buffer, int count, in
     request.normal[0] = normalX;
     request.normal[1] = normalY;
     request.normal[2] = normalZ;
+    request.cullDistance = cullDistance > 0.0f ? cullDistance : 0.0f;
     if (vertices && vertexCount > 0 && triangles && indexCount >= 3)
     {
         request.vertices.assign(vertices, vertices + static_cast<size_t>(vertexCount) * 3);

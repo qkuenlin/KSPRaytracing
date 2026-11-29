@@ -63,6 +63,8 @@ namespace KSPRaytracing
                     NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
                     NativeScene.ParallaxMinScatterRange = settings.parallaxMinScatterRange;
                     NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
+                    NativeScene.ParallaxClutterDistance = settings.parallaxClutterDistance;
+                    NativeScene.ParallaxMaxClutterInstances = settings.parallaxMaxClutterInstances;
                     SceneManager.sceneLoaded += OnSceneLoadedNative;
                     GameEvents.OnCameraChange.Add(OnCameraChange);
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
@@ -175,6 +177,47 @@ namespace KSPRaytracing
                 $"GPU memory: {Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)}\n" +
                 $"  BLAS {Megabytes(latest.staticBlasBytes)}, geometry {Megabytes(latest.staticGeometryBytes)}, skinned {Megabytes(latest.skinnedBytes)}\n" +
                 $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}";
+        }
+
+        // Parallax scatter tuning, live; "Save settings" writes the values to KSPRaytracing.cfg
+        void DrawParallaxSettings()
+        {
+            GUILayout.Label("Parallax scatters");
+
+            NativeScene.ParallaxMaxDistance = Stepper("Trees within", NativeScene.ParallaxMaxDistance, 500f, 0f, 20000f, "{0:F0} m");
+            NativeScene.ParallaxClutterDistance = Stepper("Clutter within", NativeScene.ParallaxClutterDistance, 25f, 0f, 1000f, "{0:F0} m");
+            NativeScene.ParallaxMaxClutterInstances = (int)Stepper("Clutter budget", NativeScene.ParallaxMaxClutterInstances, 10000f, 0f, 250000f, "{0:F0}");
+            NativeScene.ParallaxMinScatterSize = Stepper("Min size", NativeScene.ParallaxMinScatterSize, 0.25f, 0f, 20f, "{0:F2} m");
+            NativeScene.ParallaxMinScatterRange = Stepper("Tree range from", NativeScene.ParallaxMinScatterRange, 250f, 0f, 20000f, "{0:F0} m");
+
+            if (GUILayout.Button("Save settings"))
+            {
+                settings.parallaxMaxDistance = NativeScene.ParallaxMaxDistance;
+                settings.parallaxClutterDistance = NativeScene.ParallaxClutterDistance;
+                settings.parallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
+                settings.parallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;
+                settings.parallaxMinScatterRange = NativeScene.ParallaxMinScatterRange;
+
+                var culture = System.Globalization.CultureInfo.InvariantCulture;
+                settings.Save(new System.Collections.Generic.Dictionary<string, string>
+                {
+                    ["parallaxMaxDistance"] = settings.parallaxMaxDistance.ToString(culture),
+                    ["parallaxClutterDistance"] = settings.parallaxClutterDistance.ToString(culture),
+                    ["parallaxMaxClutterInstances"] = settings.parallaxMaxClutterInstances.ToString(culture),
+                    ["parallaxMinScatterSize"] = settings.parallaxMinScatterSize.ToString(culture),
+                    ["parallaxMinScatterRange"] = settings.parallaxMinScatterRange.ToString(culture),
+                });
+            }
+        }
+
+        static float Stepper(string label, float value, float step, float min, float max, string format)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label + ": " + string.Format(format, value));
+            if (GUILayout.Button("-", GUILayout.Width(25))) value = Mathf.Max(min, value - step);
+            if (GUILayout.Button("+", GUILayout.Width(25))) value = Mathf.Min(max, value + step);
+            GUILayout.EndHorizontal();
+            return value;
         }
 
         static string Megabytes(long bytes) => $"{bytes / (1024.0 * 1024.0):F1} MB";
@@ -295,6 +338,9 @@ namespace KSPRaytracing
                     // Logs the valid renderers the event based collection misses (one full scene search)
                     if (GUILayout.Button("Check scene renderers"))
                         SceneRenderers.RequestCheck();
+
+                    if (NativeScene.ParallaxActive)
+                        DrawParallaxSettings();
                 }
                 else
                 {

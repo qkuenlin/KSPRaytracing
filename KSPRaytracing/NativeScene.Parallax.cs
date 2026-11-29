@@ -12,7 +12,8 @@ namespace KSPRaytracing
     // PositionData: quad local position, scale, rotation, triangle index), written once when a quad's scatter is
     // distributed. Each such buffer becomes a scatter group in the plugin: read back once and turned into quad relative
     // instance matrices with Parallax's own transform (see Evaluate in its TerrainScatters.compute), placed every frame
-    // with the quad's current transform. Small scatters (grass) are left out. Everything through reflection: no
+    // with the quad's current transform. Ground clutter (grass, ferns, flowers) only near the camera: registered for close
+    // quads only, culled per instance by the plugin, with its own instance budget. Everything through reflection: no
     // dependency on Parallax, nothing happens without it.
     public static partial class NativeScene
     {
@@ -29,10 +30,53 @@ namespace KSPRaytracing
         }
         static float parallaxMinScatterSize = 1f;
 
-        // Scatter types drawn closer than this (their distribution range, meters) are left out entirely: ground clutter
-        // (grass, ferns, flowers: clumps several meters wide, range 200-400 m, millions of instances) vs trees (range
-        // 10 km, a few thousand)
-        public static float ParallaxMinScatterRange = 1000f;
+        // Scatter types drawn closer than this (their distribution range, meters) are ground clutter (grass, ferns, flowers:
+        // clumps several meters wide, range 200-400 m, millions of instances), the others trees (range 10 km, thousands)
+        public static float ParallaxMinScatterRange
+        {
+            get => parallaxMinScatterRange;
+            set
+            {
+                if (value == parallaxMinScatterRange) return;
+                parallaxMinScatterRange = value;
+
+                // Scatter types are classified once: classify again, the next scan rebuilds the groups
+                scatterKinds.Clear();
+                ReleaseParallax();
+            }
+        }
+        static float parallaxMinScatterRange = 1000f;
+
+        // Parallax Continued was found and its scatters are handled
+        public static bool ParallaxActive => parallax != null;
+
+        // Ground clutter within this distance of the camera only (meters, 0 = none): its quads are registered when this
+        // close, released beyond ClutterReleaseFactor times it, and the plugin culls its instances to this radius
+        public static float ParallaxClutterDistance
+        {
+            get => parallaxClutterDistance;
+            set
+            {
+                if (value > 0f && parallaxClutterDistance <= 0f)
+                    scatterKinds.Clear(); // clutter types were classified as left out
+                parallaxClutterDistance = value;
+                NativePlugin.SetClutterDistance(value);
+            }
+        }
+        static float parallaxClutterDistance = 200f;
+        const float ClutterReleaseFactor = 1.5f;
+
+        // Ground clutter instances in the TLAS at most (trees always go first)
+        public static int ParallaxMaxClutterInstances
+        {
+            get => parallaxMaxClutterInstances;
+            set
+            {
+                parallaxMaxClutterInstances = value;
+                NativePlugin.SetClutterLimit(value);
+            }
+        }
+        static int parallaxMaxClutterInstances = 100000;
 
         // Scatter quads farther than this from the camera are left out (never beyond the terrain range)
         public static float ParallaxMaxDistance = 7500f;
@@ -47,8 +91,11 @@ namespace KSPRaytracing
             public int materialSet;
             public Mesh sourceMesh;
             public Material material;
+            public bool clutter;       // ground clutter: near the camera only
             public Source pickSource;  // pick tool label
         }
+
+        enum ScatterKind { LeftOut, Tree, Clutter }
 
         class ParallaxReflection
         {
@@ -65,7 +112,7 @@ namespace KSPRaytracing
         static readonly Dictionary<object, ScatterGroup> scatterGroups = new Dictionary<object, ScatterGroup>();
         static readonly HashSet<object> scatterSeen = new HashSet<object>();
         static readonly List<object> scatterRemove = new List<object>();
-        static readonly Dictionary<string, bool> scatterTypeIncluded = new Dictionary<string, bool>();
+        static readonly Dictionary<string, ScatterKind> scatterKinds = new Dictionary<string, ScatterKind>();
 
         // Shared scatters (e.g. a tree's canopy) reuse their parent's instances with their own mesh and material, and
         // have no per quad data of their own: one more group per shared renderer, on the parent's buffer
@@ -200,6 +247,10 @@ namespace KSPRaytracing
                             var key = Tuple.Create(data, renderer);
                             if (scatterGroups.TryGetValue(key, out ScatterGroup group))
                             {
+                                // Ground clutter released once its quad is well beyond the clutter distance
+                                if (group.clutter && !IsQuadNear(quad, ParallaxClutterDistance * ClutterReleaseFactor))
+                                    continue;
+
                                 if (ReferenceEquals(group.buffer, buffer))
                                 {
                                     // Keeps its mesh, material set and textures in the caches
@@ -242,19 +293,23 @@ namespace KSPRaytracing
             Material material = p.rendererMaterial.GetValue(renderer) as Material;
             if (mesh == null || mesh.vertexCount == 0 || quad.mesh == null) return null;
 
-            // Ground clutter (short draw range) stays out; small instances are also left out by the plugin
+            // Trees vs ground clutter, by draw range; small instances are also left out by the plugin
             string name = p.scatterName.GetValue(scatter) as string ?? mesh.name;
-            if (!scatterTypeIncluded.TryGetValue(name, out bool included))
+            if (!scatterKinds.TryGetValue(name, out ScatterKind kind))
             {
                 object distributionSettings = p.scatterDistribution?.GetValue(scatter);
                 FieldInfo rangeField = distributionSettings?.GetType().GetField("range", AnyInstance);
                 float range = rangeField?.GetValue(distributionSettings) is float r ? r : float.MaxValue;
-                included = range >= ParallaxMinScatterRange;
-                scatterTypeIncluded[name] = included;
+                kind = range >= ParallaxMinScatterRange ? ScatterKind.Tree : ParallaxClutterDistance > 0f ? ScatterKind.Clutter : ScatterKind.LeftOut;
+                scatterKinds[name] = kind;
                 Debug.Log($"[KSPRaytracing] Parallax scatter {name}: mesh {mesh.name}, {mesh.vertexCount} vertices, range {range} m, " +
-                          (included ? "ray traced" : "left out (range under parallaxMinScatterRange)"));
+                          (kind == ScatterKind.Tree ? "ray traced" : kind == ScatterKind.Clutter ? $"ground clutter, ray traced within {ParallaxClutterDistance} m" : "left out"));
             }
-            if (!included) return null;
+            if (kind == ScatterKind.LeftOut) return null;
+
+            // Ground clutter: only for quads near the camera
+            bool clutter = kind == ScatterKind.Clutter;
+            if (clutter && !IsQuadNear(quad, ParallaxClutterDistance)) return null;
 
             // Shared renderer: named after its own scatter, included with its parent
             object rendererScatter = p.rendererScatter?.GetValue(renderer);
@@ -317,7 +372,7 @@ namespace KSPRaytracing
 
             int id = nextMeshId++;
             NativePlugin.RegisterScatterGroup(id, buffer.GetNativeBufferPtr(), count, buffer.stride, entry.id, entry.alphaData ? materialSet : -1,
-                                              scale, localNormal, vertices, triangles);
+                                              scale, localNormal, vertices, triangles, clutter ? ParallaxClutterDistance : 0f);
 
             return new ScatterGroup
             {
@@ -329,8 +384,14 @@ namespace KSPRaytracing
                 materialSet = entry.alphaData ? materialSet : -1,
                 sourceMesh = mesh,
                 material = material,
+                clutter = clutter,
                 pickSource = new Source { label = $"Parallax scatter {name} ({count} instances), mesh {mesh.name}, material {(material != null ? material.shader.name : "none")}" },
             };
+        }
+
+        static bool IsQuadNear(PQ quad, float distance)
+        {
+            return quad.meshRenderer != null && quad.meshRenderer.bounds.SqrDistance(lastScanCameraPosition) <= distance * distance;
         }
 
         static Matrix4x4 RotationOnly(Matrix4x4 m)
@@ -346,22 +407,22 @@ namespace KSPRaytracing
 
         // Every frame: one instance per scatter group, with its quad's current transform without scale (the plugin
         // expands it into the group's instances)
-        static void AddParallaxInstances(ref int count, List<Source> frameSources)
+        static void AddParallaxInstances(ref int count, List<Source> frameSources, Vector3 cameraPosition)
         {
-            Vector3 cameraPosition = lastScanCameraPosition;
             float maxDistance = Mathf.Min(LastTerrainDistance, ParallaxMaxDistance);
             float maxDistanceSqr = maxDistance * maxDistance;
+            float clutterDistanceSqr = ParallaxClutterDistance * ParallaxClutterDistance;
 
-            // Nearest first: the plugin's instance limit drops the last ones, so the far ones
+            // Trees, then ground clutter, nearest first: the plugin's instance limits drop the last ones
             nearGroups.Clear();
             foreach (ScatterGroup group in scatterGroups.Values)
             {
                 if (group.quad == null || group.quad.meshRenderer == null || !group.quad.gameObject.activeInHierarchy) continue;
 
-                // Only within the terrain range: beyond it there's no terrain in the ray tracing world to stand on
+                // Trees only within the terrain range (beyond it there's no terrain to stand on), clutter within its distance
                 float distanceSqr = group.quad.meshRenderer.bounds.SqrDistance(cameraPosition);
-                if (distanceSqr <= maxDistanceSqr)
-                    nearGroups.Add(new KeyValuePair<float, ScatterGroup>(distanceSqr, group));
+                if (distanceSqr <= (group.clutter ? clutterDistanceSqr : maxDistanceSqr))
+                    nearGroups.Add(new KeyValuePair<float, ScatterGroup>(group.clutter ? float.MaxValue / 2 + distanceSqr : distanceSqr, group));
             }
             nearGroups.Sort((a, b) => a.Key.CompareTo(b.Key));
 

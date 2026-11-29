@@ -243,7 +243,8 @@ namespace KSPRaytracing
                 frameSources.Add(source);
             }
 
-            AddParallaxInstances(ref count, frameSources);
+            NativePlugin.SetCameraPosition(camera.transform.position);
+            AddParallaxInstances(ref count, frameSources, camera.transform.position);
 
             NativePlugin.SetInstances(instances, count);
             historyGenerations[slot] = NativePlugin.InstancesGeneration;
