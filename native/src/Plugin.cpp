@@ -141,6 +141,7 @@ namespace
     struct ShadowView
     {
         SharedTexture input, mask;
+        SharedTexture guide; // denoiser guides (normals), optional
         nvrhi::BindingSetHandle bindings;
         uint32_t boundVersion = 0; // g_bindingsVersion of the bindings (TLAS, geometry infos, pools)
     };
@@ -150,6 +151,7 @@ namespace
     {
         ID3D11Texture2D* input = nullptr; // referenced until adopted
         ID3D11Texture2D* mask = nullptr;
+        ID3D11Texture2D* guide = nullptr;
         bool pending = false;
         float lightDir[3] = { 0, 1, 0 };
         float maxDistance = 10000.0f;
@@ -798,6 +800,7 @@ namespace
             g_shadowViews[i] = ShadowView();
             if (g_shadowRequests[i].input) g_shadowRequests[i].input->Release();
             if (g_shadowRequests[i].mask) g_shadowRequests[i].mask->Release();
+            if (g_shadowRequests[i].guide) g_shadowRequests[i].guide->Release();
             g_shadowRequests[i] = ShadowViewRequest();
 
             g_debugViews[i] = DebugView();
@@ -1004,6 +1007,7 @@ namespace
         case DXGI_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
         case DXGI_FORMAT_R8_UNORM: return nvrhi::Format::R8_UNORM;
         case DXGI_FORMAT_R32G32B32A32_FLOAT: return nvrhi::Format::RGBA32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return nvrhi::Format::RGBA16_FLOAT;
         default: return nvrhi::Format::UNKNOWN;
         }
     }
@@ -1118,6 +1122,7 @@ namespace
     {
         ID3D11Texture2D* input = nullptr;
         ID3D11Texture2D* mask = nullptr;
+        ID3D11Texture2D* guide = nullptr;
         bool pending;
         {
             std::lock_guard<std::mutex> lock(g_shadowMutex);
@@ -1127,7 +1132,8 @@ namespace
             {
                 input = request.input;
                 mask = request.mask;
-                request.input = request.mask = nullptr;
+                guide = request.guide;
+                request.input = request.mask = request.guide = nullptr;
                 request.pending = false;
             }
             memcpy(constants.lightDir, request.lightDir, sizeof(constants.lightDir));
@@ -1153,7 +1159,16 @@ namespace
             {
                 if (view.input.width == view.mask.width && view.input.height == view.mask.height)
                 {
-                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created");
+                    // Denoiser guides: optional, left out when they don't match
+                    if (guide && (!CreateSharedTexture(guide, false, name + " guide", view.guide) ||
+                                  view.guide.width != view.mask.width || view.guide.height != view.mask.height))
+                    {
+                        Log(name + ": guide texture unusable, no denoising guides");
+                        view.guide = SharedTexture();
+                    }
+
+                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created" +
+                        (view.guide ? ", with guides" : ""));
                 }
                 else
                 {
@@ -1168,6 +1183,7 @@ namespace
 
             if (input) input->Release(); // references taken in KSPRT_SetShadowView
             if (mask) mask->Release();
+            if (guide) guide->Release();
         }
 
         if (!view.input || !view.mask)
@@ -2727,6 +2743,7 @@ namespace
             const ShadowView& view = g_shadowViews[i];
             if (view.input) stats.textureBytes += static_cast<int64_t>(view.input.width) * view.input.height * 16;
             if (view.mask) stats.textureBytes += static_cast<int64_t>(view.mask.width) * view.mask.height;
+            if (view.guide) stats.textureBytes += static_cast<int64_t>(view.guide.width) * view.guide.height * 8;
             if (g_debugViews[i].output) stats.textureBytes += static_cast<int64_t>(g_debugViews[i].output.width) * g_debugViews[i].output.height * 16;
         }
 
@@ -2845,6 +2862,7 @@ namespace
         UpdateSceneReadbacks(ready, readyTextures);
 
         KSPD3D12_CopyToShared(view.input.shared.get());
+        if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
         KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
@@ -3102,24 +3120,29 @@ KSPRT_EXPORT void KSPRT_SetTestPatternTarget(void* d3d11Texture)
         g_clearTestTarget.store(true);
 }
 
-// Shadow view (one per camera, 0..7): Unity's ray origin texture (ARGBFloat RenderTexture) and shadow mask
-// (R8 RenderTexture, same size), both GetNativeTexturePtr. Adopted on the render thread at the view's next shadow
+// Shadow view (one per camera, 0..7): Unity's ray origin texture (ARGBFloat RenderTexture, w = linear view depth),
+// shadow mask (R8 RenderTexture, same size) and optional denoiser guides (ARGBHalf, same size: world normal), all
+// GetNativeTexturePtr. Adopted on the render thread at the view's next shadow
 // event. nullptr releases the view.
-KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTexture)
+KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTexture, void* guideTexture)
 {
     if (view < 0 || view >= MaxShadowViews) return;
 
     auto* input = static_cast<ID3D11Texture2D*>(inputTexture);
     auto* mask = static_cast<ID3D11Texture2D*>(maskTexture);
+    auto* guide = static_cast<ID3D11Texture2D*>(guideTexture);
     if (input) input->AddRef();
     if (mask) mask->AddRef();
+    if (guide) guide->AddRef();
 
     std::lock_guard<std::mutex> lock(g_shadowMutex);
     ShadowViewRequest& request = g_shadowRequests[view];
     if (request.input) request.input->Release();
     if (request.mask) request.mask->Release();
+    if (request.guide) request.guide->Release();
     request.input = input;
     request.mask = mask;
+    request.guide = guide;
     request.pending = true;
 }
 

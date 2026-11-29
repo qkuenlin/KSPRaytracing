@@ -1,7 +1,7 @@
 // Ray traced sun shadows (docs/D3D12Interop.md): shadow rays with inline RayQuery against the native scene's TLAS,
 // spread over the sun's disc (soft shadows: samples per pixel directions in the cone of the sun's apparent size, a new
 // random pattern every frame, not denoised yet). Input: world space ray origins from KSPRaytracing/ShadowInputs (biased along the normal and
-// towards the light, w = 0 on sky). Output: shadow mask (1 = lit, 0 = shadowed) for ShadowMaskInjector.
+// towards the light, w = linear view depth, 0 on sky). Output: shadow mask (1 = lit, 0 = shadowed) for ShadowMaskInjector.
 
 #include "AlphaTest.hlsli"
 
@@ -58,7 +58,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
 
     float4 input = Input[id.xy];
-    if (input.w < 0.5)
+    if (input.w <= 0.0) // sky (w = linear view depth otherwise)
     {
         Mask[id.xy] = 1.0;
         return;

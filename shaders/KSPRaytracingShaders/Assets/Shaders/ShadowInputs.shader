@@ -1,19 +1,10 @@
-// Writes the ray origins for RaytracedShadows.raytrace: world position reconstructed from the camera depth,
-// pushed along the surface normal and towards the light to avoid self-intersection.
+// Pass 0, ray origins for the shadow rays: world position reconstructed from the camera depth, pushed along the
+// surface normal and towards the light to avoid self-intersection, w = linear view depth (0 on sky).
+// Pass 1, guides for the native denoiser (NRD SIGMA): world space normal, w = 1 (0 on sky).
 // Normals come from the gbuffer in deferred rendering, and are reconstructed from neighbouring depths in forward.
 Shader "KSPRaytracing/ShadowInputs"
 {
-    SubShader
-    {
-        Pass
-        {
-            ZTest Always Cull Off ZWrite Off
-
-            CGPROGRAM
-            #pragma vertex vert_img
-            #pragma fragment frag
-            #pragma target 5.0
-
+    CGINCLUDE
             #include "UnityCG.cginc"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
@@ -71,6 +62,13 @@ Shader "KSPRaytracing/ShadowInputs"
                 return normalize(mul((float3x3)_RTShadowCameraToWorld, viewNormal));
             }
 
+            float3 SurfaceNormal(float2 uv, float3 viewPos)
+            {
+                return _RTShadowUseGBufferNormals > 0.5
+                    ? normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2.0 - 1.0)
+                    : NormalFromDepth(uv, viewPos);
+            }
+
             float4 frag (v2f_img i) : SV_Target
             {
                 float2 uv = i.uv;
@@ -80,18 +78,49 @@ Shader "KSPRaytracing/ShadowInputs"
                 if (sky) return 0.0;
 
                 float3 worldPos = mul(_RTShadowCameraToWorld, float4(viewPos, 1.0)).xyz;
-
-                float3 normal = _RTShadowUseGBufferNormals > 0.5
-                    ? normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2.0 - 1.0)
-                    : NormalFromDepth(uv, viewPos);
+                float3 normal = SurfaceNormal(uv, viewPos);
 
                 float normalBias = _RTShadowBias.x + _RTShadowBias.y * eyeDepth;
                 float lightBias = _RTShadowBias.z * eyeDepth;
 
                 worldPos += normal * normalBias + _RTShadowLightDir.xyz * lightBias;
 
-                return float4(worldPos, 1.0);
+                return float4(worldPos, eyeDepth);
             }
+
+            float4 fragGuide (v2f_img i) : SV_Target
+            {
+                float eyeDepth; bool sky;
+                float3 viewPos = ViewPos(i.uv, eyeDepth, sky);
+                if (sky) return 0.0;
+
+                return float4(SurfaceNormal(i.uv, viewPos), 1.0);
+            }
+    ENDCG
+
+    SubShader
+    {
+        // Pass 0: ray origins (see the top)
+        Pass
+        {
+            ZTest Always Cull Off ZWrite Off
+
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment frag
+            #pragma target 5.0
+            ENDCG
+        }
+
+        // Pass 1: denoiser guides (see the top)
+        Pass
+        {
+            ZTest Always Cull Off ZWrite Off
+
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment fragGuide
+            #pragma target 5.0
             ENDCG
         }
     }

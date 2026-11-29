@@ -71,7 +71,7 @@ namespace KSPRaytracing
         delegate void SetSkinnedRefitFn([MarshalAs(UnmanagedType.I1)] bool enabled);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture);
+        delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture, IntPtr guideTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples);
@@ -333,17 +333,18 @@ namespace KSPRaytracing
         public static void FreeShadowView(int view)
         {
             if (view < 0 || view >= MaxShadowViews) return;
-            SetShadowView(view, null, null);
+            SetShadowView(view, null, null, null);
             SetDebugView(view, null);
             shadowViewsUsed[view] = false;
         }
 
         // Ray origins (ARGBFloat) and mask (R8) of a view, picked up at its next shadow event. Call again when they're
         // recreated.
-        public static void SetShadowView(int view, RenderTexture input, RenderTexture mask)
+        public static void SetShadowView(int view, RenderTexture input, RenderTexture mask, RenderTexture guide)
         {
             if (!Initialized) return;
-            setShadowView(view, input != null ? input.GetNativeTexturePtr() : IntPtr.Zero, mask != null ? mask.GetNativeTexturePtr() : IntPtr.Zero);
+            setShadowView(view, input != null ? input.GetNativeTexturePtr() : IntPtr.Zero, mask != null ? mask.GetNativeTexturePtr() : IntPtr.Zero,
+                          guide != null ? guide.GetNativeTexturePtr() : IntPtr.Zero);
         }
 
         // World debug view of a shadow view: output texture (ARGBFloat, for KSPRaytracing/WorldDebug), call again when

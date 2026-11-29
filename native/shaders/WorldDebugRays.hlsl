@@ -57,7 +57,7 @@ void main(uint3 id : SV_DispatchThreadID)
         pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, pickRay);
         PROCEED_WITH_ALPHA_TEST(pickQuery)
 
-        bool hit = input.w >= 0.5 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+        bool hit = input.w > 0.0 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
         float distance = hit ? pickQuery.CommittedRayT() * (pickQuery.CommittedTriangleFrontFace() ? 1.0 : -1.0) : 0.0;
         Output[id.xy] = float4(distance, hit ? 0.0 : 1.0, input.w, hit ? (float)(pickQuery.CommittedInstanceIndex() + 1) : 0.0);
         return;

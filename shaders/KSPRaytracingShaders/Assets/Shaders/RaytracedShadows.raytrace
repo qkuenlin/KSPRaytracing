@@ -65,7 +65,7 @@ void ShadowRayGen()
     uint2 id = DispatchRaysIndex().xy;
     float4 input = _RTShadowInput[id];
 
-    if (input.w < 0.5)
+    if (input.w <= 0.0) // sky (w = linear view depth otherwise)
     {
         _RTShadowMask[id] = 1.0;
         return;

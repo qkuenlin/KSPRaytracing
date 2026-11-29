@@ -106,6 +106,7 @@ namespace KSPRaytracing
         RayTracingShader rayTracingShader;
         Material inputsMaterial, debugMaterial;
         RenderTexture inputTexture, shadowMask, debugTexture;
+        RenderTexture guideTexture; // denoiser guides (native mode): world normals
 
         // Shadow rays: before lighting in deferred, after the depth texture in forward (both before the sun's
         // screen-space shadow mask is computed). The event follows the camera's rendering path.
@@ -220,9 +221,12 @@ namespace KSPRaytracing
             {
                 Utils.ReleaseRenderTexture(ref inputTexture);
                 Utils.ReleaseRenderTexture(ref shadowMask);
+                Utils.ReleaseRenderTexture(ref guideTexture);
 
                 inputTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBFloat, false);
                 shadowMask = Utils.CreateRenderTexture(width, height, RenderTextureFormat.R8, true);
+                if (NativeMode)
+                    guideTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBHalf, false);
             }
         }
 
@@ -320,13 +324,15 @@ namespace KSPRaytracing
             inputsMaterial.SetVector(RTShadowBiasProperty, bias);
             inputsMaterial.SetFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
+            if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
+                shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
 
             if (NativeMode)
             {
                 // The native plugin copies the ray origins to its D3D12 device and the mask back, on the render thread
                 if (nativeInput != inputTexture || nativeMask != shadowMask)
                 {
-                    NativePlugin.SetShadowView(nativeView, inputTexture, shadowMask);
+                    NativePlugin.SetShadowView(nativeView, inputTexture, shadowMask, inputsMaterial.passCount > 1 ? guideTexture : null);
                     nativeInput = inputTexture;
                     nativeMask = shadowMask;
                 }
@@ -378,7 +384,7 @@ namespace KSPRaytracing
             float hit = data.w;
             if (hit < 0.5f)
             {
-                LastPick = prefix + (shadow ? (data.z < 0.5f ? "no shadow ray at the center (sky)" : "none, lit at the center") : "nothing at the center");
+                LastPick = prefix + (shadow ? (data.z <= 0f ? "no shadow ray at the center (sky)" : "none, lit at the center") : "nothing at the center");
                 Debug.Log("[KSPRaytracing] " + LastPick);
                 return;
             }
@@ -506,6 +512,7 @@ namespace KSPRaytracing
 
             Utils.ReleaseRenderTexture(ref inputTexture);
             Utils.ReleaseRenderTexture(ref shadowMask);
+            Utils.ReleaseRenderTexture(ref guideTexture);
             Utils.ReleaseRenderTexture(ref debugTexture);
 
             if (debugMaterial != null) Destroy(debugMaterial);
