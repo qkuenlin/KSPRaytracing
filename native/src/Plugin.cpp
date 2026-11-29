@@ -14,6 +14,7 @@
 #include <wrl/client.h>
 
 #include "Bridge/Bridge.h"
+#include "Denoiser/Denoiser.h"
 
 #include <nvrhi/nvrhi.h>
 #include <nvrhi/d3d12.h>
@@ -830,6 +831,7 @@ namespace
         g_testPipeline = nullptr;
         g_testLayout = nullptr;
         g_testShader = nullptr;
+        Denoiser::Destroy(); // before the device and queue go
         g_commandList = nullptr;
         g_device = nullptr;
         g_d3d12Device = nullptr;
@@ -3049,6 +3051,13 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
 
     if (!CreateShadowPipeline())
         return Fail("shadow pipeline creation failed");
+
+    // NRD (SIGMA shadow denoiser): created at a test size for now, sized per shadow view once it's used
+    std::string denoiserError;
+    if (Denoiser::Create(g_d3d12Device, KSPD3D12_GetQueue(), 256, 256, denoiserError))
+        Log(Denoiser::LibraryInfo() + ": SIGMA created");
+    else
+        Log(Denoiser::LibraryInfo() + ": " + denoiserError + ", shadows not denoised");
 
     g_status = "NVRHI on " + deviceInfo;
     return true;
