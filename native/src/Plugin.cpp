@@ -137,13 +137,15 @@ namespace
         float cosSunRadius; // 1 = hard shadows
         uint32_t samples;
         uint32_t frame;
-        uint32_t padding[3];
+        uint32_t flags; // ShadowRays.hlsl Flag*
+        uint32_t padding[2];
     };
 
     struct ShadowView
     {
         SharedTexture input, mask;
         SharedTexture guide; // denoiser guides (normals), optional
+        nvrhi::TextureHandle penumbra; // SIGMA input written by the shadow rays (R16F), always there for the bindings
         nvrhi::BindingSetHandle bindings;
 
         // NRD inputs made by Guides.hlsl (with the guide texture): view depth, packed normals, motion
@@ -687,6 +689,8 @@ namespace
     nvrhi::ComputePipelineHandle g_guidesPipeline;
     nvrhi::BufferHandle g_guidesConstants;
     std::atomic<int> g_guideDebugMode { 0 };
+    std::atomic<bool> g_sigma { false }; // shadow rays in SIGMA mode (one ray, closest hit, penumbra), see ShadowRays.hlsl
+    constexpr int GuideDebugPenumbra = 5;  // the guide debug view shown by the shadow rays themselves
     std::vector<nvrhi::rt::InstanceDesc> g_instanceDescs;
     nvrhi::rt::AccelStructHandle g_tlas;
     size_t g_tlasCapacity = 0;
@@ -1010,6 +1014,7 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(ShadowConstants))));
 
         g_shadowPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
@@ -1254,6 +1259,11 @@ namespace
             {
                 if (view.input.width == view.mask.width && view.input.height == view.mask.height)
                 {
+                    view.penumbra = g_device->createTexture(nvrhi::TextureDesc()
+                        .setWidth(view.mask.width).setHeight(view.mask.height).setFormat(nvrhi::Format::R16_FLOAT)
+                        .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                        .setDebugName(name + " penumbra"));
+
                     // Denoiser guides: optional, left out when they don't match
                     if (guide && (!CreateSharedTexture(guide, false, name + " guide", view.guide) ||
                                   view.guide.width != view.mask.width || view.guide.height != view.mask.height))
@@ -1300,7 +1310,7 @@ namespace
             if (guide) guide->Release();
         }
 
-        if (!view.input || !view.mask)
+        if (!view.input || !view.mask || !view.penumbra)
             return false;
 
         constants.width = view.mask.width;
@@ -3024,6 +3034,12 @@ namespace
 
         ShadowView& view = g_shadowViews[index];
 
+        if (g_sigma.load())
+        {
+            constants.flags |= 1u; // FlagSigma
+            if (g_guideDebugMode.load() == GuideDebugPenumbra) constants.flags |= 2u; // FlagShowPenumbra
+        }
+
         DebugConstants debugConstants = {};
         bool debug = UpdateDebugView(index, debugConstants);
         DebugView& debugView = g_debugViews[index];
@@ -3069,6 +3085,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.penumbra))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
                 g_shadowLayout);
             view.boundVersion = g_bindingsVersion;
@@ -3125,7 +3142,7 @@ namespace
                 memcpy(guide.cameraToWorld, camera.cameraToWorld, sizeof(guide.cameraToWorld));
                 memcpy(guide.prevViewProj, view.prevViewProj, sizeof(guide.prevViewProj));
                 memcpy(guide.lightDir, constants.lightDir, sizeof(guide.lightDir));
-                guide.debugMode = static_cast<uint32_t>(std::max(0, guideDebugMode));
+                guide.debugMode = guideDebugMode < GuideDebugPenumbra ? static_cast<uint32_t>(std::max(0, guideDebugMode)) : 0u;
                 guide.width = constants.width;
                 guide.height = constants.height;
                 guide.hasPrev = view.hasPrev ? 1u : 0u;
@@ -3136,7 +3153,7 @@ namespace
 
                 memcpy(view.prevViewProj, camera.viewProj, sizeof(view.prevViewProj));
                 view.hasPrev = true;
-                guidesDebug = guideDebugMode > 0;
+                guidesDebug = guideDebugMode > 0 && guideDebugMode < GuideDebugPenumbra;
             }
         }
 
@@ -3394,7 +3411,14 @@ KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const
     memcpy(request.viewProj, viewProj, sizeof(request.viewProj));
 }
 
-// Denoiser guide debug view, replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit
+// Shadow rays in SIGMA mode: one ray per pixel, closest occluder, penumbra for NRD SIGMA
+KSPRT_EXPORT void KSPRT_SetSigma(bool enabled)
+{
+    g_sigma.store(enabled);
+}
+
+// Denoiser guide debug view, replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit,
+// 5 penumbra (SIGMA mode)
 KSPRT_EXPORT void KSPRT_SetGuideDebugMode(int mode)
 {
     g_guideDebugMode.store(mode);

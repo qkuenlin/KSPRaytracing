@@ -418,7 +418,10 @@ namespace KSPRaytracing
                     DrawSoftShadowSettings();
 
                     // Denoiser guides shown in place of the shadow mask
-                    string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit" };
+                    if (GUILayout.Button(NativePlugin.Sigma ? "SIGMA input: on (1 ray, penumbra)" : "SIGMA input: off"))
+                        NativePlugin.Sigma = !NativePlugin.Sigma;
+
+                    string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
                     if (GUILayout.Button("Denoiser guides view: " + guideViews[NativePlugin.GuideDebugMode]))
                         NativePlugin.GuideDebugMode = (NativePlugin.GuideDebugMode + 1) % guideViews.Length;
 

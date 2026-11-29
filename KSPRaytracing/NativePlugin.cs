@@ -80,6 +80,9 @@ namespace KSPRaytracing
         delegate void SetGuideDebugModeFn(int mode);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetSigmaFn([MarshalAs(UnmanagedType.I1)] bool enabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -152,6 +155,7 @@ namespace KSPRaytracing
         static SetShadowParamsFn setShadowParams;
         static SetShadowCameraFn setShadowCamera;
         static SetGuideDebugModeFn setGuideDebugMode;
+        static SetSigmaFn setSigma;
         static RegisterMeshFn registerMesh;
         static RegisterTextureFn registerTexture;
         static ReplaceMeshFn replaceMesh;
@@ -231,6 +235,7 @@ namespace KSPRaytracing
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
+            setSigma = GetExport<SetSigmaFn>(module, "KSPRT_SetSigma");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
             replaceMesh = GetExport<ReplaceMeshFn>(module, "KSPRT_ReplaceMesh");
@@ -252,7 +257,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null &&
+                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null &&
                      registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -405,7 +410,20 @@ namespace KSPRaytracing
             setShadowCamera(view, cameraProjection, cameraPosition, cameraRotation, cameraViewProj);
         }
 
-        // Denoiser guide debug view replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit
+        // Shadow rays in SIGMA mode: one ray per pixel, closest occluder, penumbra for the denoiser
+        static bool sigma;
+        public static bool Sigma
+        {
+            get => sigma;
+            set
+            {
+                sigma = value;
+                if (Loaded) setSigma(value);
+            }
+        }
+
+        // Denoiser guide debug view replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit,
+        // 5 penumbra (SIGMA mode)
         static int guideDebugMode;
         public static int GuideDebugMode
         {
