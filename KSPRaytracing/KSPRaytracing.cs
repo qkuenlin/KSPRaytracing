@@ -195,7 +195,7 @@ namespace KSPRaytracing
             if (!RaytracedShadows.Suspended)
             {
                 RaytracedShadows.Suspended = true;
-                ShadowMaskInjector.Deactivate();
+                ShadowMaskInjector.Release(); // off the sun light entirely, attached again when back on
                 if (NativePlugin.Loaded)
                 {
                     NativeScene.Suspend();
@@ -214,6 +214,10 @@ namespace KSPRaytracing
                     NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
                 }
                 RaytracedShadows.Suspended = false;
+
+                // A scene loaded while off has no ray traced cameras yet (they need the device)
+                if (NativePlugin.Initialized)
+                    OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
                 Debug.Log("[KSPRaytracing] Ray tracing enabled");
             }
         }
@@ -265,6 +269,10 @@ namespace KSPRaytracing
         void OnSceneLoadedNative(Scene scene, LoadSceneMode mode)
         {
             Debug.Log("[KSPRaytracing] Cameras: " + string.Join(", ", Camera.allCameras.Select(c => $"{c.name} (depth {c.depth})")));
+
+            // Master switch off (no native device): the cameras are set up when it's switched on again
+            if (!NativePlugin.Initialized)
+                return;
 
             bool added = false;
             foreach (string name in new[] { "Camera 00", "Main Camera" })
@@ -361,7 +369,9 @@ namespace KSPRaytracing
 
             if (!RaytracedShadows.IsSupported())
             {
-                if (!NativePlugin.Loaded)
+                if (!settings.useRaytracedShadows)
+                    GUILayout.Label("Ray traced shadows disabled\n(useRaytracedShadows = false in KSPRaytracing.cfg)");
+                else if (!NativePlugin.Loaded)
                     GUILayout.Label("Ray tracing not supported\n(needs -force-d3d12 and a DXR GPU)");
             }
             else
