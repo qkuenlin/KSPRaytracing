@@ -284,7 +284,8 @@ namespace KSPRaytracing
                 materials.Add(material == null ? "null" : $"{material.name} ({(material.shader != null ? material.shader.name : "no shader")}, queue {material.renderQueue})");
 
             return $"{string.Join("/", path)}\n" +
-                   $"layer {renderer.gameObject.layer}, {origin}, {(source.skinned != null ? "skinned, " : "")}shadows {renderer.shadowCastingMode}\n" +
+                   $"layer {renderer.gameObject.layer}, {origin}, {(source.skinned != null ? "skinned, " : "")}shadows {renderer.shadowCastingMode}, " +
+                   $"mask 0x{source.mask:X}, mesh id {source.entry?.id}\n" +
                    $"mesh {(mesh != null ? $"{mesh.name} ({mesh.vertexCount} vertices{(mesh.isReadable ? "" : ", not readable")})" : "none")}, size {renderer.bounds.size}\n" +
                    $"materials: {string.Join(", ", materials)}";
         }
@@ -720,12 +721,15 @@ namespace KSPRaytracing
                     return entry;
 
                 alphaData |= entry.alphaData;
-                NativePlugin.ReleaseMesh(entry.id);
                 meshes.Remove(key);
             }
+            MeshEntry replaced = entry;
 
             if (unsupportedMeshes.Contains(key))
+            {
+                if (replaced != null) NativePlugin.ReleaseMesh(replaced.id);
                 return null;
+            }
 
             entry = Register(mesh, key, alphaData);
             if (entry != null) entry.edgeState = edgeState;
@@ -733,6 +737,14 @@ namespace KSPRaytracing
             {
                 meshes[key] = entry;
                 registered++;
+            }
+
+            // Changed in place: the previous BLAS stays in use until the new one is built (no hole meanwhile), the plugin
+            // releases it then
+            if (replaced != null)
+            {
+                if (entry != null) NativePlugin.ReplaceMesh(entry.id, replaced.id);
+                else NativePlugin.ReleaseMesh(replaced.id);
             }
             return entry;
         }
@@ -807,7 +819,7 @@ namespace KSPRaytracing
             int id = nextMeshId++;
             NativePlugin.RegisterMesh(id, vertexBuffer, indexBuffer, mesh.vertexCount, stride, positionOffset, positionFormat,
                                       mesh.indexFormat == IndexFormat.UInt32, submeshes,
-                                      uvFormat != UvNone ? uvBuffer : IntPtr.Zero, uvStride, Math.Max(uvOffset, 0), uvFormat);
+                                      uvFormat != UvNone ? uvBuffer : IntPtr.Zero, uvStride, Math.Max(uvOffset, 0), uvFormat, mesh.bounds);
 
             return new MeshEntry { mesh = mesh, id = id, signature = SceneSources.MeshSignature.From(mesh), alphaData = uvFormat != UvNone };
         }

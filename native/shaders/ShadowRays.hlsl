@@ -40,7 +40,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // Any hit is enough, alpha cut materials are tested. Back faces are culled where culling is enabled, terrain only:
     // both faces of everything else occlude
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
     query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, ray);
     PROCEED_WITH_ALPHA_TEST(query)
 

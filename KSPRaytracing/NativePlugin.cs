@@ -79,10 +79,13 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMeshFn(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
                                      int positionFormat, int index32, int submeshCount, [In] int[] submeshes,
-                                     IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat);
+                                     IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat, [In] float[] bounds);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterTextureFn(int id, IntPtr texture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void ReplaceMeshFn(int replacement, int replaced);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetScatterMinSizeFn(float size);
@@ -143,6 +146,7 @@ namespace KSPRaytracing
         static SetShadowParamsFn setShadowParams;
         static RegisterMeshFn registerMesh;
         static RegisterTextureFn registerTexture;
+        static ReplaceMeshFn replaceMesh;
         static RegisterScatterGroupFn registerScatterGroup;
         static SetScatterMinSizeFn setScatterMinSize;
         static SetCameraPositionFn setCameraPosition;
@@ -167,6 +171,13 @@ namespace KSPRaytracing
         public const int RenderEventTestPattern = 1;
         public const int RenderEventShadows = 2; // with data: shadow view index
         public const int RenderEventShutdown = 3;
+        public const int RenderEventReloadShaders = 4;
+
+        // Reads the native shaders again (PluginData/Shaders/*.cso, embedded copies otherwise) on the render thread
+        public static void ReloadShaders()
+        {
+            if (Initialized) GL.IssuePluginEvent(RenderEventFunc, RenderEventReloadShaders);
+        }
 
         // Bumped by every successful Initialize: textures registered with an earlier device must be registered again
         public static int DeviceGeneration { get; private set; }
@@ -212,6 +223,7 @@ namespace KSPRaytracing
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
+            replaceMesh = GetExport<ReplaceMeshFn>(module, "KSPRT_ReplaceMesh");
             registerScatterGroup = GetExport<RegisterScatterGroupFn>(module, "KSPRT_RegisterScatterGroup");
             setScatterMinSize = GetExport<SetScatterMinSizeFn>(module, "KSPRT_SetScatterMinSize");
             setCameraPosition = GetExport<SetCameraPositionFn>(module, "KSPRT_SetCameraPosition");
@@ -231,7 +243,7 @@ namespace KSPRaytracing
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
-                     registerMesh != null && registerTexture != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
+                     registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
@@ -368,11 +380,22 @@ namespace KSPRaytracing
         // Scene (see NativeScene): Unity's GPU buffers of a mesh and its layout, read back by the plugin into a BLAS
         // uvBuffer: the UV0 stream for alpha testing (IntPtr.Zero without), uvFormat 1 = float2, 2 = half2
         public static void RegisterMesh(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
-                                        int positionFormat, bool index32, int[] submeshes, IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat)
+                                        int positionFormat, bool index32, int[] submeshes, IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat,
+                                        Bounds bounds)
         {
+            // bounds: Mesh.bounds, the plugin reads the buffers again until their positions match (Unity uploads modified
+            // meshes lazily, a readback before that gets the previous content)
             if (Initialized)
                 registerMesh(id, vertexBuffer, indexBuffer, vertexCount, stride, positionOffset, positionFormat, index32 ? 1 : 0, submeshes.Length / 3, submeshes,
-                             uvBuffer, uvStride, uvOffset, uvFormat);
+                             uvBuffer, uvStride, uvOffset, uvFormat,
+                             new[] { bounds.center.x, bounds.center.y, bounds.center.z, bounds.extents.x, bounds.extents.y, bounds.extents.z });
+        }
+
+        // A mesh registered again: its instances keep using the replaced mesh until the new one is built, the plugin then
+        // releases the replaced one
+        public static void ReplaceMesh(int replacement, int replaced)
+        {
+            if (Initialized) replaceMesh(replacement, replaced);
         }
 
         // Alpha testing: a texture of alpha cut materials (read back once), and the materials of a renderer

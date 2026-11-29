@@ -6,6 +6,7 @@
 
 #include "AlphaTest.hlsli"
 
+Texture2D<float4> Input : register(t0); // the shadow pass's ray origins (ShadowRays.hlsl), for the shadow caster pick
 RaytracingAccelerationStructure Scene : register(t1);
 RWTexture2D<float4> Output : register(u0);
 
@@ -27,6 +28,9 @@ struct Constants
 ConstantBuffer<Constants> g_Constants : register(b0);
 
 static const uint ModeInstanceIds = 5;
+// Or'd into mode: the center pixel traces the shadow pass's own ray (origin from Input) instead, and writes
+// x = hit distance (negative for a back face, 0 if lit), y = visibility, z = origin valid (Input.w), w = instance + 1
+static const uint PickShadowCasterFlag = 256;
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -35,6 +39,29 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
 
     float2 uv = (float2(id.xy) + 0.5) / float2(g_Constants.width, g_Constants.height);
+
+    if ((g_Constants.mode & PickShadowCasterFlag) && id.x == g_Constants.width / 2 && id.y == g_Constants.height / 2)
+    {
+        uint inputWidth, inputHeight;
+        Input.GetDimensions(inputWidth, inputHeight);
+        float4 input = Input[min(uint2(uv * float2(inputWidth, inputHeight)), uint2(inputWidth - 1, inputHeight - 1))];
+
+        RayDesc pickRay;
+        pickRay.Origin = input.xyz;
+        pickRay.Direction = g_Constants.lightDir;
+        pickRay.TMin = 0.0;
+        pickRay.TMax = g_Constants.shadowMaxDistance;
+
+        // Closest hit (not the first found) with the shadow pass's culling, to name the nearest occluder
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pickQuery;
+        pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, pickRay);
+        PROCEED_WITH_ALPHA_TEST(pickQuery)
+
+        bool hit = input.w >= 0.5 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+        float distance = hit ? pickQuery.CommittedRayT() * (pickQuery.CommittedTriangleFrontFace() ? 1.0 : -1.0) : 0.0;
+        Output[id.xy] = float4(distance, hit ? 0.0 : 1.0, input.w, hit ? (float)(pickQuery.CommittedInstanceIndex() + 1) : 0.0);
+        return;
+    }
     float2 ndc = uv * 2.0 - 1.0;
     float4 p = g_Constants.projection;
     float3 viewDir = float3((ndc.x + p.z) / p.x, (ndc.y + p.w) / p.y, -1.0);
@@ -72,6 +99,7 @@ void main(uint3 id : SV_DispatchThreadID)
     PROCEED_WITH_ALPHA_TEST(shadowQuery)
     float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 
-    float info = g_Constants.mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
+    uint mode = g_Constants.mode & 0xFF;
+    float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
     Output[id.xy] = float4(t, visibility, info, (float)(instance + 1));
 }

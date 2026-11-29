@@ -47,7 +47,10 @@ namespace KSPRaytracing
 
         // Pick tool (native mode, world debug view): identifies the object at the screen center
         public static bool PickRequested;
+        public static bool PickShadowRequested; // the object casting the sun shadow at the center instead
         public static string LastPick = "";
+        static bool pickingShadow;
+        const int PickShadowCasterFlag = 256; // WorldDebugRays.hlsl
 
         // Latest debug view recorded this frame, so cameras rendering afterwards (IVA InternalCamera) can display it again
         public static Material LatestDebugMaterial { get; private set; }
@@ -343,23 +346,30 @@ namespace KSPRaytracing
                 NativePlugin.SetDebugParams(nativeView, false, 0, Vector4.zero, Vector4.zero, Matrix4x4.identity, Vector3.zero, 0f, 0f);
         }
 
-        static void OnPickReadback(AsyncGPUReadbackRequest request)
+        static void OnPickReadback(AsyncGPUReadbackRequest request, bool shadow)
         {
+            string prefix = shadow ? "Shadow caster: " : "Pick: ";
             if (request.hasError)
             {
-                LastPick = "Pick: readback failed";
+                LastPick = prefix + "readback failed";
                 return;
             }
 
-            float hit = request.GetData<Vector4>()[0].w;
+            Vector4 data = request.GetData<Vector4>()[0];
+            float hit = data.w;
             if (hit < 0.5f)
             {
-                LastPick = "Pick: nothing at the center";
+                LastPick = prefix + (shadow ? (data.z < 0.5f ? "no shadow ray at the center (sky)" : "none, lit at the center") : "nothing at the center");
+                Debug.Log("[KSPRaytracing] " + LastPick);
                 return;
             }
 
+            // Shadow caster: traced from the shadow pass's own ray origin at the center, x = distance (negative: back face)
+            if (shadow)
+                prefix += $"hit at {Mathf.Abs(data.x):F3} m, {(data.x < 0f ? "back" : "front")} face, ";
+
             int input = NativePlugin.GetTlasInput((int)hit - 1, out long generation);
-            LastPick = "Pick: " + (input < 0 ? "instance no longer known, pick again" : NativeScene.DescribeInstance(generation, input));
+            LastPick = prefix + (input < 0 ? "instance no longer known, pick again" : NativeScene.DescribeInstance(generation, input));
             Debug.Log("[KSPRaytracing] " + LastPick.Replace("\n", " | "));
         }
 
@@ -404,7 +414,8 @@ namespace KSPRaytracing
                     nativeDebug = debugTexture;
                 }
 
-                NativePlugin.SetDebugParams(nativeView, true, (int)worldDebugMode, projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
+                pickingShadow = PickShadowRequested && NativeMode;
+                NativePlugin.SetDebugParams(nativeView, true, (int)worldDebugMode | (pickingShadow ? PickShadowCasterFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
             }
             else
             {
@@ -430,10 +441,12 @@ namespace KSPRaytracing
             debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, debugMaterial, 0);
 
             // The debug texture's w is the TLAS instance index + 1 of the hit (native backend)
-            if (PickRequested && NativeMode)
+            if ((PickRequested || pickingShadow) && NativeMode)
             {
-                PickRequested = false;
-                debugCommandBuffer.RequestAsyncReadback(debugTexture, 0, width / 2, 1, height / 2, 1, 0, 1, OnPickReadback);
+                bool shadow = pickingShadow;
+                PickRequested = PickShadowRequested = pickingShadow = false;
+                debugCommandBuffer.RequestAsyncReadback(debugTexture, 0, width / 2, 1, height / 2, 1, 0, 1,
+                                                        r => OnPickReadback(r, shadow));
             }
 
             LatestDebugMaterial = debugMaterial;

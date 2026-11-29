@@ -24,7 +24,15 @@ namespace KSPRaytracing
 
             public Mesh classifiedMesh;
             public bool classified, usable;
+
+            // Terrain quads: the material last checked for Parallax's hiding shader, and the result
+            public Material checkedMaterial;
+            public bool hidden;
         }
+
+        // Parallax hides a quad near the vessel (its subdivided copy, a child, is drawn instead) by swapping the quad's
+        // material to this shader, without disabling its renderer
+        const string ParallaxHiddenShader = "Custom/DiscardAll";
 
         const float MaxSceneryExtent = 50000f; // half of 100 km
 
@@ -59,7 +67,10 @@ namespace KSPRaytracing
                 if (!info.isSkinned)
                     info.filter = renderer.GetComponent<MeshFilter>();
 
-                info.isTerrain = info.quad != null;
+                // Parallax's subdivided copy of a quad near the vessel is a child of the quad (same name, its own finer
+                // mesh, no PQ): terrain too (one sided, terrain range), without the quad's edge stitching
+                Transform parent = renderer.transform.parent;
+                info.isTerrain = info.quad != null || (parent != null && parent.GetComponent<PQ>() != null);
                 sourceInfos[renderer] = info;
             }
 
@@ -120,6 +131,15 @@ namespace KSPRaytracing
             {
                 // Only terrain quads that can matter for rays of the configured length
                 if (bounds.SqrDistance(scanCameraPos) > terrainDistance * terrainDistance) return false;
+
+                // Swapped by Parallax back and forth as the vessel moves: checked every scan, cached per material
+                Material material = renderer.sharedMaterial;
+                if (!ReferenceEquals(material, info.checkedMaterial))
+                {
+                    info.checkedMaterial = material;
+                    info.hidden = material != null && material.shader != null && material.shader.name == ParallaxHiddenShader;
+                }
+                if (info.hidden) return false;
             }
             else if (minPixelSize > 0f && !isInternal &&
                      ProjectedPixelSize(bounds) < (alreadyIncluded ? 0.5f * minPixelSize : minPixelSize))

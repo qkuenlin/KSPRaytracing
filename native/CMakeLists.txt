@@ -33,14 +33,17 @@ foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning)
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
-        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -Fh "${OUT}" -Vn g_${SHADER}CS "${SRC}"
+        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -Fh "${OUT}" -Vn g_${SHADER}CS -Fo "${SHADER_OUT}/${SHADER}.cso" "${SRC}"
         DEPENDS "${SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/AlphaTest.hlsli"
         COMMENT "dxc ${SHADER}.hlsl")
     list(APPEND SHADER_HEADERS "${OUT}")
+    list(APPEND SHADER_BINARIES "${SHADER_OUT}/${SHADER}.cso")
 endforeach()
 
 add_library(KSPRaytracingNative SHARED
     src/Plugin.cpp
+    src/Bridge/Bridge.cpp
+    src/Bridge/Bridge.h
     ${SHADER_HEADERS}
 )
 
@@ -66,6 +69,21 @@ add_custom_command(TARGET KSPRaytracingNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${REPO_PLUGINS}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${REPO_PLUGINS}"
 )
+
+# Shaders also as .cso files in PluginData/Shaders: the plugin prefers them over its embedded copy, and reloads them
+# from the debug window ("Reload native shaders"). The KSPRaytracingShaders target compiles and copies only them, so it
+# works while KSP runs (the DLL is locked then).
+set(SHADER_DESTINATIONS "${REPO_PLUGINS}/Shaders")
+if(KSP_DIR)
+    list(APPEND SHADER_DESTINATIONS "${KSP_DIR}/GameData/KSPRaytracing/PluginData/Shaders")
+endif()
+set(SHADER_COPY_COMMANDS)
+foreach(DESTINATION ${SHADER_DESTINATIONS})
+    list(APPEND SHADER_COPY_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${DESTINATION}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SHADER_BINARIES} "${DESTINATION}")
+endforeach()
+add_custom_target(KSPRaytracingShaders ALL ${SHADER_COPY_COMMANDS} DEPENDS ${SHADER_HEADERS} COMMENT "Copying shader binaries")
 
 if(KSP_DIR)
     add_custom_command(TARGET KSPRaytracingNative POST_BUILD

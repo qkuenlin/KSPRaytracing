@@ -1,14 +1,9 @@
-// KSPRaytracingNative: D3D12 device created next to Unity's D3D11 device, on the same GPU, with NVRHI on top.
-// See docs/D3D12Interop.md.
+// KSPRaytracingNative: ray traced shadows with NVRHI on the D3D12 device of the bridge (Bridge/Bridge.h), which owns
+// the device next to Unity's D3D11 device and the interop between both (shared textures, shared fence). This file only
+// uses the bridge's C interface, so the bridge can move into its own DLL / mod. See docs/D3D12Interop.md.
 //
-// KSP mods live in GameData, not in the player's Plugins folder, so Unity never calls UnityPluginLoad for this DLL and
-// IUnityInterfaces isn't available. Instead C# passes the native pointer of any texture (ID3D11Resource on D3D11),
-// and the D3D11 device is taken from it. Render-thread work goes through CommandBuffer.IssuePluginEvent, which only
-// needs a function pointer from this DLL (KSPRT_GetRenderEventFunc).
-//
-// Interop between the two devices: textures created on D3D11 (MISC_SHARED_NTHANDLE) and opened on D3D12, copied
-// to/from Unity's textures with CopyResource on Unity's context, and a shared fence signaled and waited on by both
-// sides to order the work.
+// Render-thread work goes through CommandBuffer.IssuePluginEvent, which only needs a function pointer from this DLL
+// (KSPRT_GetRenderEventFunc).
 
 // Same D3D12 headers as NVRHI (Microsoft DirectX-Headers), before the Windows SDK's D3D11/DXGI headers
 #include <directx/d3d12.h>
@@ -18,15 +13,20 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "Bridge/Bridge.h"
+
 #include <nvrhi/nvrhi.h>
 #include <nvrhi/d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -66,40 +66,33 @@ namespace
     } g_messageCallback;
 
     // ----------------------------------------------------------------------------------------------------------------
-    // Devices
+    // Devices: the bridge's (not owned, valid while g_bridgeAcquired), NVRHI on top
 
-    ComPtr<ID3D11Device5> g_d3d11Device;
-    ComPtr<ID3D11DeviceContext4> g_d3d11Context; // Unity's immediate context, only used on the render thread
-    ComPtr<ID3D12Device5> g_d3d12Device;
-    ComPtr<ID3D12CommandQueue> g_queue;
+    ID3D11Device5* g_d3d11Device = nullptr;
+    ID3D11DeviceContext4* g_d3d11Context = nullptr; // Unity's immediate context, only used on the render thread
+    ID3D12Device5* g_d3d12Device = nullptr;
+    bool g_bridgeAcquired = false;
     nvrhi::DeviceHandle g_device;
     nvrhi::CommandListHandle g_commandList;
 
-    // Shared fence, one increasing value for both directions: D3D11 signals after copying inputs, D3D12 waits before
-    // using them; D3D12 signals after its work, D3D11 waits before copying the results
-    ComPtr<ID3D12Fence> g_fence12;
-    ComPtr<ID3D11Fence> g_fence11;
-    uint64_t g_fenceValue = 0;
-
     std::string g_status = "not initialized";
 
-    // Diagnostics: D3D12 debug layer (needs the Windows "Graphics Tools" optional feature) with its messages in the
-    // log, and DRED breadcrumbs / page fault info logged when the device is removed
-    bool g_debugLayer = false;
-    bool g_deviceLost = false;
+    bool g_deviceLostLogged = false;
     std::atomic<bool> g_skinnedRefit { true }; // false: skinned BLASes are fully rebuilt every frame (diagnostics)
-    DWORD g_infoQueueCookie = 0;
 
     // ----------------------------------------------------------------------------------------------------------------
     // M1 test pattern: D3D12 compute writes a shared texture, D3D11 copies it into a Unity texture
 
-    // A texture shared between both devices, mirroring one of Unity's textures (same size and format group, so
-    // D3D11 CopyResource works between them)
+    // A texture shared with D3D11 by the bridge, mirroring one of Unity's textures, with its NVRHI handle. Released
+    // back to the bridge, which destroys it once the GPU is done with it.
+    struct SharedTextureRelease
+    {
+        void operator()(KSPD3D12_SharedTexture* texture) const { KSPD3D12_ReleaseSharedTexture(texture); }
+    };
+
     struct SharedTexture
     {
-        ComPtr<ID3D11Texture2D> unityTexture; // Unity's RenderTexture
-        ComPtr<ID3D11Texture2D> shared11;
-        ComPtr<ID3D12Resource> shared12;
+        std::unique_ptr<KSPD3D12_SharedTexture, SharedTextureRelease> shared;
         nvrhi::TextureHandle texture;
         UINT width = 0, height = 0;
 
@@ -221,12 +214,22 @@ namespace
         // Alpha testing data (only for meshes used with alpha cut materials): UV0 stream
         ComPtr<ID3D11Buffer> uvBuffer; // may be the position stream
         int uvStride = 0, uvOffset = 0, uvFormat = UvNone;
+
+        // Mesh.bounds (center, extents) when registered: the positions read back must match them. Unity uploads a
+        // modified mesh lazily, so a copy issued before the upload reads the buffer's previous content (PQS reuses
+        // terrain quad meshes from a pool: the previous tile's shape). Read back again until it matches.
+        bool hasBounds = false;
+        float bounds[6] = {};
+        int attempts = 0;
     };
+
+    constexpr int MaxReadbackAttempts = 8;
+    int g_staleReadbacks = 0, g_staleWarnings = 0;
 
     // Unity's buffers copied to staging buffers, read back once the GPU got there (Map with DO_NOT_WAIT, no stall)
     struct MeshReadback
     {
-        MeshRequest request;
+        MeshRequest request; // Unity's buffers kept until the content is accepted (see MeshRequest::bounds)
         ComPtr<ID3D11Buffer> vertexStaging, indexStaging, uvStaging; // uvStaging null when in the position stream
     };
 
@@ -410,6 +413,12 @@ namespace
     std::vector<SkinnedInstanceRequest> g_skinnedInstanceRequests;
     std::unordered_map<int, std::vector<float>> g_poses; // latest bone matrices (3x4 each) per skinned instance
     std::vector<MeshRequest> g_meshRequests;
+    std::vector<MeshRequest> g_meshRetries; // render thread: readbacks of stale content, again next frame
+
+    // Meshes registered again (changed in place: terrain edges, Parallax's subdivided quads...): new id -> the id it
+    // replaces, whose BLAS instances use until the new one is built, then released. g_sceneMutex for the requests.
+    std::vector<std::pair<int, int>> g_meshFallbackRequests;
+    std::unordered_map<int, int> g_meshFallbacks; // render thread
     std::vector<int> g_meshReleases;
     std::vector<InstanceData> g_instances;
     uint64_t g_instancesGeneration = 0;
@@ -566,9 +575,9 @@ namespace
 
     RetiredResources& RetireEntry()
     {
-        // Every command list submitted so far signals the fence at most at g_fenceValue; the one being recorded now
+        // Every command list submitted so far signals the bridge fence at most at its current value; the one being recorded now
         // signals at most 2 above it (D3D11 then D3D12)
-        uint64_t value = g_fenceValue + 2;
+        uint64_t value = KSPD3D12_GetFenceValue() + 2;
         if (g_retired.empty() || g_retired.back().fenceValue != value)
             g_retired.push_back({ value, {}, {}, {} });
         return g_retired.back();
@@ -593,9 +602,9 @@ namespace
 
     void CollectRetired()
     {
-        if (g_retired.empty() || !g_fence12) return;
+        if (g_retired.empty() || !g_bridgeAcquired) return;
 
-        uint64_t completed = g_fence12->GetCompletedValue();
+        uint64_t completed = KSPD3D12_GetCompletedFenceValue();
         while (!g_retired.empty() && g_retired.front().fenceValue <= completed)
         {
             RetiredResources& retired = g_retired.front();
@@ -680,17 +689,10 @@ namespace
         RenderEvent_TestPattern = 1,
         RenderEvent_Shadows = 2, // IssuePluginEventAndData, data = shadow view index
         RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
+        RenderEvent_ReloadShaders = 4, // shaders read again from PluginData/Shaders/*.cso
     };
 
     // ----------------------------------------------------------------------------------------------------------------
-
-    std::string Narrow(const wchar_t* text)
-    {
-        char buffer[256];
-        size_t converted = 0;
-        wcstombs_s(&converted, buffer, text, sizeof(buffer) - 1);
-        return buffer;
-    }
 
     std::string Hex(HRESULT hr)
     {
@@ -710,124 +712,17 @@ namespace
         }
     }
 
-    // Highest shader model the device supports: ask for the highest one these headers know, the runtime answers with
-    // what it supports (or fails if the runtime is older than the headers, then retry lower)
-    std::string HighestShaderModel(ID3D12Device* device)
-    {
-        for (int sm = 0x69; sm >= 0x60; --sm)
-        {
-            D3D12_FEATURE_DATA_SHADER_MODEL data = { static_cast<D3D_SHADER_MODEL>(sm) };
-            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &data, sizeof(data))))
-            {
-                char buffer[8];
-                snprintf(buffer, sizeof(buffer), "%d.%d", (data.HighestShaderModel >> 4) & 0xF, data.HighestShaderModel & 0xF);
-                return buffer;
-            }
-        }
-        return "< 6.0";
-    }
-
-    void CALLBACK OnDebugMessage(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR description, void*)
-    {
-        if (severity >= D3D12_MESSAGE_SEVERITY_INFO) return;
-        static const char* names[] = { "corruption", "error", "warning" };
-        Log(std::string("D3D12 ") + names[severity < 3 ? severity : 2] + " #" + std::to_string(id) + ": " + (description ? description : ""));
-    }
-
-    const char* BreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op)
-    {
-        switch (op)
-        {
-        case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
-        case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
-        case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
-        case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
-        case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
-        case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
-        case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
-        case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
-        case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: return "BuildRaytracingAccelerationStructure";
-        case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
-        case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: return "CopyTiles";
-        case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
-        case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
-        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
-        case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
-        case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
-        case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
-        case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
-        case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: return "CopyRaytracingAccelerationStructure";
-        case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EmitRaytracingAccelerationStructurePostbuildInfo";
-        case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DispatchRays";
-        case D3D12_AUTO_BREADCRUMB_OP_BARRIER: return "Barrier";
-        default: return "other";
-        }
-    }
-
-    // Logs the removal reason, DRED breadcrumbs (last completed GPU operation per command list) and page fault info
-    void ReportDeviceRemoved(HRESULT reason)
-    {
-        g_deviceLost = true;
-        Log("D3D12 device removed, reason " + Hex(reason) + ", ray tracing stopped");
-
-        ComPtr<ID3D12DeviceRemovedExtendedData> dred;
-        if (!g_d3d12Device || FAILED(g_d3d12Device.As(&dred)))
-            return;
-
-        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
-        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)))
-        {
-            for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext)
-            {
-                UINT completed = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
-                if (completed >= node->BreadcrumbCount) continue; // finished command lists aren't interesting
-
-                // Around the first operation that didn't complete (marked with >), with indices
-                UINT first = completed > 12 ? completed - 12 : 0;
-                UINT last = completed + 12 < node->BreadcrumbCount ? completed + 12 : node->BreadcrumbCount;
-                std::string ops = first > 0 ? "... " : "";
-                for (UINT i = first; i < last; i++)
-                    ops += std::string(i > first ? ", " : "") + (i == completed ? ">" : "") + std::to_string(i) + ":" + BreadcrumbOpName(node->pCommandHistory[i]);
-                if (last < node->BreadcrumbCount) ops += ", ...";
-
-                Log(std::string("DRED: command list '") + (node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?") +
-                    "' completed " + std::to_string(completed) + "/" + std::to_string(node->BreadcrumbCount) + " ops: " + ops);
-            }
-        }
-
-        D3D12_DRED_PAGE_FAULT_OUTPUT pageFault = {};
-        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pageFault)) && pageFault.PageFaultVA)
-        {
-            char va[32];
-            snprintf(va, sizeof(va), "0x%llX", static_cast<unsigned long long>(pageFault.PageFaultVA));
-
-            auto describe = [](const D3D12_DRED_ALLOCATION_NODE* head)
-            {
-                std::string names;
-                int count = 0;
-                for (auto* node = head; node && count < 20; node = node->pNext, count++)
-                    names += std::string(names.empty() ? "" : ", ") + (node->ObjectNameA ? node->ObjectNameA : "?") +
-                             " (type " + std::to_string(static_cast<int>(node->AllocationType)) + ")";
-                return names.empty() ? std::string("none") : names;
-            };
-
-            Log(std::string("DRED: page fault at ") + va + ", live allocations there: " + describe(pageFault.pHeadExistingAllocationNode) +
-                "; recently freed there: " + describe(pageFault.pHeadRecentFreedAllocationNode));
-        }
-    }
-
-    // Returns true (and reports once) when our D3D12 device is gone
+    // Returns true when the D3D12 device is gone (the bridge logs the DRED report)
     bool CheckDeviceLost()
     {
-        if (g_deviceLost) return true;
+        if (!KSPD3D12_IsDeviceLost()) return false;
 
-        HRESULT reason = g_d3d12Device->GetDeviceRemovedReason();
-        if (FAILED(reason))
+        if (!g_deviceLostLogged)
         {
-            ReportDeviceRemoved(reason);
-            return true;
+            g_deviceLostLogged = true;
+            Log("ray tracing stopped (D3D12 device lost)");
         }
-        return false;
+        return true;
     }
 
     void ReleaseTestTarget()
@@ -840,6 +735,9 @@ namespace
         {
             std::lock_guard<std::mutex> lock(g_sceneMutex);
             g_meshRequests.clear();
+            g_meshRetries.clear();
+            g_meshFallbackRequests.clear();
+            g_meshFallbacks.clear();
             g_meshReleases.clear();
             g_instances.clear();
             g_skinnedMeshRequests.clear();
@@ -928,14 +826,17 @@ namespace
         g_testShader = nullptr;
         g_commandList = nullptr;
         g_device = nullptr;
-        g_fence11.Reset();
-        g_fence12.Reset();
-        g_queue.Reset();
-        g_d3d12Device.Reset();
-        g_d3d11Context.Reset();
-        g_d3d11Device.Reset();
-        g_fenceValue = 0;
-        g_deviceLost = false;
+        g_d3d12Device = nullptr;
+        g_d3d11Context = nullptr;
+        g_d3d11Device = nullptr;
+        g_deviceLostLogged = false;
+
+        // Last: the bridge waits for its queue and destroys the shared textures released above
+        if (g_bridgeAcquired)
+        {
+            g_bridgeAcquired = false;
+            KSPD3D12_Shutdown();
+        }
     }
 
     bool Fail(const std::string& message)
@@ -945,11 +846,60 @@ namespace
         return false;
     }
 
+    // ----------------------------------------------------------------------------------------------------------------
+    // Shaders: PluginData/Shaders/<name>.cso next to this DLL when present (the build copies them there, and they can be
+    // rebuilt and reloaded while KSP runs), the copy embedded in the DLL otherwise
+
+    std::string ShaderDirectory()
+    {
+        HMODULE module = nullptr;
+        wchar_t path[MAX_PATH] = {};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&ShaderDirectory), &module) ||
+            GetModuleFileNameW(module, path, MAX_PATH) == 0)
+            return std::string();
+
+        std::wstring directory(path);
+        size_t slash = directory.find_last_of(L"\\/");
+        directory = (slash == std::wstring::npos ? std::wstring() : directory.substr(0, slash + 1)) + L"Shaders\\";
+
+        char narrow[MAX_PATH * 2] = {};
+        WideCharToMultiByte(CP_UTF8, 0, directory.c_str(), -1, narrow, sizeof(narrow), nullptr, nullptr);
+        return narrow;
+    }
+
+    // source: "file" or "embedded", for the log
+    nvrhi::ShaderHandle LoadShader(const char* name, const void* embedded, size_t embeddedSize, std::string& source)
+    {
+        std::vector<char> bytes;
+        std::ifstream file(ShaderDirectory() + name + ".cso", std::ios::binary);
+        if (file)
+            bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+
+        nvrhi::ShaderDesc desc = nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName(name);
+        if (!bytes.empty())
+        {
+            if (nvrhi::ShaderHandle shader = g_device->createShader(desc, bytes.data(), bytes.size()))
+            {
+                source = "file";
+                return shader;
+            }
+            Log(std::string("shaders: ") + name + ".cso rejected, embedded copy used");
+        }
+
+        source = "embedded";
+        return g_device->createShader(desc, embedded, embeddedSize);
+    }
+
+    nvrhi::ShaderHandle LoadShader(const char* name, const void* embedded, size_t embeddedSize)
+    {
+        std::string source;
+        return LoadShader(name, embedded, embeddedSize, source);
+    }
+
     bool CreateTestPatternPipeline()
     {
-        g_testShader = g_device->createShader(
-            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("TestPattern"),
-            g_TestPatternCS, sizeof(g_TestPatternCS));
+        g_testShader = LoadShader("TestPattern", g_TestPatternCS, sizeof(g_TestPatternCS));
 
         g_testLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
@@ -965,9 +915,7 @@ namespace
 
     bool CreateShadowPipeline()
     {
-        g_shadowShader = g_device->createShader(
-            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("ShadowRays"),
-            g_ShadowRaysCS, sizeof(g_ShadowRaysCS));
+        g_shadowShader = LoadShader("ShadowRays", g_ShadowRaysCS, sizeof(g_ShadowRaysCS));
 
         // Alpha testing: textures in a bindless table (space1), sampled with one wrapping bilinear sampler
         g_bindlessLayout = g_device->createBindlessLayout(nvrhi::BindlessLayoutDesc()
@@ -1003,12 +951,11 @@ namespace
         if (!g_shadowShader || !g_shadowLayout || !g_shadowPipeline)
             return false;
 
-        g_debugShader = g_device->createShader(
-            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("WorldDebugRays"),
-            g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS));
+        g_debugShader = LoadShader("WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS));
 
         g_debugLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
             .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
@@ -1024,9 +971,7 @@ namespace
         if (!g_debugShader || !g_debugLayout || !g_debugPipeline)
             return false;
 
-        g_skinningShader = g_device->createShader(
-            nvrhi::ShaderDesc().setShaderType(nvrhi::ShaderType::Compute).setDebugName("Skinning"),
-            g_SkinningCS, sizeof(g_SkinningCS));
+        g_skinningShader = LoadShader("Skinning", g_SkinningCS, sizeof(g_SkinningCS));
 
         g_skinningLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
@@ -1044,109 +989,52 @@ namespace
         return g_skinningShader && g_skinningLayout && g_skinningPipeline;
     }
 
-    // Typed format of a Unity texture's format group, for the shared copy (CopyResource needs the same group)
-    bool SharedFormat(DXGI_FORMAT unityFormat, DXGI_FORMAT& format, nvrhi::Format& nvrhiFormat)
+    nvrhi::Format NvrhiFormat(uint32_t dxgiFormat)
     {
-        switch (unityFormat)
+        switch (static_cast<DXGI_FORMAT>(dxgiFormat))
         {
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        case DXGI_FORMAT_R8G8B8A8_UNORM:
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-            format = DXGI_FORMAT_R8G8B8A8_UNORM; nvrhiFormat = nvrhi::Format::RGBA8_UNORM; return true;
-        case DXGI_FORMAT_R8_TYPELESS:
-        case DXGI_FORMAT_R8_UNORM:
-            format = DXGI_FORMAT_R8_UNORM; nvrhiFormat = nvrhi::Format::R8_UNORM; return true;
-        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-        case DXGI_FORMAT_R32G32B32A32_FLOAT:
-            format = DXGI_FORMAT_R32G32B32A32_FLOAT; nvrhiFormat = nvrhi::Format::RGBA32_FLOAT; return true;
-        default:
-            return false;
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
+        case DXGI_FORMAT_R8_UNORM: return nvrhi::Format::R8_UNORM;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: return nvrhi::Format::RGBA32_FLOAT;
+        default: return nvrhi::Format::UNKNOWN;
         }
     }
 
-    // Creates a texture shared by both devices mirroring Unity's texture (render thread).
-    // Created on D3D11 and opened on D3D12: D3D11 refused to open a texture created by D3D12 (E_INVALIDARG), the
-    // D3D11 -> D3D12 direction is the well supported one.
-    // On D3D12 it's a simultaneous access resource (from MISC_SHARED): always in the COMMON layout, implicitly promoted
-    // for each use and back to COMMON after every ExecuteCommandLists, so D3D11 can use it between our command lists.
-    // NVRHI tracks it as COMMON and its automatic barriers must be off while it's used: they would transition it to
-    // another layout, which is invalid (the command list then fails to close and the device is removed).
+    // A texture shared by both devices mirroring Unity's texture (render thread), with its NVRHI handle. It's a D3D12
+    // simultaneous access resource, always in the COMMON layout (see Bridge.h): NVRHI tracks it as COMMON and its
+    // automatic barriers must be off while it's used, they would transition it to another layout, which is invalid
+    // (the command list then fails to close and the device is removed).
     bool CreateSharedTexture(ID3D11Texture2D* unityTexture, bool uav, const std::string& name, SharedTexture& result)
     {
         result = SharedTexture();
 
-        D3D11_TEXTURE2D_DESC desc11 = {};
-        unityTexture->GetDesc(&desc11);
+        SharedTexture texture;
+        texture.shared.reset(KSPD3D12_CreateSharedTexture(unityTexture, uav, name.c_str()));
+        if (!texture.shared)
+            return false; // logged by the bridge
 
-        DXGI_FORMAT format;
-        nvrhi::Format nvrhiFormat;
-        if (!SharedFormat(desc11.Format, format, nvrhiFormat) || desc11.SampleDesc.Count != 1)
-        {
-            Log(name + ": unsupported Unity texture format " + std::to_string(desc11.Format) +
-                ", " + std::to_string(desc11.SampleDesc.Count) + " samples");
-            return false;
-        }
+        uint32_t width = 0, height = 0, format = 0;
+        KSPD3D12_GetTextureInfo(texture.shared.get(), &width, &height, &format);
 
-        D3D11_TEXTURE2D_DESC sharedDesc = {};
-        sharedDesc.Width = desc11.Width;
-        sharedDesc.Height = desc11.Height;
-        sharedDesc.MipLevels = 1;
-        sharedDesc.ArraySize = 1;
-        sharedDesc.Format = format;
-        sharedDesc.SampleDesc.Count = 1;
-        sharedDesc.Usage = D3D11_USAGE_DEFAULT;
-        sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
-        sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-
-        ComPtr<ID3D11Texture2D> shared11;
-        HRESULT hr = g_d3d11Device->CreateTexture2D(&sharedDesc, nullptr, &shared11);
-        if (FAILED(hr))
-        {
-            Log(name + ": CreateTexture2D (shared) " + Hex(hr));
-            return false;
-        }
-
-        ComPtr<IDXGIResource1> dxgiResource;
-        HANDLE handle = nullptr;
-        hr = shared11.As(&dxgiResource);
-        if (SUCCEEDED(hr))
-            hr = dxgiResource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &handle);
-        if (FAILED(hr))
-        {
-            Log(name + ": IDXGIResource1::CreateSharedHandle " + Hex(hr));
-            return false;
-        }
-
-        ComPtr<ID3D12Resource> shared12;
-        hr = g_d3d12Device->OpenSharedHandle(handle, IID_PPV_ARGS(&shared12));
-        CloseHandle(handle);
-        if (FAILED(hr))
-        {
-            Log(name + ": ID3D12Device::OpenSharedHandle " + Hex(hr));
-            return false;
-        }
-
-        nvrhi::TextureHandle texture = g_device->createHandleForNativeTexture(nvrhi::ObjectTypes::D3D12_Resource, nvrhi::Object(shared12.Get()),
+        texture.texture = g_device->createHandleForNativeTexture(nvrhi::ObjectTypes::D3D12_Resource,
+            nvrhi::Object(KSPD3D12_GetResource(texture.shared.get())),
             nvrhi::TextureDesc()
-                .setWidth(desc11.Width)
-                .setHeight(desc11.Height)
-                .setFormat(nvrhiFormat)
+                .setWidth(width)
+                .setHeight(height)
+                .setFormat(NvrhiFormat(format))
                 .setIsUAV(uav)
                 .setInitialState(nvrhi::ResourceStates::Common)
                 .setKeepInitialState(true)
                 .setDebugName(name));
-        if (!texture)
+        if (!texture.texture)
         {
             Log(name + ": NVRHI texture creation failed");
             return false;
         }
 
-        result.unityTexture = unityTexture;
-        result.shared11 = shared11;
-        result.shared12 = shared12;
-        result.texture = texture;
-        result.width = desc11.Width;
-        result.height = desc11.Height;
+        texture.width = width;
+        texture.height = height;
+        result = std::move(texture);
         return true;
     }
 
@@ -1168,10 +1056,10 @@ namespace
             return false;
         }
 
-        g_testTarget.target = target;
+        g_testTarget.target = std::move(target);
         g_testTarget.bindings = bindings;
 
-        Log("test pattern: shared " + std::to_string(target.width) + "x" + std::to_string(target.height) + " texture created");
+        Log("test pattern: shared " + std::to_string(g_testTarget.target.width) + "x" + std::to_string(g_testTarget.target.height) + " texture created");
         return true;
     }
 
@@ -1208,9 +1096,8 @@ namespace
         g_commandList->close();
         g_device->executeCommandList(g_commandList);
 
-        g_queue->Signal(g_fence12.Get(), ++g_fenceValue);
-        g_d3d11Context->Wait(g_fence11.Get(), g_fenceValue);
-        g_d3d11Context->CopyResource(target.unityTexture.Get(), target.shared11.Get());
+        KSPD3D12_D3D12ToD3D11();
+        KSPD3D12_CopyFromShared(target.shared.get());
 
         if (CheckDeviceLost())
             return;
@@ -1489,6 +1376,35 @@ namespace
                 std::to_string(droppedTriangles) + " triangles dropped");
 
         return !geometry.ranges.empty();
+    }
+
+    // Positions read back against Mesh.bounds: false when they're from an earlier content of the buffer
+    bool MatchesBounds(const MeshRequest& request, const MeshGeometry& geometry, std::string& detail)
+    {
+        if (!request.hasBounds || geometry.vertexCount == 0) return true;
+
+        float lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { -INFINITY, -INFINITY, -INFINITY };
+        for (uint32_t i = 0; i < geometry.vertexCount; i++)
+        {
+            const float* p = &geometry.positions[static_cast<size_t>(i) * 3];
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+            for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], p[k]); hi[k] = std::max(hi[k], p[k]); }
+        }
+
+        float size = std::max({ request.bounds[3], request.bounds[4], request.bounds[5] }) * 2.0f;
+        float tolerance = std::max(0.01f, size * 2e-3f);
+        float worst = 0.0f;
+        for (int k = 0; k < 3; k++)
+        {
+            worst = std::max(worst, std::fabs(lo[k] - (request.bounds[k] - request.bounds[k + 3])));
+            worst = std::max(worst, std::fabs(hi[k] - (request.bounds[k] + request.bounds[k + 3])));
+        }
+        if (worst <= tolerance) return true;
+
+        char text[96];
+        snprintf(text, sizeof(text), "off by %.3f m (mesh %.1f m)", worst, size);
+        detail = text;
+        return false;
     }
 
     bool IsSane(const float* values, size_t count, float limit)
@@ -1841,6 +1757,31 @@ namespace
                 g_poses.erase(id);
         }
 
+        // Readbacks of stale content from the previous frame go again (see MeshRequest::bounds), unless released
+        for (MeshRequest& retry : g_meshRetries)
+            requests.push_back(std::move(retry));
+        g_meshRetries.clear();
+
+        // Replaced meshes go once their replacement is built, failed or released
+        {
+            std::lock_guard<std::mutex> lock(g_sceneMutex);
+            for (auto& fallback : g_meshFallbackRequests)
+                g_meshFallbacks[fallback.first] = fallback.second;
+            g_meshFallbackRequests.clear();
+        }
+        for (auto it = g_meshFallbacks.begin(); it != g_meshFallbacks.end();)
+        {
+            int replacement = it->first;
+            bool released = std::find(releases.begin(), releases.end(), replacement) != releases.end();
+            bool pending = !released && g_meshes.find(replacement) == g_meshes.end() &&
+                           (std::any_of(requests.begin(), requests.end(), [&](const MeshRequest& r) { return r.id == replacement; }) ||
+                            std::any_of(g_readbacks.begin(), g_readbacks.end(), [&](const MeshReadback& r) { return r.request.id == replacement; }));
+            if (pending) { ++it; continue; }
+
+            releases.push_back(it->second);
+            it = g_meshFallbacks.erase(it);
+        }
+
         for (int id : releases)
         {
             auto skinnedMesh = g_skinnedMeshes.find(id);
@@ -1966,6 +1907,8 @@ namespace
             StartScatterReadback(request);
         UpdateScatterReadbacks();
 
+        std::vector<MeshRequest>& retries = g_meshRetries;
+
         for (MeshRequest& request : requests)
         {
             MeshReadback readback;
@@ -1984,10 +1927,13 @@ namespace
                 if (!readback.uvStaging) request.uvFormat = UvNone;
             }
 
-            // Unity's buffers aren't needed anymore
-            request.vertexBuffer.Reset();
-            request.indexBuffer.Reset();
-            request.uvBuffer.Reset();
+            // Unity's buffers are kept while the content may have to be read again (bounds check)
+            if (!request.hasBounds)
+            {
+                request.vertexBuffer.Reset();
+                request.indexBuffer.Reset();
+                request.uvBuffer.Reset();
+            }
             readback.request = std::move(request);
             g_readbacks.push_back(std::move(readback));
         }
@@ -2033,8 +1979,25 @@ namespace
                     readback.indexStaging->GetDesc(&indexDesc);
 
                     MeshGeometry geometry;
-                    if (ExtractGeometry(readback.request, static_cast<const uint8_t*>(vertices.pData), vertexDesc.ByteWidth,
-                                        static_cast<const uint8_t*>(indices.pData), indexDesc.ByteWidth, geometry))
+                    std::string staleDetail;
+                    bool extracted = ExtractGeometry(readback.request, static_cast<const uint8_t*>(vertices.pData), vertexDesc.ByteWidth,
+                                                     static_cast<const uint8_t*>(indices.pData), indexDesc.ByteWidth, geometry);
+                    if (extracted && !MatchesBounds(readback.request, geometry, staleDetail))
+                    {
+                        if (++readback.request.attempts < MaxReadbackAttempts)
+                        {
+                            // Stale content: read Unity's buffers again next frame
+                            g_staleReadbacks++;
+                            extracted = false;
+                            retries.push_back(std::move(readback.request));
+                        }
+                        else if (g_staleWarnings++ < 20)
+                        {
+                            Log("scene: mesh " + std::to_string(readback.request.id) + " still doesn't match its bounds after " +
+                                std::to_string(MaxReadbackAttempts) + " readbacks (" + staleDetail + "), used as is");
+                        }
+                    }
+                    if (extracted)
                     {
                         if (readback.request.uvFormat != UvNone)
                         {
@@ -2571,12 +2534,21 @@ namespace
             nvrhi::rt::IAccelStruct* blas = nullptr;
             uint32_t geometryBase = 0;
             bool alphaTested = false;
-            auto mesh = g_meshes.find(instance.meshId);
+            // A mesh registered again uses the mesh it replaces until its own BLAS is built
+            int meshId = instance.meshId;
+            auto mesh = g_meshes.find(meshId);
+            for (int hops = 0; mesh == g_meshes.end() && hops < 4; hops++)
+            {
+                auto fallback = g_meshFallbacks.find(meshId);
+                if (fallback == g_meshFallbacks.end()) break;
+                meshId = fallback->second;
+                mesh = g_meshes.find(meshId);
+            }
             if (mesh != g_meshes.end())
             {
                 blas = mesh->second.blas;
                 if (instance.materialSet >= 0)
-                    alphaTested = GetGeometryBase(instance.meshId, mesh->second, instance.materialSet, geometryBase);
+                    alphaTested = GetGeometryBase(meshId, mesh->second, instance.materialSet, geometryBase);
             }
             else
             {
@@ -2650,7 +2622,7 @@ namespace
                 std::to_string(g_textures.size()) + " alpha textures, " + std::to_string(g_geometryInfos.size()) + " alpha geometries, " +
                 std::to_string(g_scatterGroups.size()) + " scatter groups (" + std::to_string(g_tlasScatterInstances) + " instances, " +
                 std::to_string(g_tlasClutterInstances) + " ground clutter), " +
-                std::to_string(g_readbacks.size()) + " being read back");
+                std::to_string(g_readbacks.size()) + " being read back, " + std::to_string(g_staleReadbacks) + " stale readbacks read again");
     }
 
     uint64_t AccelStructBytes(nvrhi::rt::IAccelStruct* as)
@@ -2860,10 +2832,8 @@ namespace
         std::vector<TextureData> readyTextures;
         UpdateSceneReadbacks(ready, readyTextures);
 
-        g_d3d11Context->CopyResource(view.input.shared11.Get(), view.input.unityTexture.Get());
-        g_d3d11Context->Signal(g_fence11.Get(), ++g_fenceValue);
-        g_d3d11Context->Flush(); // submit the copy and the signal now, D3D12 waits for them
-        g_queue->Wait(g_fence12.Get(), g_fenceValue);
+        KSPD3D12_CopyToShared(view.input.shared.get());
+        KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
         BeginTimers();
@@ -2904,6 +2874,7 @@ namespace
         if (debug && (!debugView.bindings || debugView.boundVersion != g_bindingsVersion))
         {
             debugView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                 .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
@@ -2936,16 +2907,61 @@ namespace
         g_commandList->close();
         g_device->executeCommandList(g_commandList);
 
-        g_queue->Signal(g_fence12.Get(), ++g_fenceValue);
-        g_d3d11Context->Wait(g_fence11.Get(), g_fenceValue);
-        g_d3d11Context->CopyResource(view.mask.unityTexture.Get(), view.mask.shared11.Get());
+        KSPD3D12_D3D12ToD3D11();
+        KSPD3D12_CopyFromShared(view.mask.shared.get());
         if (debug)
-            g_d3d11Context->CopyResource(debugView.output.unityTexture.Get(), debugView.output.shared11.Get());
+            KSPD3D12_CopyFromShared(debugView.output.shared.get());
 
         if (CheckDeviceLost())
             return;
 
         g_device->runGarbageCollection();
+    }
+
+    // Render thread: every shader read again (file first), each pipeline recreated with its existing binding layouts
+    // (binding sets stay valid). A shader that fails keeps its previous pipeline.
+    void ReloadShaders()
+    {
+        g_device->waitForIdle();
+
+        struct Entry
+        {
+            const char* name;
+            const void* embedded;
+            size_t size;
+            nvrhi::ShaderHandle* shader;
+            nvrhi::ComputePipelineHandle* pipeline;
+            nvrhi::IBindingLayout* layout;
+            bool bindless;
+        };
+        Entry entries[] = {
+            { "TestPattern", g_TestPatternCS, sizeof(g_TestPatternCS), std::addressof(g_testShader), std::addressof(g_testPipeline), g_testLayout, false },
+            { "ShadowRays", g_ShadowRaysCS, sizeof(g_ShadowRaysCS), std::addressof(g_shadowShader), std::addressof(g_shadowPipeline), g_shadowLayout, true },
+            { "WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS), std::addressof(g_debugShader), std::addressof(g_debugPipeline), g_debugLayout, true },
+            { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
+        };
+
+        std::string report;
+        for (const Entry& entry : entries)
+        {
+            std::string source;
+            nvrhi::ShaderHandle shader = LoadShader(entry.name, entry.embedded, entry.size, source);
+            nvrhi::ComputePipelineDesc desc = nvrhi::ComputePipelineDesc().setComputeShader(shader).addBindingLayout(entry.layout);
+            if (entry.bindless) desc.addBindingLayout(g_bindlessLayout);
+            nvrhi::ComputePipelineHandle pipeline = shader ? g_device->createComputePipeline(desc) : nullptr;
+
+            if (pipeline)
+            {
+                *entry.shader = shader;
+                *entry.pipeline = pipeline;
+                report += std::string(report.empty() ? "" : ", ") + entry.name + " (" + source + ")";
+            }
+            else
+            {
+                report += std::string(report.empty() ? "" : ", ") + entry.name + " (FAILED, previous kept)";
+            }
+        }
+        Log("shaders reloaded from " + ShaderDirectory() + ": " + report);
     }
 
     void __stdcall OnRenderEvent(int eventId)
@@ -2955,11 +2971,11 @@ namespace
         switch (eventId)
         {
         case RenderEvent_Shutdown:
-            ReleaseAll();
+            ReleaseAll(); // the bridge logs the device release
             g_status = "shut down";
-            Log("D3D12 device released");
             break;
         case RenderEvent_TestPattern: RenderTestPattern(); break;
+        case RenderEvent_ReloadShaders: ReloadShaders(); break;
         default: break;
         }
     }
@@ -2976,102 +2992,41 @@ namespace
     }
 }
 
-// Creates the D3D12 device on the GPU of Unity's D3D11 device, and NVRHI on top of it. d3d11Resource:
-// Texture.GetNativeTexturePtr() of any texture. Returns true when ray tracing with inline RayQuery (tier 1.1) is available.
+// Gets the D3D12 device from the bridge (created on the GPU of Unity's D3D11 device), and NVRHI on top of it.
+// d3d11Resource: Texture.GetNativeTexturePtr() of any texture. Returns true when ray tracing with inline RayQuery
+// (tier 1.1) is available.
 KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
 {
     if (g_device)
         return true;
 
-    auto* resource = static_cast<ID3D11Resource*>(d3d11Resource);
-    if (!resource)
-        return Fail("no D3D11 resource (is the game running on D3D11?)");
-
-    ComPtr<ID3D11Device> device;
-    resource->GetDevice(&device);
-    if (!device)
-        return Fail("ID3D11Resource::GetDevice returned nothing");
-
-    // ID3D11Device5 / ID3D11DeviceContext4 are needed for shared fences
-    if (FAILED(device.As(&g_d3d11Device)))
-        return Fail("ID3D11Device5 not available (shared fences need Windows 10 1703+)");
-
-    ComPtr<ID3D11DeviceContext> context;
-    device->GetImmediateContext(&context);
-    if (FAILED(context.As(&g_d3d11Context)))
-        return Fail("ID3D11DeviceContext4 not available");
-
-    ComPtr<IDXGIDevice> dxgiDevice;
-    ComPtr<IDXGIAdapter> dxgiAdapter;
-    DXGI_ADAPTER_DESC adapterDesc = {};
-    if (FAILED(device.As(&dxgiDevice)) || FAILED(dxgiDevice->GetAdapter(&dxgiAdapter)) || FAILED(dxgiAdapter->GetDesc(&adapterDesc)))
-        return Fail("could not find the D3D11 device's adapter");
-
-    ComPtr<IDXGIFactory4> factory;
-    HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
-    if (FAILED(hr))
-        return Fail("CreateDXGIFactory2 " + Hex(hr));
-
-    ComPtr<IDXGIAdapter1> adapter;
-    hr = factory->EnumAdapterByLuid(adapterDesc.AdapterLuid, IID_PPV_ARGS(&adapter));
-    if (FAILED(hr))
-        return Fail("EnumAdapterByLuid " + Hex(hr));
-
-    // DRED: breadcrumbs and page fault info for device removals (must be set before creating the device)
-    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
+    KSPD3D12_SetLogCallback([](const char* message) { Log(message); });
+    if (!KSPD3D12_Initialize(d3d11Resource))
     {
-        dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        char status[512];
+        KSPD3D12_GetStatus(status, sizeof(status));
+        g_status = std::string("D3D12 bridge ") + status;
+        return false;
     }
+    g_bridgeAcquired = true;
+    g_d3d11Device = KSPD3D12_GetD3D11Device();
+    g_d3d11Context = KSPD3D12_GetD3D11Context();
+    g_d3d12Device = KSPD3D12_GetDevice();
 
-    if (g_debugLayer)
-    {
-        ComPtr<ID3D12Debug> debug;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
-        {
-            debug->EnableDebugLayer();
-            Log("D3D12 debug layer enabled");
-        }
-        else
-        {
-            Log("D3D12 debug layer not available (Windows optional feature \"Graphics Tools\")");
-        }
-    }
-
-    hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&g_d3d12Device));
-    if (FAILED(hr))
-        return Fail("D3D12CreateDevice " + Hex(hr));
-
-    if (g_debugLayer)
-    {
-        ComPtr<ID3D12InfoQueue1> infoQueue;
-        if (SUCCEEDED(g_d3d12Device.As(&infoQueue)))
-            infoQueue->RegisterMessageCallback(OnDebugMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &g_infoQueueCookie);
-    }
+    char bridgeStatus[512];
+    KSPD3D12_GetStatus(bridgeStatus, sizeof(bridgeStatus));
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
     g_d3d12Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5));
-
-    std::string deviceInfo = Narrow(adapterDesc.Description) +
-                             " (" + std::to_string(adapterDesc.DedicatedVideoMemory / (1024 * 1024)) + " MB)" +
-                             ", ray tracing tier " + RaytracingTierName(options5.RaytracingTier) +
-                             ", shader model " + HighestShaderModel(g_d3d12Device.Get());
+    std::string deviceInfo = std::string(bridgeStatus) + ", ray tracing tier " + RaytracingTierName(options5.RaytracingTier);
 
     if (options5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1)
         return Fail(deviceInfo + " (inline ray tracing needs tier 1.1)");
 
-    D3D12_COMMAND_QUEUE_DESC queueDesc = {};
-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    hr = g_d3d12Device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&g_queue));
-    if (FAILED(hr))
-        return Fail("CreateCommandQueue " + Hex(hr));
-    g_queue->SetName(L"KSPRaytracing queue");
-
     nvrhi::d3d12::DeviceDesc nvrhiDesc;
     nvrhiDesc.errorCB = &g_messageCallback;
-    nvrhiDesc.pDevice = g_d3d12Device.Get();
-    nvrhiDesc.pGraphicsCommandQueue = g_queue.Get();
+    nvrhiDesc.pDevice = g_d3d12Device;
+    nvrhiDesc.pGraphicsCommandQueue = KSPD3D12_GetQueue();
     nvrhiDesc.shaderResourceViewHeapSize = 65536; // the alpha texture table takes 16384
     g_device = nvrhi::d3d12::createDevice(nvrhiDesc);
     if (!g_device)
@@ -3079,28 +3034,13 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
 
     g_commandList = g_device->createCommandList();
 
-    // Shared fence
-    hr = g_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&g_fence12));
-    if (FAILED(hr))
-        return Fail("CreateFence " + Hex(hr));
-
-    HANDLE fenceHandle = nullptr;
-    hr = g_d3d12Device->CreateSharedHandle(g_fence12.Get(), nullptr, GENERIC_ALL, nullptr, &fenceHandle);
-    if (FAILED(hr))
-        return Fail("CreateSharedHandle (fence) " + Hex(hr));
-
-    hr = g_d3d11Device->OpenSharedFence(fenceHandle, IID_PPV_ARGS(&g_fence11));
-    CloseHandle(fenceHandle);
-    if (FAILED(hr))
-        return Fail("OpenSharedFence " + Hex(hr));
-
     if (!CreateTestPatternPipeline())
         return Fail("test pattern pipeline creation failed");
 
     if (!CreateShadowPipeline())
         return Fail("shadow pipeline creation failed");
 
-    g_status = "D3D12 + NVRHI device created on " + deviceInfo + ", shared fence ready";
+    g_status = "NVRHI on " + deviceInfo;
     return true;
 }
 
@@ -3228,7 +3168,7 @@ KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const fl
 // Ids are never reused.
 KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuffer, int vertexCount, int stride, int positionOffset,
                                      int positionFormat, int index32, int submeshCount, const int* submeshes,
-                                     void* uvBuffer, int uvStride, int uvOffset, int uvFormat)
+                                     void* uvBuffer, int uvStride, int uvOffset, int uvFormat, const float* bounds)
 {
     if (!vertexBuffer || !indexBuffer || submeshCount <= 0 || !submeshes) return;
 
@@ -3242,6 +3182,11 @@ KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuff
     request.positionFormat = positionFormat;
     request.index32 = index32 != 0;
     request.submeshes.assign(submeshes, submeshes + submeshCount * 3);
+    if (bounds && IsSane(bounds, 6, 1e7f))
+    {
+        request.hasBounds = true;
+        memcpy(request.bounds, bounds, sizeof(request.bounds));
+    }
 
     // UV0 for alpha testing (uvFormat 0: none, 1: float2, 2: half2), only for meshes used with alpha cut materials
     if (uvBuffer && uvFormat != UvNone)
@@ -3399,6 +3344,14 @@ KSPRT_EXPORT void KSPRT_RegisterMaterialSet(int id, const MaterialEntry* entries
     g_materialSetRequests.emplace_back(id, std::vector<MaterialEntry>(entries, entries + count));
 }
 
+// A mesh registered again (replacement) to replace another (replaced): instances of the replacement use the replaced
+// mesh until the replacement's BLAS is built, then the replaced one is released (don't release it yourself)
+KSPRT_EXPORT void KSPRT_ReplaceMesh(int replacement, int replaced)
+{
+    std::lock_guard<std::mutex> lock(g_sceneMutex);
+    g_meshFallbackRequests.emplace_back(replacement, replaced);
+}
+
 // Releases a mesh, skinned mesh or instance, texture or material set
 KSPRT_EXPORT void KSPRT_ReleaseMesh(int id)
 {
@@ -3417,7 +3370,7 @@ KSPRT_EXPORT void KSPRT_SetInstances(const InstanceData* instances, int count)
 // Enables the D3D12 debug layer for the next KSPRT_Initialize (slow, development only)
 KSPRT_EXPORT void KSPRT_SetDebugLayer(bool enabled)
 {
-    g_debugLayer = enabled;
+    KSPD3D12_SetDebugLayer(enabled);
 }
 
 // Skinned BLASes refit every frame (true) or fully rebuilt every frame (false, slower, for diagnostics)

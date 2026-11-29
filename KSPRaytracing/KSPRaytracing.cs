@@ -428,6 +428,8 @@ namespace KSPRaytracing
                     {
                         if (GUILayout.Button("Pick center"))
                             RaytracedShadows.PickRequested = true;
+                        if (GUILayout.Button("Pick shadow caster at center"))
+                            RaytracedShadows.PickShadowRequested = true;
                         if (RaytracedShadows.LastPick.Length > 0)
                             GUILayout.Label(RaytracedShadows.LastPick, GUILayout.MaxWidth(400));
                     }
@@ -435,6 +437,8 @@ namespace KSPRaytracing
 
                 if (GUILayout.Button("Reload shaders"))
                     ShaderLoader.Load();
+                if (RaytracedShadows.NativeMode && GUILayout.Button("Reload native shaders"))
+                    NativePlugin.ReloadShaders();
             }
 
             if (GUILayout.Button("Close"))

@@ -369,6 +369,15 @@ namespace KSPRaytracing
             else if (quad.meshRenderer != null)
             {
                 meshes.Add(quad.meshRenderer);
+
+                // Parallax's subdivided copy of a quad near the vessel: a child with its own renderer (the quad itself
+                // is then hidden with Parallax's discard material, see SceneSources)
+                Transform transform = quad.transform;
+                for (int i = 0; i < transform.childCount; i++)
+                {
+                    var renderer = transform.GetChild(i).GetComponent<MeshRenderer>();
+                    if (renderer != null) meshes.Add(renderer);
+                }
             }
         }
 

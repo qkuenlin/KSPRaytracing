@@ -30,6 +30,12 @@ AfterScreenspaceMask (sun): ShadowMaskInjector writes the mask into the screen-s
   pointer, the plugin takes the `ID3D11Device` from it, finds its adapter by LUID and creates the D3D12 device there
   (ray tracing tier 1.1 required). NVRHI (submodule, D3D12 backend only) handles command lists, descriptors, barriers
   and acceleration structures.
+- **Bridge** (`native/src/Bridge`): the device, the shared textures, the shared fence, the debug layer and DRED live
+  behind a plain C interface (`Bridge.h`, `KSPD3D12_*` exports). The ray tracing code (`Plugin.cpp`) only uses that
+  interface and builds NVRHI on the bridge's device and queue, so the bridge can become its own DLL / mod serving
+  several clients (an upscaler, for example) without sharing C++ types. It's in the same DLL for now. Initialize /
+  Shutdown calls are counted (the device goes with the last client); shared textures released by a client are
+  destroyed once the fence passes the work submitted before.
 - **Loading**: the DLL lives in `PluginData` (KSP tries to load every other `.dll` in GameData as a C# assembly), is
   loaded with `LoadLibrary` and called through `GetProcAddress` delegates (Mono's `DllImport` doesn't see it).
 - **Shared textures**: created on D3D11 (`MISC_SHARED_NTHANDLE | MISC_SHARED`) and opened on D3D12 (D3D11 refused
