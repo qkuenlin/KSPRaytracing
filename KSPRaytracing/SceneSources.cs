@@ -16,6 +16,7 @@ namespace KSPRaytracing
         class SourceInfo
         {
             public bool isTerrain, isSkinned;
+            public PQ quad; // terrain
             public MeshFilter filter;
 
             public InternalSpace internalSpaceChecked;
@@ -24,6 +25,8 @@ namespace KSPRaytracing
             public Mesh classifiedMesh;
             public bool classified, usable;
         }
+
+        const float MaxSceneryExtent = 50000f; // half of 100 km
 
         static readonly Dictionary<Renderer, SourceInfo> sourceInfos = new Dictionary<Renderer, SourceInfo>();
         static int scansSincePrune = 0;
@@ -49,13 +52,14 @@ namespace KSPRaytracing
             {
                 info = new SourceInfo
                 {
-                    isTerrain = renderer.GetComponent<PQ>() != null,
+                    quad = renderer.GetComponent<PQ>(),
                     isSkinned = renderer is SkinnedMeshRenderer,
                 };
 
                 if (!info.isSkinned)
                     info.filter = renderer.GetComponent<MeshFilter>();
 
+                info.isTerrain = info.quad != null;
                 sourceInfos[renderer] = info;
             }
 
@@ -63,6 +67,9 @@ namespace KSPRaytracing
         }
 
         public static bool IsTerrain(Renderer renderer) => GetSourceInfo(renderer).isTerrain;
+
+        // The terrain quad of a renderer, null for other renderers
+        public static PQ GetQuad(Renderer renderer) => GetSourceInfo(renderer).quad;
 
         public static void PruneSourceInfos()
         {
@@ -101,6 +108,11 @@ namespace KSPRaytracing
             // Screen-space helpers (EVE's raymarched cloud quad) have NaN bounds: never real geometry
             Bounds bounds = renderer.bounds;
             if (!IsFinite(bounds.center) || !IsFinite(bounds.extents)) return false;
+
+            // Planet sized meshes that aren't terrain: atmosphere shells, cloud layers, ocean spheres (Scatterer's sky
+            // sphere is 1359 km across), never shadow casters
+            if (!info.isTerrain && bounds.extents.sqrMagnitude > MaxSceneryExtent * MaxSceneryExtent)
+                return false;
 
             float minPixelSize = RaytracingScene.MinPixelSize;
 
@@ -157,8 +169,9 @@ namespace KSPRaytracing
                 if (shaderName == "Deferred/DummyForwardShader" || shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask"))
                     return false;
 
-                // Transparent effects that also opt out of shadows (glows, plumes, decals...)
-                if (renderer.shadowCastingMode == ShadowCastingMode.Off && material.renderQueue >= (int)RenderQueue.Transparent)
+                // Effects that also opt out of shadows: anything drawn after opaque and alpha test geometry (glows, plumes,
+                // decals, Scatterer's sky sphere at 2900...)
+                if (renderer.shadowCastingMode == ShadowCastingMode.Off && material.renderQueue > (int)RenderQueue.GeometryLast)
                     return false;
             }
 

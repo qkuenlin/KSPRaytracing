@@ -444,16 +444,43 @@ namespace
         ComPtr<ID3D11Buffer> buffer;
         float scale = 1.0f;
         float normal[3] = { 0, 1, 0 };   // planet normal in the quad's rotated space, unless aligned to the terrain
-        std::vector<float> vertices;    // quad mesh, for scatters aligned to the terrain
+        std::vector<float> vertices;    // Parallax's source mesh, for scatters aligned to the terrain (read back)
         std::vector<int> triangles;
+        ComPtr<ID3D11Buffer> vertexBuffer, indexBuffer; // its GPU buffers until read back
+        int vertexCount = 0, indexCount = 0;
         float cullDistance = 0.0f;      // ground clutter: instances farther from the camera are left out, 0 = none
+        bool worldAligned = false;      // older Parallax: orientation built in world space (see ScatterLocalMatrix)
+        float quadRotation[9] = {};     // then: the quad's rotation (row major) when registered
     };
 
     struct ScatterReadback
     {
         ScatterGroupRequest request;
         ComPtr<ID3D11Buffer> staging;
+        ComPtr<ID3D11Buffer> vertexStaging, indexStaging; // source mesh of aligned scatters, null otherwise
     };
+
+    // Staging copy of the first bytes of a buffer, null on failure
+    ComPtr<ID3D11Buffer> CopyToStaging(ID3D11Buffer* source, UINT bytes)
+    {
+        D3D11_BUFFER_DESC desc = {};
+        source->GetDesc(&desc);
+        bytes = std::min(bytes, desc.ByteWidth);
+        if (bytes == 0) return nullptr;
+
+        D3D11_BUFFER_DESC stagingDesc = {};
+        stagingDesc.ByteWidth = bytes;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        ComPtr<ID3D11Buffer> staging;
+        if (FAILED(g_d3d11Device->CreateBuffer(&stagingDesc, nullptr, &staging)))
+            return nullptr;
+
+        D3D11_BOX box = { 0, 0, 0, bytes, 1, 1 };
+        g_d3d11Context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, source, 0, &box);
+        return staging;
+    }
 
     struct ScatterGroup
     {
@@ -467,6 +494,18 @@ namespace
     // instances are culled around (g_sceneMutex)
     std::atomic<int> g_clutterLimit { 100000 };
     std::atomic<float> g_clutterDistance { 200.0f }; // live, groups registered with a cull distance are clutter
+
+    // Terrain is one sided for shadow rays (they cull back faces, every other instance disables culling): Parallax
+    // displaces the terrain it draws, rays from below our flat quads would otherwise hit their underside
+    constexpr uint32_t TerrainMask = 1u << 0; // RaytracingScene.MaskTerrain
+
+    nvrhi::rt::InstanceFlags InstanceFlagsFor(uint32_t mask, bool alphaTested)
+    {
+        nvrhi::rt::InstanceFlags flags = alphaTested ? nvrhi::rt::InstanceFlags::None : nvrhi::rt::InstanceFlags::ForceOpaque;
+        if (!(mask & TerrainMask))
+            flags = flags | nvrhi::rt::InstanceFlags::TriangleCullDisable;
+        return flags;
+    }
     float g_cameraPosition[3] = {};
     uint32_t g_tlasClutterInstances = 0;
 
@@ -640,6 +679,7 @@ namespace
     {
         RenderEvent_TestPattern = 1,
         RenderEvent_Shadows = 2, // IssuePluginEventAndData, data = shadow view index
+        RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1588,6 +1628,16 @@ namespace
             }
         }
 
+        // Older Parallax (before its rotation fix) aligns world up (0, 1, 0) to the world normal G n, in world space:
+        // relative to the quad that's G^T R(up -> G n) Ry S. Same up -> n, a different turn around the normal.
+        const float* g = request.quadRotation;
+        if (request.worldAligned)
+        {
+            float w[3];
+            for (int i = 0; i < 3; i++) w[i] = g[i * 3] * n[0] + g[i * 3 + 1] * n[1] + g[i * 3 + 2] * n[2];
+            for (int i = 0; i < 3; i++) n[i] = w[i];
+        }
+
         // R1: rotation taking up (0, 1, 0) to n
         float r1[3][3];
         float c = n[1];
@@ -1616,10 +1666,24 @@ namespace
         float cs = std::cos(theta), sn = std::sin(theta);
         float ry[3][3] = { { cs, 0, sn }, { 0, 1, 0 }, { -sn, 0, cs } };
 
+        float m[3][3];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                m[i][j] = r1[i][0] * ry[0][j] + r1[i][1] * ry[1][j] + r1[i][2] * ry[2][j];
+
+        if (request.worldAligned)
+        {
+            float local[3][3];
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    local[i][j] = g[0 * 3 + i] * m[0][j] + g[1 * 3 + i] * m[1][j] + g[2 * 3 + i] * m[2][j]; // G^T m
+            std::memcpy(m, local, sizeof(m));
+        }
+
         for (int i = 0; i < 3; i++)
         {
             for (int j = 0; j < 3; j++)
-                out[i * 4 + j] = (r1[i][0] * ry[0][j] + r1[i][1] * ry[1][j] + r1[i][2] * ry[2][j]) * data.localScale[j];
+                out[i * 4 + j] = m[i][j] * data.localScale[j];
             out[i * 4 + 3] = request.scale * data.localPos[i];
         }
         return true;
@@ -1649,9 +1713,19 @@ namespace
         D3D11_BOX box = { 0, 0, 0, bytes, 1, 1 };
         g_d3d11Context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, request.buffer.Get(), 0, &box);
 
+        ComPtr<ID3D11Buffer> vertexStaging, indexStaging;
+        if (request.vertexBuffer && request.indexBuffer)
+        {
+            vertexStaging = CopyToStaging(request.vertexBuffer.Get(), static_cast<UINT>(request.vertexCount) * 12);
+            indexStaging = CopyToStaging(request.indexBuffer.Get(), static_cast<UINT>(request.indexCount) * 4);
+            if (!vertexStaging || !indexStaging) vertexStaging = indexStaging = nullptr; // planet normal instead
+        }
+
         request.count = static_cast<int>(bytes / request.stride);
         request.buffer.Reset();
-        g_scatterReadbacks.push_back({ std::move(request), staging });
+        request.vertexBuffer.Reset();
+        request.indexBuffer.Reset();
+        g_scatterReadbacks.push_back({ std::move(request), staging, vertexStaging, indexStaging });
     }
 
     void UpdateScatterReadbacks()
@@ -1659,6 +1733,35 @@ namespace
         for (size_t i = 0; i < g_scatterReadbacks.size();)
         {
             ScatterReadback& readback = g_scatterReadbacks[i];
+
+            // Source mesh of aligned scatters first (copied at the same time as the instances)
+            if (readback.vertexStaging && readback.indexStaging)
+            {
+                D3D11_MAPPED_SUBRESOURCE vertices = {}, indices = {};
+                HRESULT vertexHr = g_d3d11Context->Map(readback.vertexStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &vertices);
+                if (vertexHr == DXGI_ERROR_WAS_STILL_DRAWING) { i++; continue; }
+                HRESULT indexHr = g_d3d11Context->Map(readback.indexStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &indices);
+                if (indexHr == DXGI_ERROR_WAS_STILL_DRAWING)
+                {
+                    if (SUCCEEDED(vertexHr)) g_d3d11Context->Unmap(readback.vertexStaging.Get(), 0);
+                    i++;
+                    continue;
+                }
+
+                if (SUCCEEDED(vertexHr) && SUCCEEDED(indexHr))
+                {
+                    D3D11_BUFFER_DESC vertexDesc = {}, indexDesc = {};
+                    readback.vertexStaging->GetDesc(&vertexDesc);
+                    readback.indexStaging->GetDesc(&indexDesc);
+                    const float* v = static_cast<const float*>(vertices.pData);
+                    const int* t = static_cast<const int*>(indices.pData);
+                    readback.request.vertices.assign(v, v + vertexDesc.ByteWidth / 4);
+                    readback.request.triangles.assign(t, t + indexDesc.ByteWidth / 4);
+                }
+                if (SUCCEEDED(vertexHr)) g_d3d11Context->Unmap(readback.vertexStaging.Get(), 0);
+                if (SUCCEEDED(indexHr)) g_d3d11Context->Unmap(readback.indexStaging.Get(), 0);
+                readback.vertexStaging = readback.indexStaging = nullptr;
+            }
 
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             HRESULT hr = g_d3d11Context->Map(readback.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
@@ -2448,8 +2551,7 @@ namespace
                         .setInstanceMask(instance.mask & 0xFF)
                         .setInstanceID(instance.mask & 0xFFFFFF)
                         .setInstanceContributionToHitGroupIndex(geometryBase)
-                        .setFlags(alphaTested ? nvrhi::rt::InstanceFlags::TriangleCullDisable
-                                              : nvrhi::rt::InstanceFlags::TriangleCullDisable | nvrhi::rt::InstanceFlags::ForceOpaque)
+                        .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
                         .setBLAS(mesh->second.blas);
                     g_instanceDescs.push_back(desc);
                     g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
@@ -2494,8 +2596,7 @@ namespace
                 .setInstanceMask(instance.mask & 0xFF)
                 .setInstanceID(instance.mask & 0xFFFFFF) // category, read back by the world debug view
                 .setInstanceContributionToHitGroupIndex(geometryBase) // geometry infos, see AlphaTest.hlsli
-                .setFlags(alphaTested ? nvrhi::rt::InstanceFlags::TriangleCullDisable
-                                      : nvrhi::rt::InstanceFlags::TriangleCullDisable | nvrhi::rt::InstanceFlags::ForceOpaque)
+                .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
                 .setBLAS(blas);
             g_instanceDescs.push_back(desc);
             g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
@@ -2853,6 +2954,11 @@ namespace
 
         switch (eventId)
         {
+        case RenderEvent_Shutdown:
+            ReleaseAll();
+            g_status = "shut down";
+            Log("D3D12 device released");
+            break;
         case RenderEvent_TestPattern: RenderTestPattern(); break;
         default: break;
         }
@@ -3233,11 +3339,12 @@ KSPRT_EXPORT void KSPRT_SetScatterMinSize(float size)
 
 // A Parallax scatter group (main thread): its per quad ComputeBuffer of PositionData (GetNativeBufferPtr), instance
 // count and stride, the mesh and material set its instances use, the quad's scale, and either the planet normal in the
-// quad's rotated space or the quad mesh (vertices, triangles) for scatters aligned to the terrain. Read back once.
+// quad's rotated space or Parallax's source mesh buffers (vertices, triangles) for scatters aligned to the terrain. Read
+// back once.
 // Released with KSPRT_ReleaseMesh. Instances with this id as mesh id place the group with the quad's transform.
 KSPRT_EXPORT void KSPRT_RegisterScatterGroup(int id, void* buffer, int count, int stride, int meshId, int materialSet, float scale,
-                                             float normalX, float normalY, float normalZ, const float* vertices, int vertexCount,
-                                             const int* triangles, int indexCount, float cullDistance)
+                                             float normalX, float normalY, float normalZ, void* vertexBuffer, int vertexCount,
+                                             void* indexBuffer, int indexCount, float cullDistance, const float* worldRotation)
 {
     if (!buffer || count <= 0 || stride <= 0) return;
 
@@ -3253,10 +3360,18 @@ KSPRT_EXPORT void KSPRT_RegisterScatterGroup(int id, void* buffer, int count, in
     request.normal[1] = normalY;
     request.normal[2] = normalZ;
     request.cullDistance = cullDistance > 0.0f ? cullDistance : 0.0f;
-    if (vertices && vertexCount > 0 && triangles && indexCount >= 3)
+    if (worldRotation)
     {
-        request.vertices.assign(vertices, vertices + static_cast<size_t>(vertexCount) * 3);
-        request.triangles.assign(triangles, triangles + indexCount);
+        request.worldAligned = true;
+        std::memcpy(request.quadRotation, worldRotation, sizeof(request.quadRotation));
+    }
+    if (vertexBuffer && vertexCount > 0 && indexBuffer && indexCount >= 3)
+    {
+        // Parallax's source mesh (float3 vertices, int indices), read back with the instances
+        request.vertexBuffer = static_cast<ID3D11Buffer*>(vertexBuffer);
+        request.indexBuffer = static_cast<ID3D11Buffer*>(indexBuffer);
+        request.vertexCount = vertexCount;
+        request.indexCount = indexCount;
     }
 
     std::lock_guard<std::mutex> lock(g_sceneMutex);

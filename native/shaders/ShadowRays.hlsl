@@ -38,9 +38,10 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMin = 0.0;
     ray.TMax = g_Constants.maxDistance;
 
-    // Any hit is enough, both faces occlude, alpha cut materials are tested
+    // Any hit is enough, alpha cut materials are tested. Back faces are culled where culling is enabled, terrain only:
+    // both faces of everything else occlude
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, ray);
     PROCEED_WITH_ALPHA_TEST(query)
 
     Mask[id.xy] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;

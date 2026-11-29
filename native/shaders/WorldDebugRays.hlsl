@@ -68,7 +68,7 @@ void main(uint3 id : SV_DispatchThreadID)
     shadowRay.TMax = g_Constants.shadowMaxDistance;
 
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
-    shadowQuery.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, shadowRay);
+    shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay); // as ShadowRays
     PROCEED_WITH_ALPHA_TEST(shadowQuery)
     float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 

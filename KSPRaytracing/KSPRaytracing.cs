@@ -179,6 +179,45 @@ namespace KSPRaytracing
                 $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}";
         }
 
+        // Master switch: off stops everything (no scene updates, no plugin events, no waits on D3D12) and, on D3D11,
+        // releases the native D3D12 device; on again recreates it and everything is registered again
+        void DrawMasterSwitch()
+        {
+            if (NativePlugin.ShuttingDown)
+            {
+                GUILayout.Label("Ray tracing: shutting down...");
+                return;
+            }
+
+            if (!GUILayout.Button(RaytracedShadows.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)"))
+                return;
+
+            if (!RaytracedShadows.Suspended)
+            {
+                RaytracedShadows.Suspended = true;
+                ShadowMaskInjector.Deactivate();
+                if (NativePlugin.Loaded)
+                {
+                    NativeScene.Suspend();
+                    NativePlugin.ShutdownOnRenderThread();
+                }
+                Debug.Log("[KSPRaytracing] Ray tracing disabled");
+            }
+            else
+            {
+                if (NativePlugin.Loaded && !NativePlugin.Initialized)
+                {
+                    NativePlugin.Initialize(settings.nativeDebugLayer);
+                    NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
+                    NativeScene.ParallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;           // native settings again
+                    NativeScene.ParallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
+                    NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
+                }
+                RaytracedShadows.Suspended = false;
+                Debug.Log("[KSPRaytracing] Ray tracing enabled");
+            }
+        }
+
         // Parallax scatter tuning, live; "Save settings" writes the values to KSPRaytracing.cfg
         void DrawParallaxSettings()
         {
@@ -293,6 +332,15 @@ namespace KSPRaytracing
 
         void DrawWindow(int id)
         {
+            DrawMasterSwitch();
+            if (RaytracedShadows.Suspended || NativePlugin.ShuttingDown)
+            {
+                if (GUILayout.Button("Close"))
+                    showWindow = false;
+                GUI.DragWindow();
+                return;
+            }
+
             GUILayout.Label(statsText);
 
             if (statsDetails.Length > 0)

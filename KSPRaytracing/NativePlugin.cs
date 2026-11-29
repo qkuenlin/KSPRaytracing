@@ -89,8 +89,8 @@ namespace KSPRaytracing
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterScatterGroupFn(int id, IntPtr buffer, int count, int stride, int meshId, int materialSet, float scale,
-                                             float normalX, float normalY, float normalZ, [In] float[] vertices, int vertexCount,
-                                             [In] int[] triangles, int indexCount, float cullDistance);
+                                             float normalX, float normalY, float normalZ, IntPtr vertexBuffer, int vertexCount,
+                                             IntPtr indexBuffer, int indexCount, float cullDistance, [In] float[] worldRotation);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetCameraPositionFn(float x, float y, float z);
@@ -166,6 +166,15 @@ namespace KSPRaytracing
         // Keep in sync with RenderEvent in Plugin.cpp
         public const int RenderEventTestPattern = 1;
         public const int RenderEventShadows = 2; // with data: shadow view index
+        public const int RenderEventShutdown = 3;
+
+        // Bumped by every successful Initialize: textures registered with an earlier device must be registered again
+        public static int DeviceGeneration { get; private set; }
+
+        // Frame of the last ShutdownOnRenderThread: the device is gone once the render thread got there
+        static int shutdownFrame = -1000;
+        const int ShutdownFrames = 10;
+        public static bool ShuttingDown => !Initialized && Time.frameCount - shutdownFrame < ShutdownFrames;
 
         // Keep in sync with MaxShadowViews in Plugin.cpp
         const int MaxShadowViews = 8;
@@ -256,6 +265,7 @@ namespace KSPRaytracing
             setDebugLayer(debugLayer);
 
             Initialized = initialize(Texture2D.whiteTexture.GetNativeTexturePtr());
+            if (Initialized) DeviceGeneration++;
             Debug.Log($"[KSPRaytracing] Native D3D12: {GetStatus()}");
             return Initialized;
         }
@@ -368,12 +378,16 @@ namespace KSPRaytracing
         // Alpha testing: a texture of alpha cut materials (read back once), and the materials of a renderer
         // Parallax scatter group: its per quad instance buffer (PositionData), read back once, see NativeScene.Parallax
         // cullDistance: instances farther from the camera are left out (ground clutter), 0 = none
+        // vertices / triangles: Parallax's source mesh buffers (float3, int) for scatters aligned to the terrain, null otherwise
+        // worldRotation: older Parallax only, the quad's rotation (3x3 row major), its orientation is built in world space
         public static void RegisterScatterGroup(int id, IntPtr buffer, int count, int stride, int meshId, int materialSet, float scale,
-                                                Vector3 localNormal, float[] vertices, int[] triangles, float cullDistance)
+                                                Vector3 localNormal, ComputeBuffer vertices, ComputeBuffer triangles, float cullDistance,
+                                                float[] worldRotation)
         {
             if (Initialized)
                 registerScatterGroup(id, buffer, count, stride, meshId, materialSet, scale, localNormal.x, localNormal.y, localNormal.z,
-                                     vertices, vertices != null ? vertices.Length / 3 : 0, triangles, triangles != null ? triangles.Length : 0, cullDistance);
+                                     vertices != null ? vertices.GetNativeBufferPtr() : IntPtr.Zero, vertices?.count ?? 0,
+                                     triangles != null ? triangles.GetNativeBufferPtr() : IntPtr.Zero, triangles?.count ?? 0, cullDistance, worldRotation);
         }
 
         // The camera position for culling scatter instances, every frame
@@ -474,6 +488,17 @@ namespace KSPRaytracing
             if (!Loaded) return;
             shutdown();
             Initialized = false;
+        }
+
+        // Releases everything, the D3D12 device included, on Unity's render thread after the work already queued there
+        // (a main thread shutdown could pull the device from under a frame being rendered). Initialize again only once
+        // ShuttingDown is false.
+        public static void ShutdownOnRenderThread()
+        {
+            if (!Initialized) return;
+            GL.IssuePluginEvent(RenderEventFunc, RenderEventShutdown);
+            Initialized = false;
+            shutdownFrame = Time.frameCount;
         }
     }
 }

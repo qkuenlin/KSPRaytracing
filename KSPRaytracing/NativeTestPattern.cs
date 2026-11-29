@@ -16,6 +16,7 @@ namespace KSPRaytracing
         CommandBuffer commandBuffer;
         RenderTexture texture;
         bool registered;
+        int generation = -1; // NativePlugin.DeviceGeneration it was registered with
 
         void Start()
         {
@@ -45,6 +46,12 @@ namespace KSPRaytracing
 
                 texture = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
                 texture.Create();
+            }
+
+            if (generation != NativePlugin.DeviceGeneration)
+            {
+                registered = false; // new device
+                generation = NativePlugin.DeviceGeneration;
             }
 
             if (!registered)

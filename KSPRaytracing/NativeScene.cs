@@ -84,6 +84,7 @@ namespace KSPRaytracing
             public SceneSources.MeshSignature signature;
             public float lastUsedTime;
             public bool alphaData; // registered with its UVs, for alpha testing
+            public int edgeState = -1; // terrain: the quad's edge state it was read with (its triangles depend on it)
         }
 
         class SkinnedEntry
@@ -161,6 +162,12 @@ namespace KSPRaytracing
         {
             ReleaseScene();
             SceneRenderers.Unregister();
+        }
+
+        // Master switch off: everything goes with the native device, registered again from scratch when it's back
+        public static void Suspend()
+        {
+            ReleaseScene();
         }
 
         // A new scene: nothing from the previous one is reused (called by SceneRenderers)
@@ -466,7 +473,10 @@ namespace KSPRaytracing
 
             Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
             int materialSet = GetMaterialSet(renderer, mesh);
-            MeshEntry entry = GetMeshEntry(mesh, materialSet >= 0, ref scanRegistered);
+            // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
+            // change of vertex or index count: their edge state is part of what the registration depends on
+            PQ quad = SceneSources.GetQuad(renderer);
+            MeshEntry entry = GetMeshEntry(mesh, materialSet >= 0, ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
             if (entry == null) return;
             entry.lastUsedTime = Time.unscaledTime;
 
@@ -698,14 +708,15 @@ namespace KSPRaytracing
 
         // The registered mesh, registering it (again, with a new id, when it was rebuilt in place) if needed.
         // Null if it can't be used, or isn't on the GPU yet (retried at the next scan).
-        static MeshEntry GetMeshEntry(Mesh mesh, bool alphaData, ref int registered)
+        static MeshEntry GetMeshEntry(Mesh mesh, bool alphaData, ref int registered, int edgeState = -1)
         {
             int key = mesh.GetInstanceID();
 
             if (meshes.TryGetValue(key, out MeshEntry entry))
             {
-                // Registered again with its UVs when a renderer with alpha cut materials uses it
-                if (entry.signature.Matches(mesh) && (entry.alphaData || !alphaData))
+                // Registered again with its UVs when a renderer with alpha cut materials uses it, and when a terrain
+                // quad's triangles changed with its edge state
+                if (entry.signature.Matches(mesh) && (entry.alphaData || !alphaData) && entry.edgeState == edgeState)
                     return entry;
 
                 alphaData |= entry.alphaData;
@@ -717,6 +728,7 @@ namespace KSPRaytracing
                 return null;
 
             entry = Register(mesh, key, alphaData);
+            if (entry != null) entry.edgeState = edgeState;
             if (entry != null)
             {
                 meshes[key] = entry;

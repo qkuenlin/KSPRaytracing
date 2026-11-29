@@ -17,6 +17,9 @@ namespace KSPRaytracing
     {
         public static bool Enabled = true;
 
+        // Master switch off (debug window): nothing traced, nothing updated, the native device released
+        public static bool Suspended = false;
+
         // Replaces the screen with primary rays traced from the camera into the ray tracing world
         public static bool WorldDebugView = false;
 
@@ -102,6 +105,7 @@ namespace KSPRaytracing
 
         // Native mode: this camera's shadow view in the native plugin, and the textures it was given
         int nativeView = -1;
+        int nativeGeneration = -1; // NativePlugin.DeviceGeneration the textures were registered with
         RenderTexture nativeInput, nativeMask, nativeDebug;
 
         Light mainLight;
@@ -257,7 +261,14 @@ namespace KSPRaytracing
             RefreshShaders();
             UpdateCameraEvents();
 
-            Light light = Enabled ? FindMainLight() : null;
+            Light light = Enabled && !Suspended ? FindMainLight() : null;
+
+            // A new native device (master switch off and on again): register the textures with it again
+            if (NativeMode && nativeGeneration != NativePlugin.DeviceGeneration)
+            {
+                nativeGeneration = NativePlugin.DeviceGeneration;
+                nativeInput = nativeMask = nativeDebug = null;
+            }
 
             // Shared between cameras (near + far camera when KSP doesn't merge them): updated and built once per frame
             if (light == null || (!NativeMode && !RaytracingScene.Update(layerMask, maxDistance, targetCamera)))

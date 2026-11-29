@@ -101,6 +101,7 @@ namespace KSPRaytracing
         {
             public FieldInfo scatterQuadData;                                                     // ScatterComponent, static Dictionary<PQ, ScatterSystemQuadData>
             public FieldInfo quadQuad, quadScatters, quadRuntimePlanetNormal;                     // ScatterSystemQuadData
+            public FieldInfo quadSourceVertices, quadSourceTriangles;                             // its mesh as Parallax distributed on
             public FieldInfo dataBuffer, dataRealCount, dataScatter, dataRenderer, dataCleaned, dataPaused; // ScatterData
             public FieldInfo rendererMesh, rendererMaterial, rendererScatter;                     // ScatterRenderer
             public FieldInfo scatterName, scatterDistribution, distributionAlign;                 // Scatter, distributionParams
@@ -108,6 +109,11 @@ namespace KSPRaytracing
         }
 
         static ParallaxReflection parallax;
+
+        // Parallax before its rotation fix (1.0.5) builds each instance's orientation in world space (world up to the
+        // normal), later ones in the quad's frame: the same up, a different turn around the normal. The fix came with
+        // CollisionManager.RotationFromUp.
+        static bool parallaxWorldAligned;
         static bool parallaxChecked;
         static readonly Dictionary<object, ScatterGroup> scatterGroups = new Dictionary<object, ScatterGroup>();
         static readonly HashSet<object> scatterSeen = new HashSet<object>();
@@ -118,7 +124,7 @@ namespace KSPRaytracing
         // have no per quad data of their own: one more group per shared renderer, on the parent's buffer
         static readonly Dictionary<object, List<object>> sharedRenderers = new Dictionary<object, List<object>>();
         static readonly List<object> scatterRenderersScratch = new List<object>();
-        static bool loggedPlanetNormal;
+        static bool loggedPlanetNormal, loggedSourceMesh;
         static readonly HashSet<string> loggedScatterMaterials = new HashSet<string>();
 
         public static int ScatterGroupCount => scatterGroups.Count;
@@ -156,6 +162,8 @@ namespace KSPRaytracing
                 quadQuad = Field(quadData, "quad"),
                 quadScatters = Field(quadData, "quadScatters"),
                 quadRuntimePlanetNormal = Field(quadData, "runtimePlanetNormal"),
+                quadSourceVertices = Field(quadData, "sourceVertsBuffer"),
+                quadSourceTriangles = Field(quadData, "sourceTrianglesBuffer"),
                 dataBuffer = Field(scatterData, "outputScatterDataBuffer"),
                 dataRealCount = Field(scatterData, "realCount"),
                 dataScatter = Field(scatterData, "scatter"),
@@ -180,6 +188,9 @@ namespace KSPRaytracing
                             p.rendererMesh != null && p.rendererMaterial != null && p.scatterName != null;
 
             parallax = complete ? p : null;
+            Type collisionManager = assembly.GetType("Parallax.CollisionManager");
+            parallaxWorldAligned = collisionManager?.GetMethod("RotationFromUp", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) == null;
+            Debug.Log("[KSPRaytracing] Parallax scatter orientation built in " + (parallaxWorldAligned ? "world space (older Parallax)" : "the quad's frame"));
             Debug.Log("[KSPRaytracing] Parallax Continued " + (complete ? "found, its scatters are ray traced" : "found, but its scatter layout isn't supported"));
             return parallax;
         }
@@ -355,24 +366,38 @@ namespace KSPRaytracing
                 align = value is bool b ? b : value is int i ? i != 0 : value is float f && f != 0f;
             }
 
-            float[] vertices = null;
-            int[] triangles = null;
+            // Aligned to the terrain: the normal of the triangle each instance stands on, from the mesh Parallax distributed on
+            // (its own source buffers: its subdivision can make it finer than the quad's mesh, the instances' triangle
+            // indices refer to it), read back by the plugin with the instances
+            ComputeBuffer sourceVertices = null, sourceTriangles = null;
             if (align)
             {
-                Vector3[] quadVertices = quad.mesh.vertices;
-                vertices = new float[quadVertices.Length * 3];
-                for (int v = 0; v < quadVertices.Length; v++)
+                sourceVertices = p.quadSourceVertices?.GetValue(quadData) as ComputeBuffer;
+                sourceTriangles = p.quadSourceTriangles?.GetValue(quadData) as ComputeBuffer;
+                if (sourceVertices == null || sourceTriangles == null || !sourceVertices.IsValid() || !sourceTriangles.IsValid() ||
+                    sourceVertices.stride != 12 || sourceTriangles.stride != 4)
                 {
-                    vertices[v * 3] = quadVertices[v].x;
-                    vertices[v * 3 + 1] = quadVertices[v].y;
-                    vertices[v * 3 + 2] = quadVertices[v].z;
+                    sourceVertices = sourceTriangles = null; // planet normal instead
                 }
-                triangles = quad.mesh.triangles;
+
+                if (!loggedSourceMesh)
+                {
+                    loggedSourceMesh = true;
+                    Debug.Log($"[KSPRaytracing] Parallax aligned scatter source mesh: quad mesh {quad.mesh.vertexCount} vertices, {quad.mesh.triangles.Length} indices; " +
+                              $"Parallax's buffers {(sourceVertices != null ? $"{sourceVertices.count} vertices, {sourceTriangles.count} indices" : "unusable")}");
+                }
+            }
+
+            float[] worldRotation = null;
+            if (parallaxWorldAligned)
+            {
+                Matrix4x4 r = RotationOnly(quadToWorld);
+                worldRotation = new[] { r.m00, r.m01, r.m02, r.m10, r.m11, r.m12, r.m20, r.m21, r.m22 };
             }
 
             int id = nextMeshId++;
             NativePlugin.RegisterScatterGroup(id, buffer.GetNativeBufferPtr(), count, buffer.stride, entry.id, entry.alphaData ? materialSet : -1,
-                                              scale, localNormal, vertices, triangles, clutter ? ParallaxClutterDistance : 0f);
+                                              scale, localNormal, sourceVertices, sourceTriangles, clutter ? ParallaxClutterDistance : 0f, worldRotation);
 
             return new ScatterGroup
             {
