@@ -153,7 +153,7 @@ namespace KSPRaytracing
             {
                 info.classified = true;
                 info.classifiedMesh = mesh;
-                info.usable = IsUsableMesh(mesh, info.isSkinned) && (info.isTerrain || IsVisibleGeometry(renderer));
+                info.usable = IsUsableMesh(mesh, info.isSkinned) && (info.isTerrain || (IsVisibleGeometry(renderer) && !IsLowerLod(renderer)));
             }
 
             return info.usable;
@@ -196,6 +196,18 @@ namespace KSPRaytracing
             }
 
             return true;
+        }
+
+        // Renderers of a LODGroup's less detailed levels: Unity keeps them enabled and only skips them when drawing, so
+        // they would duplicate the most detailed level (LOD0), the only one traced
+        static bool IsLowerLod(Renderer renderer)
+        {
+            LODGroup group = renderer.GetComponentInParent<LODGroup>();
+            if (group == null) return false;
+
+            LOD[] lods = group.GetLODs();
+            if (lods.Length == 0 || lods[0].renderers == null) return false;
+            return System.Array.IndexOf(lods[0].renderers, renderer) < 0;
         }
 
         static bool IsFinite(Vector3 v) => !float.IsNaN(v.x) && !float.IsNaN(v.y) && !float.IsNaN(v.z) &&

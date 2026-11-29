@@ -31,6 +31,8 @@ namespace KSPRaytracing
 
         const int SnapshotDelayFrames = 120;      // second snapshot after a scene load, once everything spawned
         const int CitySnapshotDelayFrames = 30;
+        // Another body's surface features (the Mun's craters...) spawn when it becomes the dominant body, over a while
+        static readonly int[] BodySnapshotDelayFrames = { 30, 300 };
         const int CheckDelayFrames = 300;         // full scan check after a scene load
 
         // Keys: Vessel, InternalSpace, ShipConstruct (editor ship), Part (part held in the editor)
@@ -72,6 +74,7 @@ namespace KSPRaytracing
             public void Register()
             {
                 GameEvents.onLevelWasLoaded.Add(OnLevelWasLoaded);
+                GameEvents.onDominantBodyChange.Add(OnDominantBodyChange);
                 GameEvents.OnPQSCityLoaded.Add(OnCityChanged);
                 GameEvents.OnPQSCityUnloaded.Add(OnCityChanged);
                 GameEvents.OnKSCStructureCollapsed.Add(OnStructureChanged);
@@ -101,6 +104,7 @@ namespace KSPRaytracing
             public void Unregister()
             {
                 GameEvents.onLevelWasLoaded.Remove(OnLevelWasLoaded);
+                GameEvents.onDominantBodyChange.Remove(OnDominantBodyChange);
                 GameEvents.OnPQSCityLoaded.Remove(OnCityChanged);
                 GameEvents.OnPQSCityUnloaded.Remove(OnCityChanged);
                 GameEvents.OnKSCStructureCollapsed.Remove(OnStructureChanged);
@@ -129,6 +133,10 @@ namespace KSPRaytracing
 
             void OnLevelWasLoaded(GameScenes scene) => SceneRenderers.OnLevelWasLoaded();
             void OnCityChanged(CelestialBody body, string name) => RequestSnapshot(CitySnapshotDelayFrames);
+            void OnDominantBodyChange(GameEvents.FromToAction<CelestialBody, CelestialBody> change)
+            {
+                foreach (int delay in BodySnapshotDelayFrames) RequestSnapshot(delay);
+            }
             void OnStructureChanged(DestructibleBuilding building) => RequestSnapshot(CitySnapshotDelayFrames);
             void OnFacilityUpgraded(Upgradeables.UpgradeableFacility facility, int level) => RequestSnapshot(CitySnapshotDelayFrames);
             void OnVessel(Vessel vessel) => MarkDirty(vessel);
