@@ -42,7 +42,11 @@ namespace KSPRaytracing
             public int meshId;
             public uint mask;
             public int materialSet; // alpha cut materials of the renderer, -1 = opaque
+            public int key;         // stable across frames: renderer instance id, or ScatterKey for a scatter group
         }
+
+        // Instance keys of scatter groups, apart from Unity's instance ids
+        public static int ScatterKey(int groupId) => int.MinValue + groupId;
 
         // Keep in sync with MaterialEntry in Plugin.cpp: one per submesh of a material set
         [StructLayout(LayoutKind.Sequential)]
@@ -246,6 +250,7 @@ namespace KSPRaytracing
                     meshId = source.skinned != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
                     materialSet = source.skinned != null ? -1 : source.materialSet,
+                    key = renderer.GetInstanceID(),
                 };
                 frameSources.Add(source);
             }

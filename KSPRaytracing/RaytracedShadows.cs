@@ -339,6 +339,7 @@ namespace KSPRaytracing
 
                 SunAngularRadius = ComputeSunAngularRadius(targetCamera.transform.position);
                 NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance, SunAngularRadius * SunSizeScale, ShadowSamples);
+                NativePlugin.SetShadowCamera(nativeView, targetCamera);
                 shadowCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventShadows, (System.IntPtr)nativeView);
             }
             else

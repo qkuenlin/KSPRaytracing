@@ -417,6 +417,11 @@ namespace KSPRaytracing
 
                     DrawSoftShadowSettings();
 
+                    // Denoiser guides shown in place of the shadow mask
+                    string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit" };
+                    if (GUILayout.Button("Denoiser guides view: " + guideViews[NativePlugin.GuideDebugMode]))
+                        NativePlugin.GuideDebugMode = (NativePlugin.GuideDebugMode + 1) % guideViews.Length;
+
                     // Logs the valid renderers the event based collection misses (one full scene search)
                     if (GUILayout.Button("Check scene renderers"))
                         SceneRenderers.RequestCheck();

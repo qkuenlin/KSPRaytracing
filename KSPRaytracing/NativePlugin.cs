@@ -74,6 +74,12 @@ namespace KSPRaytracing
         delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture, IntPtr guideTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetShadowCameraFn(int view, [In] float[] projection, [In] float[] cameraPos, [In] float[] cameraToWorld, [In] float[] viewProj);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGuideDebugModeFn(int mode);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -144,6 +150,8 @@ namespace KSPRaytracing
         static SetSkinnedRefitFn setSkinnedRefit;
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
+        static SetShadowCameraFn setShadowCamera;
+        static SetGuideDebugModeFn setGuideDebugMode;
         static RegisterMeshFn registerMesh;
         static RegisterTextureFn registerTexture;
         static ReplaceMeshFn replaceMesh;
@@ -221,6 +229,8 @@ namespace KSPRaytracing
             setSkinnedRefit = GetExport<SetSkinnedRefitFn>(module, "KSPRT_SetSkinnedRefit");
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
+            setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
+            setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
             registerMesh = GetExport<RegisterMeshFn>(module, "KSPRT_RegisterMesh");
             registerTexture = GetExport<RegisterTextureFn>(module, "KSPRT_RegisterTexture");
             replaceMesh = GetExport<ReplaceMeshFn>(module, "KSPRT_ReplaceMesh");
@@ -242,7 +252,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null &&
+                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null &&
                      registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -371,6 +381,40 @@ namespace KSPRaytracing
 
             setDebugParams(view, enabled ? 1 : 0, mode, debugProjection, debugCameraPos, debugCameraToWorld,
                            lightDir.x, lightDir.y, lightDir.z, maxDistance, shadowMaxDistance);
+        }
+
+        // Camera of a shadow view for the denoiser guides, every frame
+        static readonly float[] cameraProjection = new float[4], cameraPosition = new float[4], cameraRotation = new float[9], cameraViewProj = new float[16];
+        public static void SetShadowCamera(int view, Camera camera)
+        {
+            if (!Initialized) return;
+
+            Matrix4x4 p = camera.projectionMatrix;
+            cameraProjection[0] = p.m00; cameraProjection[1] = p.m11; cameraProjection[2] = p.m02; cameraProjection[3] = p.m12;
+            Vector3 position = camera.transform.position;
+            cameraPosition[0] = position.x; cameraPosition[1] = position.y; cameraPosition[2] = position.z; cameraPosition[3] = camera.nearClipPlane;
+            Matrix4x4 c = camera.cameraToWorldMatrix;
+            for (int row = 0; row < 3; row++)
+                for (int column = 0; column < 3; column++)
+                    cameraRotation[row * 3 + column] = c[row, column];
+            Matrix4x4 vp = p * camera.worldToCameraMatrix;
+            for (int row = 0; row < 4; row++)
+                for (int column = 0; column < 4; column++)
+                    cameraViewProj[row * 4 + column] = vp[row, column];
+
+            setShadowCamera(view, cameraProjection, cameraPosition, cameraRotation, cameraViewProj);
+        }
+
+        // Denoiser guide debug view replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit
+        static int guideDebugMode;
+        public static int GuideDebugMode
+        {
+            get => guideDebugMode;
+            set
+            {
+                guideDebugMode = value;
+                if (Loaded) setGuideDebugMode(value);
+            }
         }
 
         // sunRadius: the sun's apparent angular radius (radians, 0 = hard shadows), samples: rays per pixel over its disc

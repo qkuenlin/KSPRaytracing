@@ -1,0 +1,119 @@
+// Denoiser guides for NRD SIGMA (docs/D3D12Interop.md), per pixel of a shadow view:
+//   OutViewZ           linear view depth (positive), >= 1e6 on sky
+//   OutNormalRoughness world normal from Unity's guide texture, packed with NRD_FrontEnd_PackNormalAndRoughness
+//   OutMotion          xy = pixelUvPrev - pixelUv, in the textures' own uv convention (row 0 = bottom, like Unity's)
+// Motion: a primary ray finds the instance at the pixel, the hit point goes to object space with its current transform
+// and back to the world of the previous frame with its previous transform, then through the previous view-projection.
+// Every frame stays in its own world space, so KSP's floating origin, Krakensbane, planet rotation and moving vessels
+// need no correction. Deformation (skinned meshes) is ignored.
+// DebugMode > 0 replaces the shadow mask with a view of the guides (1 motion, 2 normals, 3 depth, 4 primary ray hit).
+
+#include "AlphaTest.hlsli"
+#include "NRD.hlsli"
+
+Texture2D<float4> Input : register(t0);                 // ray origins, w = linear view depth (0 on sky)
+RaytracingAccelerationStructure Scene : register(t1);
+Texture2D<float4> Guide : register(t4);                 // world normal, w = 1 (0 on sky)
+StructuredBuffer<float4> PrevTransforms : register(t5); // 3 rows (object to previous world) per TLAS instance
+
+RWTexture2D<float> OutViewZ : register(u0);
+RWTexture2D<float4> OutNormalRoughness : register(u1);
+RWTexture2D<float4> OutMotion : register(u2);
+RWTexture2D<float> Mask : register(u3);
+
+struct Constants
+{
+    float4 projection;     // x = P[0][0], y = P[1][1], z = P[0][2], w = P[1][2]
+    float4 cameraPos;      // xyz = world position, w = near plane
+    float4 cameraToWorld0; // rows of the camera to world rotation (xyz)
+    float4 cameraToWorld1;
+    float4 cameraToWorld2;
+    row_major float4x4 prevViewProj; // previous frame's projection * world to camera (Unity's GL convention), sent row major
+    float3 lightDir;
+    uint debugMode;
+    uint width;
+    uint height;
+    uint hasPrev;          // 0: no previous frame (motion 0)
+    uint padding;
+};
+
+ConstantBuffer<Constants> g_Constants : register(b0);
+
+static const float SkyViewZ = 1e6;
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= g_Constants.width || id.y >= g_Constants.height)
+        return;
+
+    uint2 pixel = id.xy;
+    float2 uv = (float2(pixel) + 0.5) / float2(g_Constants.width, g_Constants.height);
+
+    float eyeDepth = Input[pixel].w;
+    float4 guide = Guide[pixel];
+
+    if (eyeDepth <= 0.0)
+    {
+        OutViewZ[pixel] = SkyViewZ;
+        OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(float3(0, 0, 1), 1.0, 0.0);
+        OutMotion[pixel] = 0.0;
+        if (g_Constants.debugMode != 0) Mask[pixel] = 0.0;
+        return;
+    }
+
+    // Surface point: the view ray through the pixel, at the pixel's depth (view space z = -1 per unit of depth)
+    float4 p = g_Constants.projection;
+    float2 ndc = uv * 2.0 - 1.0;
+    float3 viewDir = float3((ndc.x + p.z) / p.x, (ndc.y + p.w) / p.y, -1.0);
+    float3x3 cameraToWorld = float3x3(g_Constants.cameraToWorld0.xyz, g_Constants.cameraToWorld1.xyz, g_Constants.cameraToWorld2.xyz);
+    float3 worldDir = mul(cameraToWorld, viewDir);
+    float3 surface = g_Constants.cameraPos.xyz + worldDir * eyeDepth;
+
+    // Primary ray up to slightly past the surface: which instance is there
+    float distance = length(worldDir) * eyeDepth;
+    RayDesc ray;
+    ray.Origin = g_Constants.cameraPos.xyz;
+    ray.Direction = worldDir / length(worldDir);
+    ray.TMin = max(g_Constants.cameraPos.w, 0.01);
+    ray.TMax = distance * 1.02 + 0.1;
+
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    PROCEED_WITH_ALPHA_TEST(query)
+
+    bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    float3 prevWorld = surface; // nothing traced there: assumed static in the world
+    if (hit)
+    {
+        float3 hitPos = ray.Origin + ray.Direction * query.CommittedRayT();
+        float3 objectPos = mul(query.CommittedWorldToObject3x4(), float4(hitPos, 1.0));
+        uint instance = query.CommittedInstanceIndex();
+        float4 position = float4(objectPos, 1.0);
+        prevWorld = float3(dot(PrevTransforms[instance * 3 + 0], position),
+                           dot(PrevTransforms[instance * 3 + 1], position),
+                           dot(PrevTransforms[instance * 3 + 2], position));
+
+        // The hit can be slightly off the surface Unity drew: keep the offset, so a static point gets no motion
+        prevWorld += surface - hitPos;
+    }
+
+    float2 motion = 0.0;
+    if (g_Constants.hasPrev != 0)
+    {
+        float4 prevClip = mul(g_Constants.prevViewProj, float4(prevWorld, 1.0));
+        if (prevClip.w > 1e-6)
+            motion = (prevClip.xy / prevClip.w * 0.5 + 0.5) - uv;
+    }
+
+    float3 normal = guide.w > 0.0 ? normalize(guide.xyz) : -ray.Direction;
+
+    OutViewZ[pixel] = eyeDepth;
+    OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, 1.0, 0.0);
+    OutMotion[pixel] = float4(motion, 0.0, 0.0);
+
+    if (g_Constants.debugMode == 1) Mask[pixel] = saturate(length(motion * float2(g_Constants.width, g_Constants.height)) / 32.0);
+    else if (g_Constants.debugMode == 2) Mask[pixel] = dot(normal, g_Constants.lightDir) * 0.5 + 0.5;
+    else if (g_Constants.debugMode == 3) Mask[pixel] = frac(eyeDepth / 20.0);
+    else if (g_Constants.debugMode == 4) Mask[pixel] = hit ? 1.0 : 0.0;
+}
