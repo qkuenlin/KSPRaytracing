@@ -31,6 +31,8 @@ namespace KSPRaytracing
 
         // D3D11 native plugin: skinned BLASes refit every frame (false: fully rebuilt every frame, slower)
         [Persistent] public bool nativeSkinnedRefit = true;
+        [Persistent] public float sunSizeScale = 1f;
+        [Persistent] public int shadowSamples = 4;
 
         // D3D11 native plugin: Parallax Continued scatter instances smaller than this (meters) are left out (grass)
         [Persistent] public float parallaxMinScatterSize = 1f;

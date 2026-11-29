@@ -111,10 +111,18 @@ namespace KSPRaytracing
             }
         }
 
+        // GetCommandBuffers returns new managed wrappers of the native buffers, never our own instance: buffers are told
+        // apart by name. (Comparing references re-added our buffer once more every frame: thousands of full screen blits.)
+        static bool IsOurs(CommandBuffer cb) => cb != null && cb.name == buffer.name;
+
         static void EnsureFirst()
         {
             CommandBuffer[] buffers = light.GetCommandBuffers(MaskEvent);
-            if (buffers.Length > 0 && buffers[0] == buffer) return;
+
+            int ours = 0;
+            foreach (var cb in buffers)
+                if (IsOurs(cb)) ours++;
+            if (ours == 1 && IsOurs(buffers[0])) return;
 
             foreach (var cb in buffers)
                 light.RemoveCommandBuffer(MaskEvent, cb);
@@ -122,7 +130,7 @@ namespace KSPRaytracing
             light.AddCommandBuffer(MaskEvent, buffer);
 
             foreach (var cb in buffers)
-                if (cb != buffer) light.AddCommandBuffer(MaskEvent, cb);
+                if (!IsOurs(cb)) light.AddCommandBuffer(MaskEvent, cb);
         }
     }
 }

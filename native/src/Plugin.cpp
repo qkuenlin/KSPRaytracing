@@ -124,13 +124,17 @@ namespace
     // ----------------------------------------------------------------------------------------------------------------
     // Shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
 
+    // Keep in sync with ShadowRays.hlsl
     struct ShadowConstants
     {
         float lightDir[3];
         float maxDistance;
         uint32_t width;
         uint32_t height;
-        uint32_t padding[2];
+        float cosSunRadius; // 1 = hard shadows
+        uint32_t samples;
+        uint32_t frame;
+        uint32_t padding[3];
     };
 
     struct ShadowView
@@ -148,6 +152,8 @@ namespace
         bool pending = false;
         float lightDir[3] = { 0, 1, 0 };
         float maxDistance = 10000.0f;
+        float sunRadius = 0.0f; // apparent angular radius, radians
+        int samples = 1;
     };
 
     // World debug view, per shadow view: primary rays from the camera into the scene, written to Unity's ARGBFloat
@@ -1124,6 +1130,10 @@ namespace
             }
             memcpy(constants.lightDir, request.lightDir, sizeof(constants.lightDir));
             constants.maxDistance = request.maxDistance;
+            constants.cosSunRadius = request.sunRadius > 0.0f ? std::cos(std::min(request.sunRadius, 0.5f)) : 1.0f;
+            constants.samples = static_cast<uint32_t>(std::clamp(request.samples, 1, 64));
+            static uint32_t frame = 0;
+            constants.frame = frame++;
         }
 
         ShadowView& view = g_shadowViews[index];
@@ -3104,8 +3114,9 @@ KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTe
     request.pending = true;
 }
 
-// Per view shadow parameters: direction towards the light (world space, normalized) and maximum ray length
-KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, float lightZ, float maxDistance)
+// Per view shadow parameters: direction towards the light (world space, normalized), maximum ray length, the sun's
+// apparent angular radius (radians, 0 = hard shadows) and the rays per pixel spread over its disc
+KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples)
 {
     if (view < 0 || view >= MaxShadowViews) return;
 
@@ -3115,6 +3126,8 @@ KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, fl
     request.lightDir[1] = lightY;
     request.lightDir[2] = lightZ;
     request.maxDistance = maxDistance;
+    request.sunRadius = sunRadius;
+    request.samples = samples;
 }
 
 // World debug view of a shadow view: Unity's output texture (ARGBFloat RenderTexture, GetNativeTexturePtr), adopted

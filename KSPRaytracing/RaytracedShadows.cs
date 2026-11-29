@@ -46,6 +46,13 @@ namespace KSPRaytracing
         }
 
         // Pick tool (native mode, world debug view): identifies the object at the screen center
+        // Soft shadows (native mode): rays spread over the sun's disc, its apparent size times SunSizeScale (0 = hard)
+        public static float SunSizeScale = 1f;
+        public static int ShadowSamples = 4;
+
+        // The sun's apparent angular radius seen from the camera (radians), 0 when unknown
+        public static float SunAngularRadius { get; private set; }
+
         public static bool PickRequested;
         public static bool PickShadowRequested; // the object casting the sun shadow at the center instead
         public static string LastPick = "";
@@ -219,6 +226,17 @@ namespace KSPRaytracing
             }
         }
 
+        // asin(radius / distance) of the star, in world space (CelestialBody.position is relative to the floating origin)
+        static float ComputeSunAngularRadius(Vector3 cameraPosition)
+        {
+            CelestialBody sun = Planetarium.fetch != null ? Planetarium.fetch.Sun : null;
+            if (sun == null) return 0f;
+
+            double distance = (sun.position - (Vector3d)cameraPosition).magnitude;
+            if (distance <= sun.Radius) return 0f;
+            return (float)System.Math.Asin(sun.Radius / distance);
+        }
+
         Light FindMainLight()
         {
             if (mainLight != null && mainLight.isActiveAndEnabled && Time.frameCount - lastLightSearchFrame < 60)
@@ -313,7 +331,8 @@ namespace KSPRaytracing
                     nativeMask = shadowMask;
                 }
 
-                NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance);
+                SunAngularRadius = ComputeSunAngularRadius(targetCamera.transform.position);
+                NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance, SunAngularRadius * SunSizeScale, ShadowSamples);
                 shadowCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventShadows, (System.IntPtr)nativeView);
             }
             else

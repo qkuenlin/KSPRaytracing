@@ -60,6 +60,8 @@ namespace KSPRaytracing
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
                 {
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
+                    RaytracedShadows.SunSizeScale = settings.sunSizeScale;
+                    RaytracedShadows.ShadowSamples = settings.shadowSamples;
                     NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
                     NativeScene.ParallaxMinScatterRange = settings.parallaxMinScatterRange;
                     NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
@@ -195,7 +197,7 @@ namespace KSPRaytracing
             if (!RaytracedShadows.Suspended)
             {
                 RaytracedShadows.Suspended = true;
-                ShadowMaskInjector.Deactivate();
+                ShadowMaskInjector.Release(); // off the sun light entirely, attached again when back on
                 if (NativePlugin.Loaded)
                 {
                     NativeScene.Suspend();
@@ -214,7 +216,31 @@ namespace KSPRaytracing
                     NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
                 }
                 RaytracedShadows.Suspended = false;
+
+                // A scene loaded while off has no ray traced cameras yet (they need the device)
+                if (NativePlugin.Initialized)
+                    OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
                 Debug.Log("[KSPRaytracing] Ray tracing enabled");
+            }
+        }
+
+        // Soft shadows, live; "Save" writes them to KSPRaytracing.cfg
+        void DrawSoftShadowSettings()
+        {
+            GUILayout.Label($"Soft shadows (sun radius {RaytracedShadows.SunAngularRadius * Mathf.Rad2Deg:F2}°)");
+            RaytracedShadows.SunSizeScale = Stepper("Sun size", RaytracedShadows.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
+            RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
+
+            if (GUILayout.Button("Save soft shadow settings"))
+            {
+                settings.sunSizeScale = RaytracedShadows.SunSizeScale;
+                settings.shadowSamples = RaytracedShadows.ShadowSamples;
+                var culture = System.Globalization.CultureInfo.InvariantCulture;
+                settings.Save(new System.Collections.Generic.Dictionary<string, string>
+                {
+                    ["sunSizeScale"] = settings.sunSizeScale.ToString(culture),
+                    ["shadowSamples"] = settings.shadowSamples.ToString(culture),
+                });
             }
         }
 
@@ -265,6 +291,10 @@ namespace KSPRaytracing
         void OnSceneLoadedNative(Scene scene, LoadSceneMode mode)
         {
             Debug.Log("[KSPRaytracing] Cameras: " + string.Join(", ", Camera.allCameras.Select(c => $"{c.name} (depth {c.depth})")));
+
+            // Master switch off (no native device): the cameras are set up when it's switched on again
+            if (!NativePlugin.Initialized)
+                return;
 
             bool added = false;
             foreach (string name in new[] { "Camera 00", "Main Camera" })
@@ -361,7 +391,9 @@ namespace KSPRaytracing
 
             if (!RaytracedShadows.IsSupported())
             {
-                if (!NativePlugin.Loaded)
+                if (!settings.useRaytracedShadows)
+                    GUILayout.Label("Ray traced shadows disabled\n(useRaytracedShadows = false in KSPRaytracing.cfg)");
+                else if (!NativePlugin.Loaded)
                     GUILayout.Label("Ray tracing not supported\n(needs -force-d3d12 and a DXR GPU)");
             }
             else
@@ -382,6 +414,8 @@ namespace KSPRaytracing
 
                     if (NativeScene.IncludeSkinned && GUILayout.Button(NativePlugin.SkinnedRefit ? "Skinned BLAS: refit" : "Skinned BLAS: rebuild"))
                         NativePlugin.SkinnedRefit = !NativePlugin.SkinnedRefit;
+
+                    DrawSoftShadowSettings();
 
                     // Logs the valid renderers the event based collection misses (one full scene search)
                     if (GUILayout.Button("Check scene renderers"))

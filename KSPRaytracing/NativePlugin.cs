@@ -74,7 +74,7 @@ namespace KSPRaytracing
         delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance);
+        delegate void SetShadowParamsFn(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMeshFn(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
@@ -372,9 +372,10 @@ namespace KSPRaytracing
                            lightDir.x, lightDir.y, lightDir.z, maxDistance, shadowMaxDistance);
         }
 
-        public static void SetShadowParams(int view, Vector3 lightDir, float maxDistance)
+        // sunRadius: the sun's apparent angular radius (radians, 0 = hard shadows), samples: rays per pixel over its disc
+        public static void SetShadowParams(int view, Vector3 lightDir, float maxDistance, float sunRadius, int samples)
         {
-            if (Initialized) setShadowParams(view, lightDir.x, lightDir.y, lightDir.z, maxDistance);
+            if (Initialized) setShadowParams(view, lightDir.x, lightDir.y, lightDir.z, maxDistance, sunRadius, samples);
         }
 
         // Scene (see NativeScene): Unity's GPU buffers of a mesh and its layout, read back by the plugin into a BLAS
