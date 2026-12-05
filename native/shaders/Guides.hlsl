@@ -1,11 +1,14 @@
 // Denoiser guides for NRD SIGMA (docs/D3D12Interop.md), per pixel of a shadow view:
 //   OutViewZ           linear view depth (positive), >= 1e6 on sky
 //   OutNormalRoughness world normal from Unity's guide texture, packed with NRD_FrontEnd_PackNormalAndRoughness
-//   OutMotion          xy = pixelUvPrev - pixelUv, in the textures' own uv convention (row 0 = bottom, like Unity's)
+//   OutMotion          xy = pixelUvPrev - pixelUv, in the textures' own uv convention (row 0 = bottom, like Unity's),
+//                      z = viewZPrev - viewZ: NRD would otherwise take the surface as static in the world, wrong for
+//                      everything moving with the vessel (the IVA at a few meters per frame: no history at all)
 // Motion: a primary ray finds the instance at the pixel, the hit point goes to object space with its current transform
 // and back to the world of the previous frame with its previous transform, then through the previous view-projection.
 // Every frame stays in its own world space, so KSP's floating origin, Krakensbane, planet rotation and moving vessels
-// need no correction. Deformation (skinned meshes) is ignored.
+// need no correction. Skinned meshes (kerbals) add their deformation: the motion of the hit triangle's corners since the
+// previous pose (GeometryData.hlsli), in object space before the previous transform.
 // DebugMode > 0 replaces the shadow mask with a view of the guides (1 motion, 2 normals, 3 depth, 4 primary ray hit).
 
 #include "AlphaTest.hlsli"
@@ -91,6 +94,19 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 hitPos = ray.Origin + ray.Direction * query.CommittedRayT();
         float3 objectPos = mul(query.CommittedWorldToObject3x4(), float4(hitPos, 1.0));
         uint instance = query.CommittedInstanceIndex();
+
+        GeometryInfo g = Geometries[query.CommittedInstanceContributionToHitGroupIndex() + query.CommittedGeometryIndex()];
+        if (g.dataStart != NoSlot && ((g.dataLayout >> 8) & VertexHasMotion))
+        {
+            TriangleData t = LocateTriangle(g.dataStart, g.dataLayout, query.CommittedPrimitiveIndex());
+            float2 b = query.CommittedTriangleBarycentrics();
+            float3 m0 = float3(UnpackHalf2(VertexData[t.motion]), f16tof32(VertexData[t.motion + 1]));
+            float3 m1 = float3(UnpackHalf2(VertexData[t.motion + 2]), f16tof32(VertexData[t.motion + 3]));
+            float3 m2 = float3(UnpackHalf2(VertexData[t.motion + 4]), f16tof32(VertexData[t.motion + 5]));
+            float3 deformation = m0 * (1.0 - b.x - b.y) + m1 * b.x + m2 * b.y;
+            if (all(isfinite(deformation))) objectPos += deformation;
+        }
+
         float4 position = float4(objectPos, 1.0);
         prevWorld = float3(dot(PrevTransforms[instance * 3 + 0], position),
                            dot(PrevTransforms[instance * 3 + 1], position),
@@ -100,21 +116,22 @@ void main(uint3 id : SV_DispatchThreadID)
         prevWorld += surface - hitPos;
     }
 
-    float2 motion = 0.0;
+    float3 motion = 0.0;
     if (g_Constants.hasPrev != 0)
     {
+        // Unity's GL projection: w = the view depth
         float4 prevClip = mul(g_Constants.prevViewProj, float4(prevWorld, 1.0));
         if (prevClip.w > 1e-6)
-            motion = (prevClip.xy / prevClip.w * 0.5 + 0.5) - uv;
+            motion = float3((prevClip.xy / prevClip.w * 0.5 + 0.5) - uv, prevClip.w - eyeDepth);
     }
 
     float3 normal = guide.w > 0.0 ? normalize(guide.xyz) : -ray.Direction;
 
     OutViewZ[pixel] = eyeDepth;
     OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, 1.0, 0.0);
-    OutMotion[pixel] = float4(motion, 0.0, 0.0);
+    OutMotion[pixel] = float4(motion, 0.0);
 
-    if (g_Constants.debugMode == 1) Mask[pixel] = saturate(length(motion * float2(g_Constants.width, g_Constants.height)) / 32.0);
+    if (g_Constants.debugMode == 1) Mask[pixel] = saturate(length(motion.xy * float2(g_Constants.width, g_Constants.height)) / 32.0);
     else if (g_Constants.debugMode == 2) Mask[pixel] = dot(normal, g_Constants.lightDir) * 0.5 + 0.5;
     else if (g_Constants.debugMode == 3) Mask[pixel] = frac(eyeDepth / 20.0);
     else if (g_Constants.debugMode == 4) Mask[pixel] = hit ? 1.0 : 0.0;

@@ -19,6 +19,8 @@ namespace KSPRaytracing
     {
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
+        // Test: the oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
+        public static bool IncludeWater = false;
 
         // Stats for the debug window: CPU cost of the per-frame update (instances, poses) and of the last full scan
         public static double LastUpdateMs { get; private set; }
@@ -43,7 +45,29 @@ namespace KSPRaytracing
             public uint mask;
             public int materialSet; // alpha cut materials of the renderer, -1 = opaque
             public int key;         // stable across frames: renderer instance id, or ScatterKey for a scatter group
-            public Color emissive;  // RTGI: the emitted color of its MaterialInstanceEmissive submeshes (EmissiveDriver), rgb
+            public Color emissive;  // RTGI: the emitted color of its MaterialInstanceEmissive submeshes (EmissiveDriver), rgb;
+                                    // a: minus its owner (OwnerIdOf), >= 0 for none
+        }
+
+        // The owner of a renderer or light: in an IVA its prop (none outside a prop: the whole interior would lose the
+        // light's shadows), else its part. Shadow rays towards a light skip its owner's instances (a lamp sits inside its
+        // part's mesh). Small numbers from 1 (exact in a float), 0: none.
+        static readonly Dictionary<int, int> ownerIds = new Dictionary<int, int>();
+
+        public static int OwnerIdOf(Component component)
+        {
+            if (component == null) return 0;
+            Component owner = component.GetComponentInParent<InternalProp>();
+            if (owner == null && component.GetComponentInParent<InternalModel>() != null) return 0;
+            if (owner == null) owner = component.GetComponentInParent<Part>();
+            if (owner == null) return 0;
+            int key = owner.GetInstanceID();
+            if (!ownerIds.TryGetValue(key, out int id))
+            {
+                id = ownerIds.Count + 1;
+                ownerIds[key] = id;
+            }
+            return id;
         }
 
         // Instance keys of scatter groups, apart from Unity's instance ids
@@ -281,6 +305,7 @@ namespace KSPRaytracing
             public uint mask;
             public int materialSet = -1;
             public EmissiveSetup emissive; // RTGI: what drives its emitted color (with a material set)
+            public int ownerId = -1;       // OwnerIdOf, -1: not looked up yet
             public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
             public bool staticBatch; // a static batch's combined mesh (renderer: one of its members), vertices in world space
             public InternalModel internalModel; // IVA: the interior the renderer belongs to (placed with its part)
@@ -322,7 +347,7 @@ namespace KSPRaytracing
         // Scenery and props (closed meshes: buildings, crates, vehicles) are one sided too, like static batches; parts,
         // kerbals, skinned meshes and IVA stay two sided (thin parts such as solar panels shadow from behind as well)
         static uint OneSided(uint mask) =>
-            (mask & (RaytracingScene.MaskScenery | RaytracingScene.MaskOther)) != 0 ? mask | OneSidedFlag : mask;
+            (mask & (RaytracingScene.MaskScenery | RaytracingScene.MaskOther | RaytracingScene.MaskWater)) != 0 ? mask | OneSidedFlag : mask;
         static readonly List<Renderer> scanRemove = new List<Renderer>();
         static readonly List<int> meshRemove = new List<int>();
 
@@ -443,6 +468,10 @@ namespace KSPRaytracing
 
                 if (source.skinned != null)
                     SendPose(source);
+                if (source.ownerId < 0)
+                    source.ownerId = OwnerIdOf(renderer);
+                Color emissive = source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white;
+                emissive.a = -source.ownerId;
 
                 if (count == instances.Length)
                     Array.Resize(ref instances, count * 2);
@@ -454,9 +483,9 @@ namespace KSPRaytracing
                     m20 = m.m20, m21 = m.m21, m22 = m.m22, m23 = m.m23,
                     meshId = source.skinned != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
-                    materialSet = source.skinned != null ? -1 : source.materialSet,
+                    materialSet = source.materialSet,
                     key = renderer.GetInstanceID(),
-                    emissive = source.skinned == null && source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white,
+                    emissive = emissive,
                 };
                 frameSources.Add(source);
             }
@@ -924,8 +953,26 @@ namespace KSPRaytracing
             SceneSources.PruneSourceInfos();
         }
 
+        static readonly HashSet<int> loggedLightmaps = new HashSet<int>();
+
+        // RTGI diagnostics: renderers lit by Unity's baked lightmaps (their light isn't in the ray tracing world)
+        static void LogLightmap(MeshRenderer renderer)
+        {
+            int index = renderer.lightmapIndex;
+            if (index < 0 || index >= 0xFFFE || loggedLightmaps.Count > 50 || !loggedLightmaps.Add(renderer.GetInstanceID())) return;
+
+            LightmapData[] maps = LightmapSettings.lightmaps;
+            Texture2D map = maps != null && index < maps.Length ? maps[index].lightmapColor : null;
+            Material material = renderer.sharedMaterial;
+            Debug.Log($"[KSPRaytracing] RTGI: {renderer.name} (shader {(material != null && material.shader != null ? material.shader.name : "none")}) " +
+                      $"uses baked lightmap {index} of {(maps != null ? maps.Length : 0)}, scale offset {renderer.lightmapScaleOffset}, " +
+                      (map != null ? $"{map.name} {map.width}x{map.height} {map.format}" : "no texture") +
+                      $", static batch {renderer.isPartOfStaticBatch}, lightmaps mode {LightmapSettings.lightmapsMode}");
+        }
+
         static void ProcessRenderer(MeshRenderer renderer, int layerMask, float terrainDistance)
         {
+            if (renderer != null) LogLightmap(renderer);
             if (renderer != null && renderer.isPartOfStaticBatch)
             {
                 // No size filter: the batch's submeshes would change with the camera distance (registered again)
@@ -1175,6 +1222,14 @@ namespace KSPRaytracing
         static bool SetSpecialMaterial(Material material, MaterialSetEntry set, ref MaterialEntry entry)
         {
             string shader = material.shader != null ? material.shader.name : "";
+            if (shader.StartsWith("Terrain/PQS/") && shader.Contains("Ocean"))
+            {
+                // Water (IncludeWater): deep blue-green, Fresnel-ish dielectric specular, smooth
+                entry.flags = 0;
+                entry.color = WaterColor;
+                entry.specular = new Color(0.02f, 0.02f, 0.02f, 0.92f);
+                return true;
+            }
             if (shader.StartsWith("Terrain/PQS/"))
             {
                 entry.flags = MaterialVertexColor;
@@ -1197,6 +1252,8 @@ namespace KSPRaytracing
             }
             return false;
         }
+
+        public static Color WaterColor = new Color(0.02f, 0.06f, 0.08f, 1f);
 
         static readonly HashSet<Shader> loggedSurfaceShaders = new HashSet<Shader>();
 
@@ -1387,6 +1444,13 @@ namespace KSPRaytracing
             }
 
             source.bones = bones;
+
+            // Its materials (albedo, emission) for the vertex data the plugin skins with it
+            EmissiveSetup emissive = EmissiveSetupOf(renderer, renderer.sharedMaterials);
+            currentEmissive = emissive;
+            try { source.materialSet = GetMaterialSet(renderer, renderer.sharedMesh); }
+            finally { currentEmissive = default; }
+            source.emissive = source.materialSet >= 0 ? emissive : default;
             scanKeep.Add(renderer);
         }
 
@@ -1435,10 +1499,52 @@ namespace KSPRaytracing
             }
 
             var indices = new List<int>();
+            var submeshIndexCounts = new int[mesh.subMeshCount];
             for (int i = 0; i < mesh.subMeshCount; i++)
             {
                 mesh.GetIndices(indexScratch, i, true);
                 indices.AddRange(indexScratch);
+                submeshIndexCounts[i] = indexScratch.Count;
+            }
+
+            // Vertex data (world debug view, RTGI hits): normals (skinned by the plugin), UVs and colors, as the other
+            // meshes' (KSPRT_RegisterMesh's attributes)
+            float[] normals = null, uv0 = null, uv1 = null, colors = null;
+            Vector3[] meshNormals = mesh.normals;
+            if (meshNormals.Length == vertices.Length)
+            {
+                normals = new float[vertices.Length * 3];
+                for (int v = 0; v < meshNormals.Length; v++)
+                {
+                    normals[v * 3] = meshNormals[v].x;
+                    normals[v * 3 + 1] = meshNormals[v].y;
+                    normals[v * 3 + 2] = meshNormals[v].z;
+                }
+            }
+            var uvs = new List<Vector2>();
+            for (int channel = 0; channel < 2; channel++)
+            {
+                mesh.GetUVs(channel, uvs);
+                if (uvs.Count != vertices.Length) continue;
+                var packed = new float[vertices.Length * 2];
+                for (int v = 0; v < uvs.Count; v++)
+                {
+                    packed[v * 2] = uvs[v].x;
+                    packed[v * 2 + 1] = uvs[v].y;
+                }
+                if (channel == 0) uv0 = packed; else uv1 = packed;
+            }
+            Color[] meshColors = mesh.colors;
+            if (meshColors.Length == vertices.Length)
+            {
+                colors = new float[vertices.Length * 4];
+                for (int v = 0; v < meshColors.Length; v++)
+                {
+                    colors[v * 4] = meshColors[v].r;
+                    colors[v * 4 + 1] = meshColors[v].g;
+                    colors[v * 4 + 2] = meshColors[v].b;
+                    colors[v * 4 + 3] = meshColors[v].a;
+                }
             }
 
             entry = new SkinnedEntry
@@ -1449,7 +1555,8 @@ namespace KSPRaytracing
                 bindposes = bindposes,
             };
 
-            NativePlugin.RegisterSkinnedMesh(entry.id, positions, boneIndices, boneWeights, vertices.Length, indices.ToArray());
+            NativePlugin.RegisterSkinnedMesh(entry.id, positions, boneIndices, boneWeights, vertices.Length, indices.ToArray(),
+                                             submeshIndexCounts, normals, uv0, uv1, colors);
             skinnedMeshes[key] = entry;
             registered++;
             return entry;

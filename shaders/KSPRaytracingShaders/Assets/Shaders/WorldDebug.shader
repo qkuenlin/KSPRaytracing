@@ -7,7 +7,7 @@
 //   7 SunShadow    ray traced sun visibility at the hit point
 //   8 Categories   instance mask category (RaytracingScene.Mask*), lightly shaded
 //   9 InstanceIds  8-bit instance hash, one color per id, lightly shaded
-// Sky / misses are dark blue in every mode.
+// Sky / misses show the GI environment (the selected GI sky, RaytracedShadows.GISky) in native mode, dark blue otherwise.
 Shader "KSPRaytracing/WorldDebug"
 {
     SubShader
@@ -30,6 +30,8 @@ Shader "KSPRaytracing/WorldDebug"
             float4 _RTDebugCameraPos;
             float4 _RTShadowLightDir;
             int _RTDebugMode;
+            sampler2D _RTGIEnvironment;          // lat-long, see GIDebug.shader pass 1
+            float _RTDebugHasEnvironment;
 
             float3 RayDir(int2 p)
             {
@@ -63,6 +65,7 @@ Shader "KSPRaytracing/WorldDebug"
                 if (mask & 16u) return float3(0.25, 0.45, 1.00);  // scenery: blue
                 if (mask & 32u) return float3(1.00, 0.95, 0.20);  // other: yellow
                 if (mask & 64u) return float3(0.10, 0.90, 0.95);  // skinned (kerbals, hoses, flags): cyan
+                if (mask & 128u) return float3(0.05, 0.10, 0.45); // water: navy
                 return float3(1.0, 0.0, 0.0);                     // no bit recovered: red
             }
 
@@ -79,7 +82,13 @@ Shader "KSPRaytracing/WorldDebug"
 
                 float3 center; float4 data;
                 if (!Fetch(p, center, data))
-                    return float4(0.02, 0.03, 0.08, 1.0);
+                {
+                    if (_RTDebugHasEnvironment <= 0.0)
+                        return float4(0.02, 0.03, 0.08, 1.0);
+                    float3 dir = RayDir(p);
+                    float2 envUv = float2(atan2(dir.x, dir.z) / (2.0 * UNITY_PI) + 0.5, asin(clamp(dir.y, -1.0, 1.0)) / UNITY_PI + 0.5);
+                    return float4(tex2Dlod(_RTGIEnvironment, float4(envUv, 0.0, 0.0)).rgb, 1.0);
+                }
 
                 if (_RTDebugMode <= 5)
                 {

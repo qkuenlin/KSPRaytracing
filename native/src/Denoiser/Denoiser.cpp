@@ -1,4 +1,4 @@
-// See Denoiser.h
+// See Denoiser.h. SIGMA (shadows) and ReLAX (diffuse GI) each have their own NRD integration per view.
 
 #include "Denoiser.h"
 
@@ -16,14 +16,17 @@
 namespace
 {
     constexpr nrd::Identifier SigmaIdentifier = 0;
+    constexpr nrd::Identifier RelaxIdentifier = 1;
     constexpr int MaxViews = 8;
 
     struct ViewInstance
     {
         std::unique_ptr<nrd::Integration> integration;
         uint16_t width = 0, height = 0;
+        int kind = 0; // ReLAX: Denoiser::GIMode
     };
-    ViewInstance g_views[MaxViews];
+    ViewInstance g_views[MaxViews];   // SIGMA
+    ViewInstance g_giViews[MaxViews]; // ReLAX
 
     const char* ResultName(nrd::Result result)
     {
@@ -38,18 +41,17 @@ namespace
         }
     }
 
-    bool CreateInstance(ViewInstance& instance, ID3D12Device* device, ID3D12CommandQueue* queue, uint16_t width, uint16_t height, std::string& error)
+    bool CreateInstance(ViewInstance& instance, ID3D12Device* device, ID3D12CommandQueue* queue, uint16_t width, uint16_t height,
+                        const nrd::DenoiserDesc& denoiser, const char* name, std::string& error)
     {
         instance = ViewInstance();
 
-        const nrd::DenoiserDesc denoisers[] = { { SigmaIdentifier, nrd::Denoiser::SIGMA_SHADOW } };
-
         nrd::InstanceCreationDesc instanceDesc = {};
-        instanceDesc.denoisers = denoisers;
+        instanceDesc.denoisers = &denoiser;
         instanceDesc.denoisersNum = 1;
 
         nrd::IntegrationCreationDesc integrationDesc = {};
-        strncpy_s(integrationDesc.name, "KSPRaytracing SIGMA", _TRUNCATE);
+        strncpy_s(integrationDesc.name, name, _TRUNCATE);
         integrationDesc.resourceWidth = width;
         integrationDesc.resourceHeight = height;
         integrationDesc.queuedFrameNum = 3;
@@ -90,6 +92,25 @@ namespace
         entry.state = { nri::AccessBits::SHADER_RESOURCE_STORAGE, nri::Layout::SHADER_RESOURCE_STORAGE, nri::StageBits::COMPUTE_SHADER };
         snapshot.SetResource(type, entry);
     }
+
+    template <typename F>
+    nrd::CommonSettings CommonSettingsOf(const F& frame, bool created)
+    {
+        nrd::CommonSettings common = {};
+        memcpy(common.viewToClipMatrix, frame.viewToClip, sizeof(common.viewToClipMatrix));
+        memcpy(common.viewToClipMatrixPrev, frame.viewToClipPrev, sizeof(common.viewToClipMatrixPrev));
+        memcpy(common.worldToViewMatrix, frame.worldToView, sizeof(common.worldToViewMatrix));
+        memcpy(common.worldToViewMatrixPrev, frame.worldToViewPrev, sizeof(common.worldToViewMatrixPrev));
+        common.motionVectorScale[0] = 1.0f;
+        common.motionVectorScale[1] = 1.0f;
+        common.motionVectorScale[2] = 1.0f; // z: the view depth change (Guides.hlsl)
+        common.resourceSize[0] = common.resourceSizePrev[0] = common.rectSize[0] = common.rectSizePrev[0] = frame.width;
+        common.resourceSize[1] = common.resourceSizePrev[1] = common.rectSize[1] = common.rectSizePrev[1] = frame.height;
+        common.frameIndex = frame.frameIndex;
+        common.disocclusionThreshold = frame.disocclusionThreshold;
+        common.accumulationMode = frame.restart || created ? nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
+        return common;
+    }
 }
 
 std::string Denoiser::LibraryInfo()
@@ -115,8 +136,10 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
     bool created = false;
     if (!instance.integration || instance.width != frame.width || instance.height != frame.height)
     {
-        Destroy(view);
-        if (!CreateInstance(instance, device, queue, frame.width, frame.height, error))
+        if (instance.integration) instance.integration->Destroy(); // SIGMA only, ReLAX keeps its history
+        instance = ViewInstance();
+        if (!CreateInstance(instance, device, queue, frame.width, frame.height, { SigmaIdentifier, nrd::Denoiser::SIGMA_SHADOW },
+                            "KSPRaytracing SIGMA", error))
             return false;
         created = true;
     }
@@ -124,20 +147,8 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
     nrd::Integration& integration = *instance.integration;
     integration.NewFrame();
 
-    nrd::CommonSettings common = {};
-    memcpy(common.viewToClipMatrix, frame.viewToClip, sizeof(common.viewToClipMatrix));
-    memcpy(common.viewToClipMatrixPrev, frame.viewToClipPrev, sizeof(common.viewToClipMatrixPrev));
-    memcpy(common.worldToViewMatrix, frame.worldToView, sizeof(common.worldToViewMatrix));
-    memcpy(common.worldToViewMatrixPrev, frame.worldToViewPrev, sizeof(common.worldToViewMatrixPrev));
-    common.motionVectorScale[0] = 1.0f;
-    common.motionVectorScale[1] = 1.0f;
-    common.motionVectorScale[2] = 0.0f;
-    common.resourceSize[0] = common.resourceSizePrev[0] = common.rectSize[0] = common.rectSizePrev[0] = frame.width;
-    common.resourceSize[1] = common.resourceSizePrev[1] = common.rectSize[1] = common.rectSizePrev[1] = frame.height;
-    common.frameIndex = frame.frameIndex;
-    common.disocclusionThreshold = frame.disocclusionThreshold;
+    nrd::CommonSettings common = CommonSettingsOf(frame, created);
     common.splitScreen = frame.splitScreen;
-    common.accumulationMode = frame.restart || created ? nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
 
     nrd::Result result = integration.SetCommonSettings(common);
     if (result != nrd::Result::SUCCESS)
@@ -171,6 +182,77 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
     return true;
 }
 
+bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
+                         const GIFrame& frame, std::string& error)
+{
+    const bool sh = frame.mode == GIRelaxSh;
+    if (view < 0 || view >= MaxViews || !frame.viewZ || !frame.normalRoughness || !frame.motion || !frame.in0 || !frame.out0 ||
+        (sh && (!frame.in1 || !frame.out1)))
+    {
+        error = "invalid GI denoiser inputs";
+        return false;
+    }
+
+    ViewInstance& instance = g_giViews[view];
+    bool created = false;
+    if (!instance.integration || instance.width != frame.width || instance.height != frame.height || instance.kind != frame.mode)
+    {
+        if (instance.integration) instance.integration->Destroy();
+        instance = ViewInstance();
+        const nrd::DenoiserDesc denoiser = { RelaxIdentifier, sh ? nrd::Denoiser::RELAX_DIFFUSE_SH : nrd::Denoiser::RELAX_DIFFUSE };
+        if (!CreateInstance(instance, device, queue, frame.width, frame.height, denoiser, sh ? "KSPRaytracing ReLAX SH" : "KSPRaytracing ReLAX", error))
+            return false;
+        instance.kind = frame.mode;
+        created = true;
+    }
+
+    nrd::Integration& integration = *instance.integration;
+    integration.NewFrame();
+
+    nrd::CommonSettings common = CommonSettingsOf(frame, created);
+    nrd::Result result = integration.SetCommonSettings(common);
+    if (result != nrd::Result::SUCCESS)
+    {
+        error = std::string("NRD common settings: ") + ResultName(result);
+        return false;
+    }
+
+    nrd::RelaxSettings relax = {};
+    relax.diffuseMaxAccumulatedFrameNum = std::min(frame.maxAccumulatedFrameNum, nrd::RELAX_MAX_HISTORY_FRAME_NUM);
+    relax.diffuseMaxFastAccumulatedFrameNum = std::min(frame.maxFastAccumulatedFrameNum, relax.diffuseMaxAccumulatedFrameNum);
+    relax.diffusePrepassBlurRadius = frame.prepassBlurRadius;
+    relax.enableAntiFirefly = frame.antiFirefly;
+    result = integration.SetDenoiserSettings(RelaxIdentifier, &relax);
+    if (result != nrd::Result::SUCCESS)
+    {
+        error = std::string("NRD ReLAX settings: ") + ResultName(result);
+        return false;
+    }
+
+    nrd::ResourceSnapshot snapshot;
+    snapshot.restoreInitialState = true;
+    SetResource(snapshot, nrd::ResourceType::IN_VIEWZ, frame.viewZ);
+    SetResource(snapshot, nrd::ResourceType::IN_NORMAL_ROUGHNESS, frame.normalRoughness);
+    SetResource(snapshot, nrd::ResourceType::IN_MV, frame.motion);
+    if (sh)
+    {
+        SetResource(snapshot, nrd::ResourceType::IN_DIFF_SH0, frame.in0);
+        SetResource(snapshot, nrd::ResourceType::IN_DIFF_SH1, frame.in1);
+        SetResource(snapshot, nrd::ResourceType::OUT_DIFF_SH0, frame.out0);
+        SetResource(snapshot, nrd::ResourceType::OUT_DIFF_SH1, frame.out1);
+    }
+    else
+    {
+        SetResource(snapshot, nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, frame.in0);
+        SetResource(snapshot, nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, frame.out0);
+    }
+
+    nri::CommandBufferD3D12Desc commandBuffer = {};
+    commandBuffer.d3d12CommandList = reinterpret_cast<ID3D12CommandList*>(commandList);
+    integration.DenoiseD3D12(&RelaxIdentifier, 1, commandBuffer, snapshot);
+    return true;
+}
+
 void Denoiser::Destroy(int view)
 {
     for (int i = 0; i < MaxViews; i++)
@@ -178,5 +260,7 @@ void Denoiser::Destroy(int view)
         if (view >= 0 && i != view) continue;
         if (g_views[i].integration) g_views[i].integration->Destroy();
         g_views[i] = ViewInstance();
+        if (g_giViews[i].integration) g_giViews[i].integration->Destroy();
+        g_giViews[i] = ViewInstance();
     }
 }

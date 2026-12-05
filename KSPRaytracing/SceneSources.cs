@@ -12,6 +12,7 @@ namespace KSPRaytracing
     {
         public const int InternalSpaceLayer = 20, IVAKerbalsLayer = 16, EVALayer = 17, PartsLayer = 0, PhysicalObjectsLayer = 19, LocalSceneryLayer = 15;
         const int UILayer = 5, UIAdditionalLayer = 25;
+        public const int WaterLayer = 4; // the oceans' PQS quads
 
         // Per-renderer facts that don't change from scan to scan, so a scan only does a few cheap native calls per renderer
         class SourceInfo
@@ -396,7 +397,7 @@ namespace KSPRaytracing
         public static uint CategoryMask(bool isInternal, bool isTerrain, bool isSkinned, int layer)
         {
             if (isInternal) return RaytracingScene.MaskIVA;
-            if (isTerrain) return RaytracingScene.MaskTerrain;
+            if (isTerrain) return layer == WaterLayer ? RaytracingScene.MaskWater : RaytracingScene.MaskTerrain;
             if (isSkinned) return RaytracingScene.MaskSkinned;
             if (layer == EVALayer) return RaytracingScene.MaskKerbals;
             if (layer == PartsLayer || layer == PhysicalObjectsLayer) return RaytracingScene.MaskParts;

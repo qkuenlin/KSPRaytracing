@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace KSPRaytracing
 {
@@ -75,6 +76,7 @@ namespace KSPRaytracing
             public void Register()
             {
                 GameEvents.onLevelWasLoaded.Add(OnLevelWasLoaded);
+                SceneManager.sceneLoaded += OnUnitySceneLoaded;
                 GameEvents.onDominantBodyChange.Add(OnDominantBodyChange);
                 GameEvents.OnPQSCityLoaded.Add(OnCityChanged);
                 GameEvents.OnPQSCityUnloaded.Add(OnCityChanged);
@@ -105,6 +107,7 @@ namespace KSPRaytracing
             public void Unregister()
             {
                 GameEvents.onLevelWasLoaded.Remove(OnLevelWasLoaded);
+                SceneManager.sceneLoaded -= OnUnitySceneLoaded;
                 GameEvents.onDominantBodyChange.Remove(OnDominantBodyChange);
                 GameEvents.OnPQSCityLoaded.Remove(OnCityChanged);
                 GameEvents.OnPQSCityUnloaded.Remove(OnCityChanged);
@@ -133,6 +136,13 @@ namespace KSPRaytracing
             }
 
             void OnLevelWasLoaded(GameScenes scene) => SceneRenderers.OnLevelWasLoaded();
+            // Unity scenes arriving without a KSP level load, or after it (the editors' buildings when switching between
+            // the VAB and the SPH): their renderers in the next snapshots
+            void OnUnitySceneLoaded(Scene scene, LoadSceneMode mode)
+            {
+                RequestSnapshot(1);
+                RequestSnapshot(SnapshotDelayFrames);
+            }
             void OnCityChanged(CelestialBody body, string name) => RequestSnapshot(CitySnapshotDelayFrames);
             void OnDominantBodyChange(GameEvents.FromToAction<CelestialBody, CelestialBody> change)
             {

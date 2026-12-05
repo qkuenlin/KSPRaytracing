@@ -24,12 +24,54 @@ bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, floa
     return texel.a >= g.cutoff;
 }
 
+// Water (NativeScene.IncludeWater, test): semi transparent, each ray goes through or stops at random. Opacity: the
+// Fresnel reflectance at the hit's angle over a base opacity, from mostly see through looking down to a mirror at
+// grazing angles. The rays that go through see the sea floor, unattenuated.
+static const uint CategoryWater = 1u << 7; // RaytracingScene.MaskWater, in the instance's InstanceID
+static const float WaterBaseOpacity = 0.35;
+
+uint WaterHash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
+    return x;
+}
+
+// origin, direction, t: the ray's (world space) and the candidate's distance, the random number's seed
+bool PassesWater(uint contribution, uint geometryIndex, uint primitive, float2 barycentrics, float3x4 objectToWorld,
+                 float3 origin, float3 direction, float t)
+{
+    float3 normal = 0.0;
+    GeometryInfo g = Geometries[contribution + geometryIndex];
+    if (g.dataStart != NoSlot)
+    {
+        TriangleData td = LocateTriangle(g.dataStart, g.dataLayout, primitive);
+        normal = DecodeOct16(TriangleShort(td, 0)) * (1.0 - barycentrics.x - barycentrics.y) +
+                 DecodeOct16(TriangleShort(td, 1)) * barycentrics.x + DecodeOct16(TriangleShort(td, 2)) * barycentrics.y;
+        normal = mul((float3x3)objectToWorld, normal);
+    }
+    float l = dot(normal, normal);
+    float cosTheta = l > 1e-12 ? abs(dot(normal * rsqrt(l), normalize(direction))) : 1.0;
+    float fresnel = 0.02 + 0.98 * pow(1.0 - saturate(cosTheta), 5.0);
+    float opacity = lerp(WaterBaseOpacity, 1.0, fresnel);
+
+    uint seed = WaterHash(asuint(origin.x) ^ WaterHash(asuint(origin.y) ^ WaterHash(asuint(origin.z) ^
+                WaterHash(asuint(direction.x) ^ WaterHash(asuint(direction.y) ^ WaterHash(asuint(direction.z) ^ asuint(t)))))));
+    return (seed >> 8) * (1.0 / 16777216.0) < opacity;
+}
+
+// Whether a non opaque candidate is hit: water at random, the rest alpha tested
+#define CANDIDATE_PASSES(query) \
+    ((query.CandidateInstanceID() & CategoryWater) != 0 \
+        ? PassesWater(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
+                      query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), \
+                      query.WorldRayOrigin(), query.WorldRayDirection(), query.CandidateTriangleRayT()) \
+        : PassesAlphaTest(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
+                          query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+
 // Commits the candidates that pass the alpha test until the query is done
 #define PROCEED_WITH_ALPHA_TEST(query) \
     while (query.Proceed()) \
     { \
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && \
-            PassesAlphaTest(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
-                            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics())) \
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && CANDIDATE_PASSES(query)) \
             query.CommitNonOpaqueTriangleHit(); \
     }

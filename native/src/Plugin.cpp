@@ -41,9 +41,11 @@
 #include "TestPattern.h" // g_TestPatternCS
 #include "ShadowRays.h"  // g_ShadowRaysCS
 #include "WorldDebugRays.h" // g_WorldDebugRaysCS
+#include "IndirectRays.h" // g_IndirectRaysCS
 #include "Skinning.h"   // g_SkinningCS
 #include "Guides.h"     // g_GuidesCS
 #include "SigmaResolve.h" // g_SigmaResolveCS
+#include "GIResolve.h"   // g_GIResolveCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -216,6 +218,7 @@ namespace
         uint32_t mode;
         uint32_t width;
         uint32_t height;
+        uint32_t lightCount; // GI lights (KSPRT_SetGILights), set at the event
     };
 
     struct DebugView
@@ -233,6 +236,50 @@ namespace
         DebugConstants constants = {};
     };
 
+    // GI debug view, per shadow view: one diffuse bounce from the G-buffer (IndirectRays.hlsl) into Unity's ARGBHalf
+    // texture, displayed by KSPRaytracing/GIDebug. Misses sample the environment, Unity's lat-long ARGBHalf texture.
+    // Keep in sync with IndirectRays.hlsl
+    struct GIConstants
+    {
+        float lightDir[3];
+        float maxDistance;
+        float sunColor[3];
+        float shadowMaxDistance;
+        uint32_t width;
+        uint32_t height;
+        uint32_t frame;
+        uint32_t mode; // RaytracedShadows.GIDebugMode
+        uint32_t flags; // IndirectRays.hlsl Flag*
+        uint32_t lightCount; // point and spot lights in the light buffer (KSPRT_SetGILights)
+        uint32_t padding[2];
+    };
+
+    struct GIView
+    {
+        SharedTexture output, environment;
+        nvrhi::BindingSetHandle bindings;
+        uint32_t boundVersion = 0;
+        bool loggedNoGuide = false;
+
+        // ReLAX (RGBA16F, the output's size): inputs written by IndirectRays.hlsl, outputs (also its history) read by
+        // GIResolve.hlsl. Always there for the bindings.
+        nvrhi::TextureHandle relaxIn0, relaxIn1, relaxOut0, relaxOut1;
+        nvrhi::BindingSetHandle resolveBindings;
+        uint32_t relaxFrame = 0;
+        int relaxMode = 0;         // of the history, 0: none
+        bool relaxFailed = false;
+        float relaxPrevViewToClip[16] = {}, relaxPrevWorldToView[16] = {};
+    };
+
+    struct GIViewRequest
+    {
+        ID3D11Texture2D* output = nullptr;      // referenced until adopted
+        ID3D11Texture2D* environment = nullptr; // referenced until adopted
+        bool pending = false;
+        bool enabled = false;
+        GIConstants constants = {};
+    };
+
     constexpr int MaxShadowViews = 8;
     ShadowView g_shadowViews[MaxShadowViews];
     // Camera of the frame per shadow view (render thread copy of ShadowViewRequest's)
@@ -245,6 +292,8 @@ namespace
     FrameCamera g_frameCameras[MaxShadowViews];
     DebugView g_debugViews[MaxShadowViews];
     DebugViewRequest g_debugRequests[MaxShadowViews];
+    GIView g_giViews[MaxShadowViews];
+    GIViewRequest g_giRequests[MaxShadowViews];
     ShadowViewRequest g_shadowRequests[MaxShadowViews];
     std::mutex g_shadowMutex;
 
@@ -264,6 +313,32 @@ namespace
     nvrhi::ShaderHandle g_debugShader;
     nvrhi::BindingLayoutHandle g_debugLayout;
     nvrhi::ComputePipelineHandle g_debugPipeline;
+    nvrhi::ShaderHandle g_giShader;
+    nvrhi::BindingLayoutHandle g_giLayout;
+    nvrhi::ComputePipelineHandle g_giPipeline;
+    nvrhi::ShaderHandle g_giResolveShader;
+    nvrhi::BindingLayoutHandle g_giResolveLayout;
+    nvrhi::ComputePipelineHandle g_giResolvePipeline;
+
+    // GI denoiser (debug window): 0 off, Denoiser::GIRelax, Denoiser::GIRelaxSh, and its tuning
+    struct GIDenoiserSettings
+    {
+        int mode = Denoiser::GIRelax;
+        uint32_t maxAccumulatedFrameNum = 30;
+        float prepassBlurRadius = 30.0f;
+    };
+    GIDenoiserSettings g_giDenoiser;
+    std::atomic<bool> g_giSpecular { true }; // specular highlights at the GI hits (KSPRT_SetGISpecular)
+    std::mutex g_giDenoiserMutex;
+
+    // Point and spot lights lighting the GI hits (IndirectRays.hlsl GILight, 3 float4 each), the latest set from C#
+    constexpr uint32_t MaxGILights = 64;
+    constexpr uint32_t GILightFloats = 12;
+    nvrhi::BufferHandle g_giLightBuffer;
+    std::vector<float> g_giLightData; // main thread -> render thread, under the mutex
+    bool g_giLightsChanged = false;
+    uint32_t g_giLightCount = 0;      // render thread: in the buffer
+    std::mutex g_giLightMutex;
 
     // ----------------------------------------------------------------------------------------------------------------
     // M3 scene: one BLAS per Unity mesh, read from Unity's own GPU buffers (works for non-readable meshes too), and a
@@ -427,7 +502,7 @@ namespace
 
     // Vertex data layout of a mesh (see StoreVertexData): stride per triangle in uints (low 8 bits), and which
     // attributes it has (VertexHas* << 8). Keep in sync with GeometryData.hlsli.
-    enum VertexDataLayout : uint32_t { VertexHasUv0 = 1, VertexHasUv1 = 2, VertexHasColors = 4 };
+    enum VertexDataLayout : uint32_t { VertexHasUv0 = 1, VertexHasUv1 = 2, VertexHasColors = 4, VertexHasMotion = 8 };
 
     // First fit allocator of element ranges, for the pools
     struct RangeAllocator
@@ -496,12 +571,20 @@ namespace
         std::vector<float> boneWeights;    // 4 per vertex
         std::vector<uint32_t> indices;     // absolute (base vertex applied), all submeshes
         uint32_t vertexCount = 0;
+
+        // Vertex data (see StoreVertexData), each may be empty: bind pose normals (float3, face normals computed
+        // without), UVs (half2), colors (RGB565), and the submeshes' ranges of indices (one BLAS geometry each)
+        std::vector<float> normals;
+        std::vector<uint32_t> uvs, uvs1;
+        std::vector<uint16_t> colors;
+        std::vector<MeshGeometry::Range> ranges;
     };
 
     struct SkinnedMesh
     {
-        nvrhi::BufferHandle bindPositions, boneIndices, boneWeights, indices;
+        nvrhi::BufferHandle bindPositions, boneIndices, boneWeights, indices, bindNormals;
         uint32_t vertexCount = 0, indexCount = 0;
+        MeshGeometry geometry; // bind pose vertex data (CPU), each instance's slice of the pool starts from it
     };
 
     struct SkinnedInstanceRequest
@@ -514,17 +597,26 @@ namespace
         int meshId = 0;
         uint32_t boneCount = 0;
         nvrhi::BufferHandle bones, posed;
+        nvrhi::BufferHandle prevBones; // the previous pose's: per corner motion in its vertex data (Guides.hlsl)
+        bool hasPose = false;
         nvrhi::BindingSetHandle bindings;
+        nvrhi::IBuffer* bindingsPool = nullptr; // the vertex data pool the bindings were made with (it grows)
         nvrhi::rt::AccelStructHandle blas;
         uint32_t refits = 0;
         bool built = false;
     };
 
+    // Keep in sync with Skinning.hlsl
     struct SkinningConstants
     {
         uint32_t vertexCount;
         uint32_t boneCount;
-        uint32_t padding[2];
+        uint32_t triangleCount; // 0: no vertex data
+        uint32_t dataStart;     // the instance's slice of the vertex data pool
+        uint32_t stride;        // uints per triangle
+        uint32_t normalsOffset; // first uint of the normals in a triangle
+        uint32_t motionOffset;  // first uint of the corners' motion in a triangle, 0: none
+        uint32_t padding;
     };
 
     constexpr uint32_t SkinnedRebuildInterval = 60; // refits between full rebuilds, refits degrade the BVH quality
@@ -636,10 +728,12 @@ namespace
     // Above the instance mask (8 bits) and the category in InstanceID (24 bits): one sided for shadow rays like
     // terrain (closed building shells, NativeScene.OneSidedFlag)
     constexpr uint32_t OneSidedFlag = 1u << 24;
+    // Water (RaytracingScene.MaskWater): never opaque, semi transparent in the rays (PassesWater in AlphaTest.hlsli)
+    constexpr uint32_t WaterMask = 1u << 7;
 
     nvrhi::rt::InstanceFlags InstanceFlagsFor(uint32_t mask, bool alphaTested)
     {
-        nvrhi::rt::InstanceFlags flags = alphaTested ? nvrhi::rt::InstanceFlags::None : nvrhi::rt::InstanceFlags::ForceOpaque;
+        nvrhi::rt::InstanceFlags flags = alphaTested || (mask & WaterMask) ? nvrhi::rt::InstanceFlags::None : nvrhi::rt::InstanceFlags::ForceOpaque;
         if (!(mask & (TerrainMask | OneSidedFlag)))
             flags = flags | nvrhi::rt::InstanceFlags::TriangleCullDisable;
         return flags;
@@ -763,6 +857,8 @@ namespace
         bool hasUvs = false;     // alpha testing needs them
     };
     std::unordered_map<int, NativeMesh> g_meshes;
+    // Skinned instances' vertex data (by instance id): their own slice of the pool, normals skinned every pose
+    std::unordered_map<int, NativeMesh> g_skinnedVertexData;
     std::vector<InstanceData> g_frameInstances;
 
     // Motion vectors: every TLAS instance's previous object to world transform (3x4 row major, the previous frame's
@@ -822,7 +918,7 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -960,6 +1056,7 @@ namespace
         g_pendingSkinnedInstances.clear();
         g_skinnedMeshes.clear();
         g_skinnedInstances.clear();
+        g_skinnedVertexData.clear();
         g_framePoses.clear();
         g_readbacks.clear();
         g_meshes.clear();
@@ -994,6 +1091,11 @@ namespace
             g_debugViews[i] = DebugView();
             if (g_debugRequests[i].output) g_debugRequests[i].output->Release();
             g_debugRequests[i] = DebugViewRequest();
+
+            g_giViews[i] = GIView();
+            if (g_giRequests[i].output) g_giRequests[i].output->Release();
+            if (g_giRequests[i].environment) g_giRequests[i].environment->Release();
+            g_giRequests[i] = GIViewRequest();
         }
     }
 
@@ -1009,6 +1111,18 @@ namespace
         for (TimerSet& set : g_timerSets) set = TimerSet();
         g_currentTimers = nullptr;
         g_debugPipeline = nullptr;
+        g_giPipeline = nullptr;
+        g_giLayout = nullptr;
+        g_giShader = nullptr;
+        g_giResolvePipeline = nullptr;
+        g_giResolveLayout = nullptr;
+        g_giResolveShader = nullptr;
+        g_giLightBuffer = nullptr;
+        g_giLightCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_giLightMutex);
+            g_giLightsChanged = !g_giLightData.empty(); // uploaded again to the next device
+        }
         g_debugLayout = nullptr;
         g_debugShader = nullptr;
         g_skinningPipeline = nullptr;
@@ -1189,6 +1303,7 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(DebugConstants))));
@@ -1199,6 +1314,39 @@ namespace
             .addBindingLayout(g_bindlessLayout));
 
         if (!g_debugShader || !g_debugLayout || !g_debugPipeline)
+            return false;
+
+        // GI debug view (IndirectRays.hlsl): the surface bindings of the debug view, plus the guide, blue noise and
+        // environment textures
+        g_giShader = LoadShader("IndirectRays", g_IndirectRaysCS, sizeof(g_IndirectRaysCS));
+        g_giLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
+            .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(5))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(7))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8))
+            .addItem(nvrhi::BindingLayoutItem::Sampler(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIConstants))));
+        g_giPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_giShader)
+            .addBindingLayout(g_giLayout)
+            .addBindingLayout(g_bindlessLayout));
+        g_giLightBuffer = g_device->createBuffer(nvrhi::BufferDesc()
+            .setByteSize(MaxGILights * GILightFloats * sizeof(float))
+            .setStructStride(GILightFloats * sizeof(float))
+            .setInitialState(nvrhi::ResourceStates::ShaderResource)
+            .setKeepInitialState(true)
+            .setDebugName("GI lights"));
+        g_giLightCount = 0;
+        if (!g_giShader || !g_giLayout || !g_giPipeline || !g_giLightBuffer)
             return false;
 
         // Denoiser guides (Guides.hlsl): the ray bindings of the debug view, plus the guide texture, previous
@@ -1244,6 +1392,22 @@ namespace
         if (!g_resolveShader || !g_resolveLayout || !g_resolvePipeline)
             return false;
 
+        // ReLAX's denoised GI into the GI output (GIResolve.hlsl)
+        g_giResolveShader = LoadShader("GIResolve", g_GIResolveCS, sizeof(g_GIResolveCS));
+        g_giResolveLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 16)));
+        g_giResolvePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_giResolveShader)
+            .addBindingLayout(g_giResolveLayout));
+        if (!g_giResolveShader || !g_giResolveLayout || !g_giResolvePipeline)
+            return false;
+
         g_skinningShader = LoadShader("Skinning", g_SkinningCS, sizeof(g_SkinningCS));
 
         g_skinningLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
@@ -1252,7 +1416,11 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(4))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::TypedBuffer_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(SkinningConstants))));
 
         g_skinningPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
@@ -2170,6 +2338,7 @@ namespace
                 Retire(skinnedMesh->second.boneIndices);
                 Retire(skinnedMesh->second.boneWeights);
                 Retire(skinnedMesh->second.indices);
+                Retire(skinnedMesh->second.bindNormals);
                 g_skinnedMeshes.erase(skinnedMesh);
             }
 
@@ -2181,6 +2350,17 @@ namespace
                 Retire(skinnedInstance->second.bones);
                 Retire(skinnedInstance->second.bindings);
                 g_skinnedInstances.erase(skinnedInstance);
+            }
+
+            auto skinnedData = g_skinnedVertexData.find(id);
+            if (skinnedData != g_skinnedVertexData.end())
+            {
+                if (skinnedData->second.dataCount > 0)
+                {
+                    ReleaseMeshVertexData(skinnedData->second);
+                    InvalidateGeometryInfos();
+                }
+                g_skinnedVertexData.erase(skinnedData);
             }
 
             g_framePoses.erase(id);
@@ -2455,28 +2635,96 @@ namespace
             .setDebugName(name));
     }
 
+    void StoreVertexData(const MeshGeometry& geometry, NativeMesh& mesh, bool motion = false);
+    void EnsurePools();
+
+    // The BLAS geometries of a skinned instance: one per submesh (its range of the indices), as GetGeometryBase expects
+    std::vector<nvrhi::rt::GeometryDesc> SkinnedGeometries(const SkinnedMesh& mesh, nvrhi::IBuffer* posed)
+    {
+        std::vector<nvrhi::rt::GeometryDesc> geometries;
+        for (const MeshGeometry::Range& range : mesh.geometry.ranges)
+        {
+            nvrhi::rt::GeometryTriangles triangles;
+            triangles.setIndexBuffer(mesh.indices)
+                .setIndexFormat(nvrhi::Format::R32_UINT)
+                .setIndexOffset(static_cast<uint64_t>(range.indexStart) * 4)
+                .setIndexCount(range.indexCount)
+                .setVertexBuffer(posed)
+                .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
+                .setVertexStride(12)
+                .setVertexCount(mesh.vertexCount);
+            geometries.push_back(nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque));
+        }
+        return geometries;
+    }
+
     // Skinned meshes and instances created from C#'s requests, then every instance with a new pose skinned and its
     // BLAS refit (rebuilt the first time and every SkinnedRebuildInterval refits)
     void UpdateSkinned()
     {
-        for (const SkinnedMeshData& data : g_pendingSkinnedMeshes)
+        for (SkinnedMeshData& data : g_pendingSkinnedMeshes)
         {
             SkinnedMesh mesh;
             mesh.vertexCount = data.vertexCount;
             mesh.indexCount = static_cast<uint32_t>(data.indices.size());
 
+            // Bind pose normals: the mesh's, or smooth ones from its faces (Unity's front faces are clockwise)
+            const size_t vertexCount = data.vertexCount;
+            if (data.normals.size() != vertexCount * 3)
+            {
+                data.normals.assign(vertexCount * 3, 0.0f);
+                for (size_t t = 0; t + 2 < data.indices.size(); t += 3)
+                {
+                    const uint32_t v[3] = { data.indices[t], data.indices[t + 1], data.indices[t + 2] };
+                    const float* a = &data.positions[static_cast<size_t>(v[0]) * 3];
+                    const float* b = &data.positions[static_cast<size_t>(v[1]) * 3];
+                    const float* c = &data.positions[static_cast<size_t>(v[2]) * 3];
+                    float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                    float n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+                    for (int k = 0; k < 3; k++)
+                        for (int j = 0; j < 3; j++)
+                            data.normals[static_cast<size_t>(v[k]) * 3 + j] += n[j];
+                }
+            }
+            for (size_t v = 0; v < vertexCount; v++)
+            {
+                float* n = &data.normals[v * 3];
+                float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                if (l > 1e-20f && std::isfinite(l)) { n[0] /= l; n[1] /= l; n[2] /= l; }
+                else { n[0] = 0.0f; n[1] = 1.0f; n[2] = 0.0f; }
+            }
+
+            // The vertex data every instance starts from (StoreVertexData), its normals skinned with each pose
+            if (data.ranges.empty())
+                data.ranges.push_back({ 0, mesh.indexCount, 0, 0 });
+            MeshGeometry& geometry = mesh.geometry;
+            geometry.id = data.id;
+            geometry.vertexData = true;
+            geometry.vertexCount = data.vertexCount;
+            geometry.positions = data.positions;
+            geometry.indices = data.indices;
+            geometry.uvs = std::move(data.uvs);
+            geometry.uvs1 = std::move(data.uvs1);
+            geometry.colors = std::move(data.colors);
+            geometry.ranges = std::move(data.ranges);
+            geometry.normals.resize(vertexCount);
+            for (size_t v = 0; v < vertexCount; v++)
+                geometry.normals[v] = EncodeOct16(data.normals[v * 3], data.normals[v * 3 + 1], data.normals[v * 3 + 2]);
+
             mesh.bindPositions = CreateStructuredBuffer(data.positions.size() * 4, 12, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bind positions");
             mesh.boneIndices = CreateStructuredBuffer(data.boneIndices.size() * 4, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bone indices");
             mesh.boneWeights = CreateStructuredBuffer(data.boneWeights.size() * 4, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bone weights");
             mesh.indices = CreateStructuredBuffer(data.indices.size() * 4, 4, false, true, nvrhi::ResourceStates::AccelStructBuildInput, "skinned indices");
-            if (!mesh.bindPositions || !mesh.boneIndices || !mesh.boneWeights || !mesh.indices) continue;
+            mesh.bindNormals = CreateStructuredBuffer(data.normals.size() * 4, 12, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bind normals");
+            if (!mesh.bindPositions || !mesh.boneIndices || !mesh.boneWeights || !mesh.indices || !mesh.bindNormals) continue;
 
             g_commandList->writeBuffer(mesh.bindPositions, data.positions.data(), data.positions.size() * 4);
             g_commandList->writeBuffer(mesh.boneIndices, data.boneIndices.data(), data.boneIndices.size() * 4);
             g_commandList->writeBuffer(mesh.boneWeights, data.boneWeights.data(), data.boneWeights.size() * 4);
             g_commandList->writeBuffer(mesh.indices, data.indices.data(), data.indices.size() * 4);
+            g_commandList->writeBuffer(mesh.bindNormals, data.normals.data(), data.normals.size() * 4);
 
-            g_skinnedMeshes[data.id] = mesh;
+            g_skinnedMeshes[data.id] = std::move(mesh);
         }
         g_pendingSkinnedMeshes.clear();
 
@@ -2495,37 +2743,34 @@ namespace
             instance.meshId = request.meshId;
             instance.boneCount = static_cast<uint32_t>(request.boneCount);
             instance.bones = CreateStructuredBuffer(static_cast<uint64_t>(request.boneCount) * 48, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned bones");
+            instance.prevBones = CreateStructuredBuffer(static_cast<uint64_t>(request.boneCount) * 48, 16, false, false, nvrhi::ResourceStates::ShaderResource, "skinned previous bones");
             instance.posed = CreateStructuredBuffer(static_cast<uint64_t>(mesh->second.vertexCount) * 12, 12, true, true, nvrhi::ResourceStates::UnorderedAccess, "skinned posed vertices");
 
-            if (instance.bones && instance.posed)
+            if (instance.bones && instance.prevBones && instance.posed)
             {
-                instance.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
-                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, mesh->second.bindPositions))
-                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, mesh->second.boneIndices))
-                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, mesh->second.boneWeights))
-                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, instance.bones))
-                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, instance.posed))
-                    .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(SkinningConstants))),
-                    g_skinningLayout);
-
-                nvrhi::rt::GeometryTriangles triangles;
-                triangles.setIndexBuffer(mesh->second.indices)
-                    .setIndexFormat(nvrhi::Format::R32_UINT)
-                    .setIndexCount(mesh->second.indexCount)
-                    .setVertexBuffer(instance.posed)
-                    .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
-                    .setVertexStride(12)
-                    .setVertexCount(mesh->second.vertexCount);
-
+                // Bindings with the vertex data pool made before each dispatch (the pool grows)
                 nvrhi::rt::AccelStructDesc desc;
                 desc.setDebugName("skinned " + std::to_string(request.id));
                 desc.setBuildFlags(nvrhi::rt::AccelStructBuildFlags::AllowUpdate | nvrhi::rt::AccelStructBuildFlags::PreferFastBuild);
-                desc.addBottomLevelGeometry(nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque));
+                for (const nvrhi::rt::GeometryDesc& geometry : SkinnedGeometries(mesh->second, instance.posed))
+                    desc.addBottomLevelGeometry(geometry);
                 instance.blas = g_device->createAccelStruct(desc);
             }
 
-            if (instance.bindings && instance.blas)
+            if (instance.blas)
+            {
                 g_skinnedInstances[request.id] = instance;
+
+                // Its own vertex data, the bind pose's until its first pose
+                NativeMesh& data = g_skinnedVertexData[request.id];
+                if (data.dataCount > 0)
+                {
+                    ReleaseMeshVertexData(data);
+                    InvalidateGeometryInfos();
+                }
+                data = NativeMesh();
+                StoreVertexData(mesh->second.geometry, data, true);
+            }
 
             g_pendingSkinnedInstances.erase(g_pendingSkinnedInstances.begin() + i);
         }
@@ -2556,23 +2801,53 @@ namespace
                 continue;
             }
 
-            // 3x4 matrices as rows of float4: same layout
-            g_commandList->writeBuffer(instance.bones, pose.second.data(), pose.second.size() * 4);
+            // 3x4 matrices as rows of float4: same layout. The pose before it kept for the motion (none before the first)
+            const uint64_t boneBytes = pose.second.size() * 4;
+            if (instance.hasPose) g_commandList->copyBuffer(instance.prevBones, 0, instance.bones, 0, boneBytes);
+            g_commandList->writeBuffer(instance.bones, pose.second.data(), boneBytes);
+            if (!instance.hasPose) g_commandList->copyBuffer(instance.prevBones, 0, instance.bones, 0, boneBytes);
+            instance.hasPose = true;
 
-            SkinningConstants constants = { mesh.vertexCount, instance.boneCount, { 0, 0 } };
+            // Bindings with the current vertex data pool
+            EnsurePools();
+            if (!instance.bindings || instance.bindingsPool != g_vertexDataPool.buffer.Get())
+            {
+                if (instance.bindings) Retire(instance.bindings);
+                instance.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, mesh.bindPositions))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, mesh.boneIndices))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, mesh.boneWeights))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, instance.bones))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, mesh.bindNormals))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, mesh.indices))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, instance.prevBones))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, instance.posed))
+                    .addItem(nvrhi::BindingSetItem::TypedBuffer_UAV(1, g_vertexDataPool.buffer, g_vertexDataPool.format))
+                    .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(SkinningConstants))),
+                    g_skinningLayout);
+                instance.bindingsPool = instance.bindings ? g_vertexDataPool.buffer.Get() : nullptr;
+            }
+            if (!instance.bindings) continue;
+
+            // The normals into its vertex data, when it has its slice of the pool
+            SkinningConstants constants = { mesh.vertexCount, instance.boneCount, 0, 0, 0, 0, 0, 0 };
+            auto data = g_skinnedVertexData.find(pose.first);
+            if (data != g_skinnedVertexData.end() && data->second.dataCount > 0)
+            {
+                const uint32_t attributes = data->second.dataLayout >> 8;
+                constants.triangleCount = mesh.indexCount / 3;
+                constants.dataStart = data->second.dataOffset;
+                constants.stride = data->second.dataLayout & 0xFF;
+                constants.normalsOffset = ((attributes & VertexHasUv0) ? 3 : 0) + ((attributes & VertexHasUv1) ? 3 : 0);
+                if (attributes & VertexHasMotion)
+                    constants.motionOffset = constants.normalsOffset + ((attributes & VertexHasColors) ? 3 : 2);
+            }
+
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_skinningPipeline).addBindingSet(instance.bindings));
             g_commandList->setPushConstants(&constants, sizeof(constants));
-            g_commandList->dispatch((mesh.vertexCount + 63) / 64);
+            g_commandList->dispatch((std::max(mesh.vertexCount, constants.triangleCount) + 63) / 64);
 
-            nvrhi::rt::GeometryTriangles triangles;
-            triangles.setIndexBuffer(mesh.indices)
-                .setIndexFormat(nvrhi::Format::R32_UINT)
-                .setIndexCount(mesh.indexCount)
-                .setVertexBuffer(instance.posed)
-                .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
-                .setVertexStride(12)
-                .setVertexCount(mesh.vertexCount);
-            nvrhi::rt::GeometryDesc geometry = nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque);
+            std::vector<nvrhi::rt::GeometryDesc> geometries = SkinnedGeometries(mesh, instance.posed);
 
             auto flags = nvrhi::rt::AccelStructBuildFlags::AllowUpdate | nvrhi::rt::AccelStructBuildFlags::PreferFastBuild;
             if (instance.built && instance.refits < SkinnedRebuildInterval && g_skinnedRefit.load())
@@ -2587,7 +2862,7 @@ namespace
                 g_frameRebuilds++;
             }
 
-            g_commandList->buildBottomLevelAccelStruct(instance.blas, &geometry, 1, flags);
+            g_commandList->buildBottomLevelAccelStruct(instance.blas, geometries.data(), geometries.size(), flags);
             instance.built = true;
             g_framePosed++;
         }
@@ -2610,6 +2885,7 @@ namespace
             .setByteSize(static_cast<uint64_t>(capacity) * pool.elementSize)
             .setFormat(pool.format)
             .setCanHaveTypedViews(true)
+            .setCanHaveUAVs(true) // skinned instances' normals (Skinning.hlsl)
             .setInitialState(nvrhi::ResourceStates::ShaderResource)
             .setKeepInitialState(true)
             .setDebugName(pool.name));
@@ -2631,8 +2907,9 @@ namespace
     // geometry back to back: a hit reads its triangle's data in one place, without an index lookup. Per triangle, what
     // the mesh has, in this order: the corners' UV0 (half2, 3 uints), their UV1 (3 uints), then 16 bit values two per
     // uint: their normals (oct16, always: face normals without) and their colors (RGB565). The layout (stride and what's
-    // there) goes in the mesh's geometry infos.
-    void StoreVertexData(const MeshGeometry& geometry, NativeMesh& mesh)
+    // there) goes in the mesh's geometry infos. motion (skinned instances): then the corners' motion since the previous
+    // pose (half3 each, 2 uints, written by Skinning.hlsl, 0 here).
+    void StoreVertexData(const MeshGeometry& geometry, NativeMesh& mesh, bool motion)
     {
         if (!geometry.vertexData || geometry.indices.empty()) return;
 
@@ -2643,8 +2920,9 @@ namespace
 
         const bool hasUv0 = !geometry.uvs.empty(), hasUv1 = !geometry.uvs1.empty(), hasColors = !geometry.colors.empty();
         const uint32_t shorts = hasColors ? 6 : 3;
-        const uint32_t stride = (hasUv0 ? 3 : 0) + (hasUv1 ? 3 : 0) + (shorts + 1) / 2;
-        const uint32_t layout = stride | ((hasUv0 ? VertexHasUv0 : 0) | (hasUv1 ? VertexHasUv1 : 0) | (hasColors ? VertexHasColors : 0)) << 8;
+        const uint32_t stride = (hasUv0 ? 3 : 0) + (hasUv1 ? 3 : 0) + (shorts + 1) / 2 + (motion ? 6 : 0);
+        const uint32_t layout = stride | ((hasUv0 ? VertexHasUv0 : 0) | (hasUv1 ? VertexHasUv1 : 0) | (hasColors ? VertexHasColors : 0) |
+                                          (motion ? VertexHasMotion : 0)) << 8;
 
         std::vector<uint32_t> data(triangles * stride);
         std::vector<uint32_t> rangeData;
@@ -3203,7 +3481,14 @@ namespace
             {
                 auto skinned = g_skinnedInstances.find(instance.meshId);
                 if (skinned != g_skinnedInstances.end() && skinned->second.built)
+                {
                     blas = skinned->second.blas;
+                    // Its own vertex data (skinned normals) with the renderer's materials; opaque geometries
+                    auto data = g_skinnedVertexData.find(instance.meshId);
+                    if (data != g_skinnedVertexData.end())
+                        GetGeometryBase(instance.meshId, data->second, instance.materialSet, geometryBase, alphaTested);
+                    alphaTested = false;
+                }
             }
 
             if (!blas)
@@ -3388,6 +3673,9 @@ namespace
             if (view.mask) stats.textureBytes += static_cast<int64_t>(view.mask.width) * view.mask.height;
             if (view.guide) stats.textureBytes += static_cast<int64_t>(view.guide.width) * view.guide.height * 8;
             if (g_debugViews[i].output) stats.textureBytes += static_cast<int64_t>(g_debugViews[i].output.width) * g_debugViews[i].output.height * 16;
+            if (g_giViews[i].output) stats.textureBytes += static_cast<int64_t>(g_giViews[i].output.width) * g_giViews[i].output.height * 8;
+            if (g_giViews[i].environment) stats.textureBytes += static_cast<int64_t>(g_giViews[i].environment.width) * g_giViews[i].environment.height * 8;
+            if (g_giViews[i].relaxIn0) stats.textureBytes += static_cast<int64_t>(g_giViews[i].output.width) * g_giViews[i].output.height * 8 * 4;
         }
 
         std::lock_guard<std::mutex> lock(g_statsMutex);
@@ -3480,6 +3768,79 @@ namespace
         return true;
     }
 
+    // Render thread: picks up new textures and the parameters of a view's GI debug view, returns false when it isn't
+    // traced this frame
+    bool UpdateGIView(int index, GIConstants& constants)
+    {
+        ID3D11Texture2D* output = nullptr;
+        ID3D11Texture2D* environment = nullptr;
+        bool pending, enabled;
+        {
+            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            GIViewRequest& request = g_giRequests[index];
+            pending = request.pending;
+            if (pending)
+            {
+                output = request.output;
+                environment = request.environment;
+                request.output = request.environment = nullptr;
+                request.pending = false;
+            }
+            enabled = request.enabled;
+            constants = request.constants;
+        }
+
+        GIView& view = g_giViews[index];
+
+        if (pending)
+        {
+            if (view.bindings)
+                g_device->waitForIdle(); // the previous shared textures may still be in use
+            view = GIView();
+
+            std::string name = "GI view " + std::to_string(index);
+            if (output && environment &&
+                CreateSharedTexture(output, true, name + " output", view.output) &&
+                CreateSharedTexture(environment, false, name + " environment", view.environment))
+            {
+                auto target = [&](const char* label)
+                {
+                    return g_device->createTexture(nvrhi::TextureDesc()
+                        .setWidth(view.output.width).setHeight(view.output.height).setFormat(nvrhi::Format::RGBA16_FLOAT)
+                        .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                        .setDebugName(name + " " + label));
+                };
+                view.relaxIn0 = target("ReLAX in 0");
+                view.relaxIn1 = target("ReLAX in 1");
+                view.relaxOut0 = target("ReLAX out 0");
+                view.relaxOut1 = target("ReLAX out 1");
+                if (view.relaxIn0 && view.relaxIn1 && view.relaxOut0 && view.relaxOut1)
+                    Log(name + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " output and " +
+                        std::to_string(view.environment.width) + "x" + std::to_string(view.environment.height) + " environment created");
+                else
+                {
+                    Log(name + ": ReLAX textures failed");
+                    view = GIView();
+                }
+            }
+            else
+            {
+                view = GIView();
+            }
+            if (output) output->Release();           // references taken in KSPRT_SetGIView
+            if (environment) environment->Release();
+        }
+
+        if (!enabled || !view.output || !view.environment)
+            return false;
+
+        constants.width = view.output.width;
+        constants.height = view.output.height;
+        static uint32_t frame = 0;
+        constants.frame = frame++;
+        return true;
+    }
+
     // NRD's matrices (column vectors, column-major) for a frame camera: view space z forward (positive depth), and clip
     // y flipped, as our textures store the bottom row first (NRD's uv from clip has y down)
     void NrdMatrices(const FrameCamera& camera, float viewToClip[16], float worldToView[16])
@@ -3516,6 +3877,84 @@ namespace
         return static_cast<ID3D12Resource*>(static_cast<void*>(texture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)));
     }
 
+    // Render thread, inside RenderShadows after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
+    // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame.
+    void DenoiseGI(int index, GIView& giView, const FrameCamera& camera, const GIDenoiserSettings& settings)
+    {
+        ShadowView& view = g_shadowViews[index];
+        const uint32_t width = giView.output.width, height = giView.output.height;
+
+        Denoiser::GIFrame frame;
+        frame.width = static_cast<uint16_t>(width);
+        frame.height = static_cast<uint16_t>(height);
+        frame.mode = settings.mode;
+        NrdMatrices(camera, frame.viewToClip, frame.worldToView);
+        const bool history = giView.relaxMode == settings.mode;
+        memcpy(frame.viewToClipPrev, history ? giView.relaxPrevViewToClip : frame.viewToClip, sizeof(frame.viewToClipPrev));
+        memcpy(frame.worldToViewPrev, history ? giView.relaxPrevWorldToView : frame.worldToView, sizeof(frame.worldToViewPrev));
+        frame.frameIndex = giView.relaxFrame++;
+        frame.restart = !history;
+        frame.maxAccumulatedFrameNum = settings.maxAccumulatedFrameNum;
+        frame.maxFastAccumulatedFrameNum = std::max(1u, settings.maxAccumulatedFrameNum / 5);
+        frame.prepassBlurRadius = settings.prepassBlurRadius;
+        {
+            std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
+            frame.disocclusionThreshold = g_sigmaTuning.disocclusionThreshold;
+        }
+        frame.viewZ = NativeResource(view.viewZ);
+        frame.normalRoughness = NativeResource(view.normalRoughness);
+        frame.motion = NativeResource(view.motion);
+        frame.in0 = NativeResource(giView.relaxIn0);
+        frame.in1 = NativeResource(giView.relaxIn1);
+        frame.out0 = NativeResource(giView.relaxOut0);
+        frame.out1 = NativeResource(giView.relaxOut1);
+
+        BeginSection(GpuGIDenoise);
+        g_commandList->commitBarriers();
+        auto* native = static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(
+            g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
+
+        std::string error;
+        bool denoised = Denoiser::DenoiseGI(index, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
+        g_commandList->clearState(); // NRD bound its own descriptor heaps and pipelines
+
+        if (denoised)
+        {
+            // ReLAX's last pass wrote its outputs as UAVs, read as UAVs next
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            native->ResourceBarrier(1, &barrier);
+
+            if (!giView.resolveBindings)
+            {
+                giView.resolveBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(1, view.guide.texture))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxOut0))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxOut1))
+                    .addItem(nvrhi::BindingSetItem::PushConstants(0, 16)),
+                    g_giResolveLayout);
+            }
+
+            const uint32_t resolve[4] = { width, height, settings.mode == Denoiser::GIRelaxSh ? 1u : 0u, 0u };
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giResolvePipeline).addBindingSet(giView.resolveBindings));
+            g_commandList->setPushConstants(resolve, sizeof(resolve));
+            g_commandList->dispatch((width + 7) / 8, (height + 7) / 8);
+
+            memcpy(giView.relaxPrevViewToClip, frame.viewToClip, sizeof(giView.relaxPrevViewToClip));
+            memcpy(giView.relaxPrevWorldToView, frame.worldToView, sizeof(giView.relaxPrevWorldToView));
+            giView.relaxMode = settings.mode;
+        }
+        else
+        {
+            Log("GI view " + std::to_string(index) + ": ReLAX failed (" + error + "), raw GI rays instead");
+            giView.relaxFailed = true;
+            giView.relaxMode = 0;
+        }
+        EndSection(GpuGIDenoise);
+    }
+
     // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
     // mask, D3D11 copies it back into Unity's mask texture. The shared fence orders both directions on the GPU.
     // data: the view index, + (frame slot + 1) << 8 (KSPRT_CommitShadowFrame)
@@ -3545,12 +3984,24 @@ namespace
         bool debug = UpdateDebugView(index, debugConstants);
         DebugView& debugView = g_debugViews[index];
 
+        GIConstants giConstants = {};
+        bool gi = UpdateGIView(index, giConstants);
+        GIView& giView = g_giViews[index];
+        if (gi && (!view.guide || giView.output.width != view.input.width || giView.output.height != view.input.height))
+        {
+            if (!giView.loggedNoGuide)
+                Log("GI view " + std::to_string(index) + ": needs the guide (normals) and the input's size, not traced");
+            giView.loggedNoGuide = true;
+            gi = false;
+        }
+
         std::vector<MeshGeometry> ready;
         std::vector<TextureData> readyTextures;
         UpdateSceneReadbacks(ready, readyTextures);
 
         KSPD3D12_CopyToShared(view.input.shared.get());
         if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
+        if (gi) KSPD3D12_CopyToShared(giView.environment.shared.get());
         KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
@@ -3610,6 +4061,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, g_instanceEmissiveBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, g_giLightBuffer))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, debugView.output.texture))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(DebugConstants))),
@@ -3617,6 +4069,45 @@ namespace
             debugView.boundVersion = g_bindingsVersion;
         }
         debug = debug && debugView.bindings;
+
+        if (gi && !g_instanceEmissiveBuffer) UploadInstanceEmissive();
+        if (gi && (!giView.bindings || giView.boundVersion != g_bindingsVersion))
+        {
+            giView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
+                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(4, view.guide.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(5, g_blueNoise))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, g_instanceEmissiveBuffer))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(7, giView.environment.texture))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, g_giLightBuffer))
+                .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxIn0))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxIn1))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIConstants))),
+                g_giLayout);
+            giView.boundVersion = g_bindingsVersion;
+        }
+        gi = gi && giView.bindings;
+
+        if (gi || debug)
+        {
+            std::lock_guard<std::mutex> lock(g_giLightMutex);
+            if (g_giLightsChanged)
+            {
+                g_giLightsChanged = false;
+                g_giLightCount = static_cast<uint32_t>(std::min<size_t>(g_giLightData.size() / GILightFloats, MaxGILights));
+                if (g_giLightCount > 0)
+                    g_commandList->writeBuffer(g_giLightBuffer, g_giLightData.data(), g_giLightCount * GILightFloats * sizeof(float));
+            }
+            g_commandList->setBufferState(g_giLightBuffer, nvrhi::ResourceStates::ShaderResource);
+            g_commandList->commitBarriers();
+            giConstants.lightCount = g_giLightCount;
+            debugConstants.lightCount = g_giLightCount;
+        }
 
         g_commandList->setEnableAutomaticBarriers(false); // shared textures, see CreateSharedTexture
 
@@ -3691,6 +4182,27 @@ namespace
             g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
             g_commandList->dispatch((debugConstants.width + 7) / 8, (debugConstants.height + 7) / 8);
             EndSection(GpuDebug);
+        }
+
+        // ReLAX denoises the GI: the rays leave the output to GIResolve.hlsl
+        GIDenoiserSettings giDenoiser;
+        {
+            std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
+            giDenoiser = g_giDenoiser;
+        }
+        const bool giDenoise = gi && giDenoiser.mode != 0 && guidesRan && !guidesDebug && g_giResolvePipeline && !giView.relaxFailed;
+        if (giDenoise)
+            giConstants.flags = 1u | (giDenoiser.mode == Denoiser::GIRelaxSh ? 2u : 0u); // FlagDenoise, FlagSh
+        if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
+
+        if (gi)
+        {
+            memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
+            BeginSection(GpuGI);
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
+            g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+            g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+            EndSection(GpuGI);
         }
 
         if (denoise && !guidesDebug)
@@ -3784,6 +4296,11 @@ namespace
             view.sigmaHistory = false; // history restarts when denoising resumes
         }
 
+        if (giDenoise)
+            DenoiseGI(index, giView, camera, giDenoiser);
+        else if (gi)
+            giView.relaxMode = 0; // history restarts when denoising resumes
+
         g_commandList->setEnableAutomaticBarriers(true);
         EndTimers();
         g_commandList->close();
@@ -3793,6 +4310,8 @@ namespace
         KSPD3D12_CopyFromShared(view.mask.shared.get());
         if (debug)
             KSPD3D12_CopyFromShared(debugView.output.shared.get());
+        if (gi)
+            KSPD3D12_CopyFromShared(giView.output.shared.get());
 
         if (CheckDeviceLost())
             return;
@@ -3820,9 +4339,11 @@ namespace
             { "TestPattern", g_TestPatternCS, sizeof(g_TestPatternCS), std::addressof(g_testShader), std::addressof(g_testPipeline), g_testLayout, false },
             { "ShadowRays", g_ShadowRaysCS, sizeof(g_ShadowRaysCS), std::addressof(g_shadowShader), std::addressof(g_shadowPipeline), g_shadowLayout, true },
             { "WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS), std::addressof(g_debugShader), std::addressof(g_debugPipeline), g_debugLayout, true },
+            { "IndirectRays", g_IndirectRaysCS, sizeof(g_IndirectRaysCS), std::addressof(g_giShader), std::addressof(g_giPipeline), g_giLayout, true },
             { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
             { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
             { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
+            { "GIResolve", g_GIResolveCS, sizeof(g_GIResolveCS), std::addressof(g_giResolveShader), std::addressof(g_giResolvePipeline), g_giResolveLayout, false },
         };
 
         std::string report;
@@ -4135,6 +4656,72 @@ KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const fl
     c.mode = static_cast<uint32_t>(mode);
 }
 
+// GI debug view of a shadow view: Unity's output (ARGBHalf RenderTexture, the size of the shadow view's input) and
+// environment (lat-long ARGBHalf, copied to D3D12 at every traced event), adopted at the view's next shadow event.
+// nullptr releases them.
+KSPRT_EXPORT void KSPRT_SetGIView(int view, void* outputTexture, void* environmentTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    auto* output = static_cast<ID3D11Texture2D*>(outputTexture);
+    auto* environment = static_cast<ID3D11Texture2D*>(environmentTexture);
+    if (output) output->AddRef();
+    if (environment) environment->AddRef();
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    GIViewRequest& request = g_giRequests[view];
+    if (request.output) request.output->Release();
+    if (request.environment) request.environment->Release();
+    request.output = output;
+    request.environment = environment;
+    request.pending = true;
+}
+
+// Per frame GI debug view parameters (main thread). enabled = 0 stops tracing it. sun: the sun light's color *
+// intensity (the direction is the shadow view's).
+KSPRT_EXPORT void KSPRT_SetGIParams(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    GIViewRequest& request = g_giRequests[view];
+    request.enabled = enabled != 0;
+    GIConstants& c = request.constants;
+    c.sunColor[0] = sunR;
+    c.sunColor[1] = sunG;
+    c.sunColor[2] = sunB;
+    c.maxDistance = maxDistance;
+    c.shadowMaxDistance = shadowMaxDistance;
+    c.mode = static_cast<uint32_t>(std::max(mode, 0));
+}
+
+// Point and spot lights for the GI hits (main thread, when they change): count lights of 12 floats, world space:
+// position, range, color * intensity (gamma space, as Unity's), cos of the spot's outer half angle (-2: point light),
+// spot direction, 1 if it casts shadows (else lit through everything). At most 64.
+KSPRT_EXPORT void KSPRT_SetGILights(const float* lights, int count)
+{
+    count = std::clamp(count, 0, static_cast<int>(MaxGILights));
+    std::lock_guard<std::mutex> lock(g_giLightMutex);
+    g_giLightData.assign(lights, lights + (lights ? count * GILightFloats : 0));
+    g_giLightsChanged = true;
+}
+
+// GI denoiser (NRD ReLAX, needs the denoiser guides): mode 0 off (raw rays), 1 ReLAX diffuse, 2 ReLAX diffuse SH
+// (spherical gaussian, resolved per pixel: keeps the normal maps' detail). Its history length and pre-blur radius.
+KSPRT_EXPORT void KSPRT_SetGIDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
+{
+    std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
+    g_giDenoiser.mode = mode == Denoiser::GIRelaxSh ? Denoiser::GIRelaxSh : mode == Denoiser::GIRelax ? Denoiser::GIRelax : 0;
+    g_giDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
+    g_giDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
+}
+
+// Specular highlights (sun and lights) at the GI rays' hits, on by default
+KSPRT_EXPORT void KSPRT_SetGISpecular(int enabled)
+{
+    g_giSpecular.store(enabled != 0);
+}
+
 // Registers a mesh (main thread): Unity's vertex buffer holding the positions (Mesh.GetNativeVertexBufferPtr of the
 // position stream) and index buffer, with the layout. positionFormat: 0 = float3, 1 = half4. submeshes: index start,
 // index count, base vertex per submesh. Read back and built into a BLAS on the render thread over the next frames.
@@ -4183,9 +4770,12 @@ KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuff
 }
 
 // Registers a skinned mesh (main thread): bind pose positions (float3 per vertex), 4 bone indices and weights per
-// vertex, and its triangle indices (all submeshes, base vertex applied). Copied.
+// vertex, and its triangle indices (all submeshes back to back, base vertex applied), with the index count of each
+// submesh (one BLAS geometry each, null: one for all). Vertex data, each null when the mesh has none: normals (float3),
+// UV0 and UV1 (float2), colors (float4) per vertex. Copied.
 KSPRT_EXPORT void KSPRT_RegisterSkinnedMesh(int id, const float* positions, const int* boneIndices, const float* boneWeights, int vertexCount,
-                                            const int* indices, int indexCount)
+                                            const int* indices, int indexCount, const int* submeshIndexCounts, int submeshCount,
+                                            const float* normals, const float* uv0, const float* uv1, const float* colors)
 {
     if (!positions || !boneIndices || !boneWeights || !indices || vertexCount <= 0 || indexCount < 3) return;
 
@@ -4202,17 +4792,56 @@ KSPRT_EXPORT void KSPRT_RegisterSkinnedMesh(int id, const float* positions, cons
     data.boneIndices.assign(boneIndices, boneIndices + vertexCount * 4);
     data.boneWeights.assign(boneWeights, boneWeights + vertexCount * 4);
 
-    // Whole triangles with valid indices only: the BLAS build reads vertices at these indices
-    int triangles = indexCount / 3;
-    data.indices.reserve(static_cast<size_t>(triangles) * 3);
-    for (int t = 0; t < triangles; t++)
+    // Whole triangles with valid indices only: the BLAS build reads vertices at these indices. Per submesh: its range
+    // of the valid ones (empty submeshes left out, the others keep their submesh index for the material set)
+    int64_t submeshTotal = 0;
+    for (int s = 0; submeshIndexCounts && s < submeshCount; s++)
+        submeshTotal += std::max(submeshIndexCounts[s], 0);
+    const bool bySubmesh = submeshIndexCounts && submeshCount > 0 && submeshTotal == indexCount;
+
+    data.indices.reserve(static_cast<size_t>(indexCount / 3) * 3);
+    int start = 0;
+    for (int s = 0; s < (bySubmesh ? submeshCount : 1); s++)
     {
-        const int* triangle = indices + t * 3;
-        if (triangle[0] < 0 || triangle[1] < 0 || triangle[2] < 0 || triangle[0] >= vertexCount || triangle[1] >= vertexCount || triangle[2] >= vertexCount)
-            continue;
-        data.indices.insert(data.indices.end(), { static_cast<uint32_t>(triangle[0]), static_cast<uint32_t>(triangle[1]), static_cast<uint32_t>(triangle[2]) });
+        const int count = bySubmesh ? std::max(submeshIndexCounts[s], 0) : indexCount;
+        const uint32_t rangeStart = static_cast<uint32_t>(data.indices.size());
+        for (int t = 0; t < count / 3; t++)
+        {
+            const int* triangle = indices + start + t * 3;
+            if (triangle[0] < 0 || triangle[1] < 0 || triangle[2] < 0 || triangle[0] >= vertexCount || triangle[1] >= vertexCount || triangle[2] >= vertexCount)
+                continue;
+            data.indices.insert(data.indices.end(), { static_cast<uint32_t>(triangle[0]), static_cast<uint32_t>(triangle[1]), static_cast<uint32_t>(triangle[2]) });
+        }
+        const uint32_t rangeCount = static_cast<uint32_t>(data.indices.size()) - rangeStart;
+        if (rangeCount > 0)
+            data.ranges.push_back({ rangeStart, rangeCount, 0, static_cast<uint32_t>(s) });
+        start += count;
     }
     if (data.indices.empty()) return;
+
+    // Vertex data (non-finite values become 0, as ExtractAttribute's)
+    const size_t n = static_cast<size_t>(vertexCount);
+    auto finite = [](float v) { return std::isfinite(v) ? v : 0.0f; };
+    if (normals)
+    {
+        data.normals.resize(n * 3);
+        for (size_t i = 0; i < n * 3; i++) data.normals[i] = finite(normals[i]);
+    }
+    for (int channel = 0; channel < 2; channel++)
+    {
+        const float* uv = channel == 0 ? uv0 : uv1;
+        if (!uv) continue;
+        std::vector<uint32_t>& out = channel == 0 ? data.uvs : data.uvs1;
+        out.resize(n);
+        for (size_t i = 0; i < n; i++)
+            out[i] = FloatToHalf(finite(uv[i * 2])) | (static_cast<uint32_t>(FloatToHalf(finite(uv[i * 2 + 1]))) << 16);
+    }
+    if (colors)
+    {
+        data.colors.resize(n);
+        for (size_t i = 0; i < n; i++)
+            data.colors[i] = EncodeRgb565(colors[i * 4], colors[i * 4 + 1], colors[i * 4 + 2]);
+    }
 
     std::lock_guard<std::mutex> lock(g_sceneMutex);
     g_skinnedMeshRequests.push_back(std::move(data));

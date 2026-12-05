@@ -10,6 +10,7 @@
 
 Texture2D<float4> Input : register(t0); // the shadow pass's ray origins (ShadowRays.hlsl), for the shadow caster pick
 RaytracingAccelerationStructure Scene : register(t1);
+#include "Lights.hlsli"
 RWTexture2D<float4> Output : register(u0);
 
 struct Constants
@@ -25,12 +26,13 @@ struct Constants
     uint mode;              // RaytracedShadows.WorldDebugMode
     uint width;
     uint height;
+    uint lightCount;        // point and spot lights (Lights.hlsli)
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
 // The surface modes (Lit to Smoothness) write a color in z, the others the hit's category or instance
-static const uint ModeLit = 0;           // albedo lit by the sun with the smooth normals and ray traced shadows, plus emission
+static const uint ModeLit = 0;           // albedo lit by the sun and the point and spot lights with the smooth normals and ray traced shadows, plus emission
 static const uint ModeAlbedo = 1;        // the material's main texture * color, unlit
 static const uint ModeSmoothNormals = 2; // interpolated vertex normals, world space
 static const uint ModeEmissive = 3;      // the material's emitted color
@@ -145,7 +147,11 @@ void main(uint3 id : SV_DispatchThreadID)
         else if (mode == ModeSmoothness)
             color = surface.smoothness;
         else
-            color = surface.albedo * (0.2 + 0.8 * saturate(dot(surface.normal, g_Constants.lightDir)) * visibility) + surface.emissive;
+        {
+            float3 lights = g_Constants.lightCount > 0 ? AllLights(shadowRay.Origin, surface, -ray.Direction, g_Constants.lightCount) : 0.0;
+            color = surface.albedo * 0.2 + 0.8 * saturate(dot(surface.normal, g_Constants.lightDir)) * visibility *
+                    HitBrdf(surface, -ray.Direction, g_Constants.lightDir, true, DebugMinRoughness) + lights + surface.emissive;
+        }
         // Invalid values (NaN, infinite, negative) in magenta: they would show as black
         if (any(!isfinite(color)) || any(color < 0.0))
             color = float3(1.0, 0.0, 1.0);

@@ -47,6 +47,36 @@ namespace Denoiser
     bool Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
                  const Frame& frame, std::string& error);
 
-    // Releases one view's instance, or every one (view < 0), before the device goes. Waits for the queue.
+    // One frame of ReLAX for a view's diffuse GI (IndirectRays.hlsl): same camera conventions and texture states as Frame.
+    enum GIMode { GIRelax = 1, GIRelaxSh = 2 };
+    struct GIFrame
+    {
+        uint16_t width = 0, height = 0;
+        float viewToClip[16], viewToClipPrev[16];
+        float worldToView[16], worldToViewPrev[16];
+        uint32_t frameIndex = 0;
+        bool restart = false;
+        int mode = GIRelax; // a change recreates the instance
+
+        // Tuning (NRD's defaults, anti-firefly on: one ray per pixel finds the sun and emissives)
+        uint32_t maxAccumulatedFrameNum = 30;
+        uint32_t maxFastAccumulatedFrameNum = 6;
+        float prepassBlurRadius = 30.0f;
+        bool antiFirefly = true;
+        float disocclusionThreshold = 0.01f;
+
+        ID3D12Resource* viewZ = nullptr;
+        ID3D12Resource* normalRoughness = nullptr;
+        ID3D12Resource* motion = nullptr;
+        ID3D12Resource* in0 = nullptr;  // RGBA16F, IN_DIFF_RADIANCE_HITDIST or IN_DIFF_SH0
+        ID3D12Resource* in1 = nullptr;  // RGBA16F, IN_DIFF_SH1 (SH mode)
+        ID3D12Resource* out0 = nullptr; // RGBA16F, OUT_DIFF_RADIANCE_HITDIST or OUT_DIFF_SH0
+        ID3D12Resource* out1 = nullptr; // RGBA16F, OUT_DIFF_SH1 (SH mode)
+    };
+
+    bool DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
+                   const GIFrame& frame, std::string& error);
+
+    // Releases one view's instances (SIGMA and ReLAX), or every one (view < 0), before the device goes. Waits for the queue.
     void Destroy(int view = -1);
 }

@@ -3,7 +3,8 @@
 // Per geometry info: InstanceContributionToHitGroupIndex of the instance + geometry index in its BLAS (info 0: the
 // instances without vertex data). The vertex data of a mesh is stored per triangle in one shared pool, so a hit needs
 // no index lookup. Per triangle, what the mesh has (dataLayout), in this order: the 3 corners' UV0 (half2, 3 uints),
-// their UV1 (3 uints), then 16 bit values two per uint: their normals (oct16, always) and colors (RGB565).
+// their UV1 (3 uints), then 16 bit values two per uint: their normals (oct16, always) and colors (RGB565), then
+// (skinned instances) their motion since the previous pose (half3 in 2 uints each, Skinning.hlsl).
 // See StoreVertexData and GeometryInfo in Plugin.cpp.
 
 #pragma once
@@ -42,6 +43,7 @@ Buffer<uint> VertexData : register(t3);
 static const uint VertexHasUv0 = 1;
 static const uint VertexHasUv1 = 2;
 static const uint VertexHasColors = 4;
+static const uint VertexHasMotion = 8;
 
 // Where a triangle's attributes are in VertexData
 struct TriangleData
@@ -50,6 +52,7 @@ struct TriangleData
     uint uv0;        // first of 3 uints each, valid when present
     uint uv1;
     uint shorts;     // normals (3 x 16 bits), then colors (3 x 16 bits)
+    uint motion;     // first of 6 uints, valid when present
 };
 
 TriangleData LocateTriangle(uint dataStart, uint dataLayout, uint primitive)
@@ -59,6 +62,7 @@ TriangleData LocateTriangle(uint dataStart, uint dataLayout, uint primitive)
     t.uv0 = dataStart + primitive * (dataLayout & 0xFF);
     t.uv1 = t.uv0 + ((t.attributes & VertexHasUv0) ? 3 : 0);
     t.shorts = t.uv1 + ((t.attributes & VertexHasUv1) ? 3 : 0);
+    t.motion = t.shorts + ((t.attributes & VertexHasColors) ? 3 : 2);
     return t;
 }
 

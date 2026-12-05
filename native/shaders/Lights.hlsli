@@ -1,0 +1,155 @@
+// Point and spot lights of the scene (RaytracedShadows' GILights, KSPRT_SetGILights) lighting ray hits: Unity's
+// legacy point and spot light falloff, Lambert without 1 / pi as Unity's lighting, ray traced shadows. A light's own
+// part (or IVA interior) doesn't shadow it: KSP's lamps sit inside their part's mesh.
+// Include after the Scene declaration (t1).
+
+#pragma once
+
+#include "AlphaTest.hlsli"
+#include "Surface.hlsli" // InstanceEmissive: w = minus the instance's owner
+
+// Point and spot lights (KSPRT_SetGILights), world space
+struct GILight
+{
+    float3 position;
+    float range;
+    float3 color;     // color * intensity, gamma space
+    float cosOuter;   // spot: cos of the cone's half angle, point: -2
+    float3 direction; // spot: its forward
+    float owner;      // its part or IVA interior (NativeScene.OwnerIdOf), 0: none; its instances don't shadow it
+};
+StructuredBuffer<GILight> Lights : register(t8);
+
+// A light's unshadowed Lambert light on a surface point (Unity's: no 1 / pi), its legacy attenuation (about
+// 1 / (1 + 25 (d / range)^2), down to 0 at the range) and spot cone. toLight: unit, distance: to the light.
+float3 LightContribution(GILight light, float3 position, float3 normal, out float3 toLight, out float distance)
+{
+    float3 delta = light.position - position;
+    distance = length(delta);
+    toLight = delta / max(distance, 1e-4);
+    float q = distance * distance / max(light.range * light.range, 1e-6);
+    if (q >= 1.0) return 0.0;
+    float attenuation = saturate(5.0 * (1.0 - q)) / (1.0 + 25.0 * q);
+    if (light.cosOuter > -1.5)
+    {
+        // Unity's default spot cookie: a soft radial gradient over the whole cone, from the center (r = 0) to its edge
+        // (r = 1, r: the tangent of the angle off the axis over the cone's)
+        float c = dot(-toLight, light.direction);
+        if (c <= light.cosOuter) return 0.0;
+        float tanAngle = sqrt(saturate(1.0 - c * c)) / c;
+        float tanOuter = sqrt(saturate(1.0 - light.cosOuter * light.cosOuter)) / max(light.cosOuter, 1e-4);
+        attenuation *= 1.0 - smoothstep(0.0, 1.0, tanAngle / max(tanOuter, 1e-4));
+    }
+    return light.color * attenuation * saturate(dot(normal, toLight));
+}
+
+// The light a surface sends towards view (unit, from the surface) per unit of a light's irradiance from toLight: Unity's
+// Lambert (the albedo, no 1 / pi) plus GGX specular: GGX distribution, height correlated Smith visibility, Schlick's
+// Fresnel on the specular color, roughness = (1 - smoothness)^2 as Unity's Standard. Times pi like Unity's lighting
+// (the diffuse has no 1 / pi either). The specular part is capped against fireflies (mirror-like hits of small lights).
+// specularOn: false = diffuse only. minRoughness: perceptual roughness (1 - smoothness) at least this.
+static const float MaxSpecular = 64.0;
+static const float DebugMinRoughness = 0.045; // the debug view: alpha 0.002, keeps the sharpest highlights finite
+static const float GIMinRoughness = 0.3;      // the GI rays: sharp highlights would be fireflies
+
+float3 HitBrdf(Surface s, float3 view, float3 toLight, bool specularOn, float minRoughness)
+{
+    float3 result = s.albedo;
+    if (specularOn && any(s.specular > 0.0))
+    {
+        float nDotL = saturate(dot(s.normal, toLight));
+        float nDotV = saturate(dot(s.normal, view));
+        if (nDotL <= 0.0 || nDotV <= 0.0)
+            return result;
+
+        float3 h = normalize(toLight + view);
+        float nDotH = saturate(dot(s.normal, h));
+        float vDotH = saturate(dot(view, h));
+
+        float perceptual = max(1.0 - s.smoothness, minRoughness);
+        float a = perceptual * perceptual;
+        float a2 = a * a;
+
+        float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+        float piD = a2 / max(d * d, 1e-8); // pi * D
+        float visibility = 0.5 / max(nDotL * sqrt(nDotV * nDotV * (1.0 - a2) + a2) + nDotV * sqrt(nDotL * nDotL * (1.0 - a2) + a2), 1e-6);
+        float3 fresnel = s.specular + (1.0 - s.specular) * pow(1.0 - vDotH, 5.0);
+
+        result += min(fresnel * (piD * visibility), MaxSpecular);
+    }
+    return result;
+}
+
+// Shadow ray towards a light, stopping short of the lamp's own fixture: part spotlights sit inside their housing,
+// behind a lens facing the lit side (the last 30 cm, at most half the way, are not tested)
+bool LightVisible(float3 position, float3 normal, float3 toLight, float distance, float owner)
+{
+    RayDesc shadowRay;
+    shadowRay.Origin = position + normal * max(distance * 1e-3, 0.005);
+    shadowRay.Direction = toLight;
+    shadowRay.TMin = 0.0;
+    shadowRay.TMax = max(distance - min(0.3, distance * 0.5), 0.0);
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    if (owner <= 0.0)
+    {
+        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay);
+        PROCEED_WITH_ALPHA_TEST(query)
+        return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+    }
+
+    // Every triangle as a candidate: the owner's instances are skipped, the others alpha tested
+    query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE, 0xFF, shadowRay);
+    while (query.Proceed())
+    {
+        if (InstanceEmissive[query.CandidateInstanceIndex()].w == -owner)
+            continue;
+        if (CANDIDATE_PASSES(query))
+            query.CommitNonOpaqueTriangleHit();
+    }
+    return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+}
+
+// One of the lights, picked with a probability following its unshadowed light (luminance), visibility by a shadow ray,
+// divided by that probability: the light of all of them on average, shaded (HitBrdf) towards view
+float3 SampleLights(float3 position, Surface s, float3 view, bool specularOn, float u, uint count)
+{
+    float3 normal = s.normal;
+    count = min(count, 64u);
+    float total = 0.0;
+    for (uint i = 0; i < count; i++)
+    {
+        float3 toLight; float distance;
+        total += dot(LightContribution(Lights[i], position, normal, toLight, distance), float3(0.299, 0.587, 0.114));
+    }
+    if (total <= 0.0)
+        return 0.0;
+
+    float target = u * total, sum = 0.0;
+    for (uint j = 0; j < count; j++)
+    {
+        float3 toLight; float distance;
+        float3 light = LightContribution(Lights[j], position, normal, toLight, distance);
+        float weight = dot(light, float3(0.299, 0.587, 0.114));
+        sum += weight;
+        if (weight <= 0.0 || (sum < target && j + 1 < count))
+            continue;
+
+        return LightVisible(position, normal, toLight, distance, Lights[j].owner) ? light * HitBrdf(s, view, toLight, specularOn, GIMinRoughness) * (total / weight) : 0.0;
+    }
+    return 0.0;
+}
+
+// Every light with its own shadow ray: exact, no noise (the world debug view)
+float3 AllLights(float3 position, Surface s, float3 view, uint count)
+{
+    float3 normal = s.normal;
+    float3 sum = 0.0;
+    for (uint i = 0; i < min(count, 64u); i++)
+    {
+        float3 toLight; float distance;
+        float3 light = LightContribution(Lights[i], position, normal, toLight, distance);
+        if (any(light > 0.0) && LightVisible(position, normal, toLight, distance, Lights[i].owner))
+            sum += light * HitBrdf(s, view, toLight, true, DebugMinRoughness);
+    }
+    return sum;
+}
