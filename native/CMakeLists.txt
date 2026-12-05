@@ -79,6 +79,8 @@ target_compile_options(KSPRaytracingNative PRIVATE /W4 /permissive-)
 # nvrhi_d3d12 brings DirectX-Headers (<directx/d3d12.h>) and DirectX-Guids
 target_link_libraries(KSPRaytracingNative PRIVATE nvrhi nvrhi_d3d12 d3d11 dxgi NRD NRDIntegration NRI)
 add_dependencies(KSPRaytracingNative NRDShaders)
+# Map file (build dir only): function addresses for symbolizing crash dumps of release builds
+target_link_options(KSPRaytracingNative PRIVATE "/MAP:$<TARGET_FILE_DIR:KSPRaytracingNative>/KSPRaytracingNative.map")
 
 # Copy into the repo's GameData and, if KSPDir.props exists, into the KSP install.
 # PluginData, not Plugins: KSP tries to load every .dll elsewhere in GameData as a C# assembly, which fails on a native

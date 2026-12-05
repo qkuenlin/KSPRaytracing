@@ -70,12 +70,14 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 worldDir = mul(cameraToWorld, viewDir);
     float3 surface = g_Constants.cameraPos.xyz + worldDir * eyeDepth;
 
-    // Primary ray up to slightly past the surface: which instance is there
+    // Ray around the surface only (from slightly before to slightly past it): which instance is there. Nothing in front
+    // of it counts, e.g. geometry that isn't drawn but is traced, like the IVA kerbal's own head around the camera,
+    // which turns with the view and would give the cockpit the head's motion
     float distance = length(worldDir) * eyeDepth;
     RayDesc ray;
     ray.Origin = g_Constants.cameraPos.xyz;
     ray.Direction = worldDir / length(worldDir);
-    ray.TMin = max(g_Constants.cameraPos.w, 0.01);
+    ray.TMin = max(max(g_Constants.cameraPos.w, 0.01), distance * 0.98 - 0.1);
     ray.TMax = distance * 1.02 + 0.1;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;

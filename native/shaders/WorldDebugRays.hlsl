@@ -31,6 +31,14 @@ static const uint ModeInstanceIds = 5;
 // Or'd into mode: the center pixel traces the shadow pass's own ray (origin from Input) instead, and writes
 // x = hit distance (negative for a back face, 0 if lit), y = visibility, z = origin valid (Input.w), w = instance + 1
 static const uint PickShadowCasterFlag = 256;
+// Or'd into mode: the center pixel's z is the hit triangle's index in its geometry (pick tool), instead of the category
+static const uint PickPrimitiveFlag = 512;
+
+// Pick tool: instance + 1 and the BLAS geometry (submesh) hit, exact in a float (instances < 2^18, geometries < 64)
+float PickCode(uint instance, uint geometry)
+{
+    return (float)(instance + 1 + min(geometry, 63u) * 262144u);
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -59,7 +67,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
         bool hit = input.w > 0.0 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
         float distance = hit ? pickQuery.CommittedRayT() * (pickQuery.CommittedTriangleFrontFace() ? 1.0 : -1.0) : 0.0;
-        Output[id.xy] = float4(distance, hit ? 0.0 : 1.0, input.w, hit ? (float)(pickQuery.CommittedInstanceIndex() + 1) : 0.0);
+        // z: the triangle hit (the origin's validity only matters on a miss)
+        Output[id.xy] = float4(distance, hit ? 0.0 : 1.0, hit ? (float)pickQuery.CommittedPrimitiveIndex() : input.w, hit ? PickCode(pickQuery.CommittedInstanceIndex(), pickQuery.CommittedGeometryIndex()) : 0.0);
         return;
     }
     float2 ndc = uv * 2.0 - 1.0;
@@ -101,5 +110,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     uint mode = g_Constants.mode & 0xFF;
     float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
-    Output[id.xy] = float4(t, visibility, info, (float)(instance + 1));
+    if ((g_Constants.mode & PickPrimitiveFlag) && id.x == g_Constants.width / 2 && id.y == g_Constants.height / 2)
+        info = (float)query.CommittedPrimitiveIndex();
+    Output[id.xy] = float4(t, visibility, info, PickCode(instance, query.CommittedGeometryIndex()));
 }

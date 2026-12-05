@@ -11,6 +11,7 @@ namespace KSPRaytracing
     public static class SceneSources
     {
         public const int InternalSpaceLayer = 20, IVAKerbalsLayer = 16, EVALayer = 17, PartsLayer = 0, PhysicalObjectsLayer = 19, LocalSceneryLayer = 15;
+        const int UILayer = 5, UIAdditionalLayer = 25;
 
         // Per-renderer facts that don't change from scan to scan, so a scan only does a few cheap native calls per renderer
         class SourceInfo
@@ -21,6 +22,9 @@ namespace KSPRaytracing
 
             public InternalSpace internalSpaceChecked;
             public bool isInternal;
+
+            public bool partChecked;
+            public Part part; // the part the renderer belongs to, if any
 
             public Mesh classifiedMesh;
             public bool classified, usable;
@@ -35,6 +39,52 @@ namespace KSPRaytracing
         const string ParallaxHiddenShader = "Custom/DiscardAll";
 
         const float MaxSceneryExtent = 50000f; // half of 100 km
+
+        // Scenery that only looks solid and casts no shadow: glass drawn with opaque shaders (the VAB's windows, the SPH's
+        // glass walls and roof). Entries "name" (a renderer's object or its mesh) or "mesh:submesh". Settings.shadowlessMeshes.
+        static readonly HashSet<string> shadowlessNames = new HashSet<string>();
+        static readonly Dictionary<string, HashSet<int>> shadowlessSubmeshes = new Dictionary<string, HashSet<int>>();
+
+        public static void SetShadowlessMeshes(string list)
+        {
+            shadowlessNames.Clear();
+            shadowlessSubmeshes.Clear();
+            sourceInfos.Clear(); // classified again
+            if (string.IsNullOrEmpty(list)) return;
+
+            foreach (string raw in list.Split(','))
+            {
+                string entry = raw.Trim();
+                if (entry.Length == 0) continue;
+
+                int colon = entry.LastIndexOf(':');
+                if (colon > 0 && int.TryParse(entry.Substring(colon + 1), out int submesh))
+                {
+                    string mesh = entry.Substring(0, colon).Trim();
+                    if (!shadowlessSubmeshes.TryGetValue(mesh, out var set)) shadowlessSubmeshes[mesh] = set = new HashSet<int>();
+                    set.Add(submesh);
+                }
+                else
+                {
+                    shadowlessNames.Add(entry);
+                }
+            }
+        }
+
+        // Submeshes of this mesh casting no shadow, null if none
+        public static HashSet<int> ShadowlessSubmeshes(Mesh mesh) =>
+            mesh != null && shadowlessSubmeshes.TryGetValue(mesh.name, out var set) ? set : null;
+
+        static bool IsShadowlessRenderer(Renderer renderer)
+        {
+            if (shadowlessNames.Count == 0) return false;
+            int layer = renderer.gameObject.layer;
+            if (layer != LocalSceneryLayer && layer != IVAKerbalsLayer) return false; // scenery and editor props only
+
+            if (shadowlessNames.Contains(renderer.gameObject.name)) return true;
+            Mesh mesh = GetSourceMesh(renderer, out _);
+            return mesh != null && shadowlessNames.Contains(mesh.name);
+        }
 
         static readonly Dictionary<Renderer, SourceInfo> sourceInfos = new Dictionary<Renderer, SourceInfo>();
         static int scansSincePrune = 0;
@@ -93,7 +143,55 @@ namespace KSPRaytracing
 
         // alreadyIncluded: the renderer is in the current scene, it's only dropped below half the minimum pixel size, to
         // avoid rebuilds when hovering around the threshold
-        public static bool IsValidSource(Renderer renderer, int layerMask, float terrainDistance, bool alreadyIncluded)
+        // ignoreSize: no apparent size filter (members of a static batch, see NativeScene.ProcessStaticBatches)
+        // IVA view: the outside models of the active vessel's parts with an interior are left out, the interior (traced in
+        // the world, see NativeScene.TryGetTransform) shades itself, its windows let the sun in. Set by KSPRaytracing.
+        static bool hideIvaShells;
+        public static bool HideIvaShells
+        {
+            get => hideIvaShells;
+            set
+            {
+                if (value == hideIvaShells) return;
+                hideIvaShells = value;
+                SceneRenderers.RequestScan(0);
+            }
+        }
+
+        static bool IsIvaShell(Renderer renderer, SourceInfo info)
+        {
+            if (!hideIvaShells || renderer.gameObject.layer != PartsLayer) return false;
+            if (!info.partChecked)
+            {
+                info.partChecked = true;
+                info.part = renderer.GetComponentInParent<Part>();
+            }
+            Part part = info.part;
+            return part != null && part.internalModel != null && part.vessel != null && part.vessel == FlightGlobals.ActiveVessel;
+        }
+
+        // The layer a renderer is traced as: in editors, the part held by the mouse (and what's attached to it) is moved
+        // off the parts layer so the attach raycasts ignore it, it stays a part
+        public static int EffectiveLayer(Renderer renderer)
+        {
+            int layer = renderer.gameObject.layer;
+            if (layer == PartsLayer || !HighLogic.LoadedSceneIsEditor) return layer;
+            Part held = EditorLogic.SelectedPart;
+            if (held != null && renderer.transform.IsChildOf(held.transform)) return PartsLayer;
+
+            // Parts left detached in the editor aren't on the parts layer either: any part's renderer is a part, except
+            // the part list icons (UI layers)
+            if (layer == UILayer || layer == UIAdditionalLayer) return layer;
+            var info = GetSourceInfo(renderer);
+            if (!info.partChecked)
+            {
+                info.partChecked = true;
+                info.part = renderer.GetComponentInParent<Part>();
+            }
+            return info.part != null ? PartsLayer : layer;
+        }
+
+        public static bool IsValidSource(Renderer renderer, int layerMask, float terrainDistance, bool alreadyIncluded, bool ignoreSize = false)
         {
             if (renderer == null || !renderer.enabled) return false;
 
@@ -101,7 +199,7 @@ namespace KSPRaytracing
             if (!gameObject.activeInHierarchy) return false;
 
             var info = GetSourceInfo(renderer);
-            int layer = gameObject.layer;
+            int layer = EffectiveLayer(renderer);
 
             bool isInternal = false;
             if (RaytracingScene.IncludeInternals && (layer == InternalSpaceLayer || layer == IVAKerbalsLayer) && FlightGlobals.ActiveVessel != null)
@@ -115,6 +213,7 @@ namespace KSPRaytracing
             }
 
             if (!isInternal && (layerMask & (1 << layer)) == 0) return false;
+            if (IsIvaShell(renderer, info)) return false;
 
             // Screen-space helpers (EVE's raymarched cloud quad) have NaN bounds: never real geometry
             Bounds bounds = renderer.bounds;
@@ -141,7 +240,7 @@ namespace KSPRaytracing
                 }
                 if (info.hidden) return false;
             }
-            else if (minPixelSize > 0f && !isInternal &&
+            else if (minPixelSize > 0f && !isInternal && !ignoreSize &&
                      ProjectedPixelSize(bounds) < (alreadyIncluded ? 0.5f * minPixelSize : minPixelSize))
             {
                 return false;
@@ -157,6 +256,49 @@ namespace KSPRaytracing
             }
 
             return info.usable;
+        }
+
+        // Diagnostics (scene renderers check): the first filter of IsValidSource rejecting a renderer, null if it's valid.
+        // Keep in sync with IsValidSource.
+        public static string RejectionReason(Renderer renderer, int layerMask, float terrainDistance)
+        {
+            if (renderer == null) return "destroyed";
+            if (!renderer.enabled) return "renderer disabled";
+            if (!renderer.gameObject.activeInHierarchy) return "inactive";
+
+            var info = GetSourceInfo(renderer);
+            int layer = EffectiveLayer(renderer);
+            bool isInternal = RaytracingScene.IncludeInternals && (layer == InternalSpaceLayer || layer == IVAKerbalsLayer) &&
+                              FlightGlobals.ActiveVessel != null && IsInternalSpaceObject(renderer);
+            if (!isInternal && (layerMask & (1 << layer)) == 0) return $"layer {layer} not traced";
+            if (IsIvaShell(renderer, info)) return "part shell around the IVA";
+
+            Bounds bounds = renderer.bounds;
+            if (!IsFinite(bounds.center) || !IsFinite(bounds.extents)) return "non-finite bounds";
+            if (!info.isTerrain && bounds.extents.sqrMagnitude > MaxSceneryExtent * MaxSceneryExtent) return "planet sized";
+
+            float minPixelSize = RaytracingScene.MinPixelSize;
+            if (info.isTerrain)
+            {
+                if (bounds.SqrDistance(scanCameraPos) > terrainDistance * terrainDistance) return "terrain out of range";
+            }
+            else if (minPixelSize > 0f && !isInternal && !renderer.isPartOfStaticBatch && ProjectedPixelSize(bounds) < minPixelSize)
+            {
+                return "too small on screen";
+            }
+
+            Mesh mesh = info.isSkinned ? ((SkinnedMeshRenderer)renderer).sharedMesh : info.filter != null ? info.filter.sharedMesh : null;
+            if (mesh == null) return "no mesh";
+            if (mesh.vertexCount == 0 || mesh.subMeshCount == 0) return "empty mesh";
+            if (info.isSkinned && !mesh.isReadable) return "skinned, mesh not readable";
+            for (int i = 0; i < mesh.subMeshCount; i++)
+                if (mesh.GetTopology(i) != MeshTopology.Triangles) return "not triangles";
+            if (!info.isTerrain && IsLowerLod(renderer)) return "lower LOD";
+            if (!info.isTerrain && IsShadowlessRenderer(renderer)) return "shadowless mesh (settings)";
+            if (!info.isTerrain && !IsVisibleGeometry(renderer)) return "invisible helper (shader or shadowless effect)";
+            if (info.isTerrain && info.hidden) return "terrain hidden by Parallax";
+
+            return null;
         }
 
         static bool IsUsableMesh(Mesh mesh, bool skinned)
@@ -179,6 +321,8 @@ namespace KSPRaytracing
             var materials = renderer.sharedMaterials;
             if (materials == null || materials.Length == 0) return false;
 
+            if (IsShadowlessRenderer(renderer)) return false;
+
             foreach (var material in materials)
             {
                 if (material == null || material.shader == null) continue;
@@ -189,9 +333,19 @@ namespace KSPRaytracing
                 if (shaderName == "Deferred/DummyForwardShader" || shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask"))
                     return false;
 
+                // Invisible planes that only show the shadows falling on them (the VAB floor's ShadowPlane, just above the
+                // floor): never occluders, they shadowed everything under them
+                if (shaderName.Contains("Invisible Shadow Receiver") || shaderName.Contains("InvisibleShadowReceiver"))
+                    return false;
+
                 // Effects that also opt out of shadows: anything drawn after opaque and alpha test geometry (glows, plumes,
                 // decals, Scatterer's sky sphere at 2900...)
                 if (renderer.shadowCastingMode == ShadowCastingMode.Off && material.renderQueue > (int)RenderQueue.GeometryLast)
+                    return false;
+
+                // Transparent queue, whatever the renderer's shadow setting: additive glows and light pools (the VAB's
+                // floodlight floor quads are "shadows On" with Particles/Additive), glass; Unity casts no sun shadows from them
+                if (material.renderQueue >= (int)RenderQueue.Transparent)
                     return false;
             }
 

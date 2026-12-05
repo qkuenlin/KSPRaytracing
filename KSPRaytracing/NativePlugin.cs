@@ -58,6 +58,8 @@ namespace KSPRaytracing
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
+            public long uploadBytes, scratchBytes; // NVRHI's chunk pools
+            public long processCommitBytes;        // the whole KSP process
         }
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -157,6 +159,16 @@ namespace KSPRaytracing
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
         static SetShadowCameraFn setShadowCamera;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CommitShadowFrameFn(int view);
+        static CommitShadowFrameFn commitShadowFrame;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowStabilizationFn(int view, int frames);
+        static SetShadowStabilizationFn setShadowStabilization;
+
+        // SIGMA's stabilized frames for a view this frame (at most the setting), -1: the setting
+        public static void SetShadowStabilization(int view, int frames)
+        {
+            if (Initialized && setShadowStabilization != null) setShadowStabilization(view, frames);
+        }
         static SetGuideDebugModeFn setGuideDebugMode;
         static SetSigmaFn setSigma;
         static SetSigmaSettingsFn setSigmaSettings;
@@ -238,6 +250,8 @@ namespace KSPRaytracing
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
+            commitShadowFrame = GetExport<CommitShadowFrameFn>(module, "KSPRT_CommitShadowFrame");
+            setShadowStabilization = GetExport<SetShadowStabilizationFn>(module, "KSPRT_SetShadowStabilization");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
             setSigma = GetExport<SetSigmaFn>(module, "KSPRT_SetSigma");
             setSigmaSettings = GetExport<SetSigmaSettingsFn>(module, "KSPRT_SetSigmaSettings");
@@ -395,19 +409,30 @@ namespace KSPRaytracing
 
         // Camera of a shadow view for the denoiser guides, every frame
         static readonly float[] cameraProjection = new float[4], cameraPosition = new float[4], cameraRotation = new float[9], cameraViewProj = new float[16];
-        public static void SetShadowCamera(int view, Camera camera)
+        public static void SetShadowCamera(int view, Camera camera) => SetShadowCamera(view, camera, Matrix4x4.identity);
+
+        // The data of this frame's RenderEventShadows: the view, with a snapshot of the parameters and camera set so far
+        // (read on the render thread, possibly after the main thread set the next frame's)
+        public static System.IntPtr CommitShadowFrame(int view)
+        {
+            int slot = Initialized && commitShadowFrame != null ? commitShadowFrame(view) : -1;
+            return (System.IntPtr)(view + (slot >= 0 ? (slot + 1) << 8 : 0));
+        }
+
+        // spaceToWorld: from the camera's space to the world (IVA: KSP's internal space), identity otherwise
+        public static void SetShadowCamera(int view, Camera camera, Matrix4x4 spaceToWorld)
         {
             if (!Initialized) return;
 
             Matrix4x4 p = camera.projectionMatrix;
             cameraProjection[0] = p.m00; cameraProjection[1] = p.m11; cameraProjection[2] = p.m02; cameraProjection[3] = p.m12;
-            Vector3 position = camera.transform.position;
+            Vector3 position = spaceToWorld.MultiplyPoint3x4(camera.transform.position);
             cameraPosition[0] = position.x; cameraPosition[1] = position.y; cameraPosition[2] = position.z; cameraPosition[3] = camera.nearClipPlane;
-            Matrix4x4 c = camera.cameraToWorldMatrix;
+            Matrix4x4 c = spaceToWorld * camera.cameraToWorldMatrix;
             for (int row = 0; row < 3; row++)
                 for (int column = 0; column < 3; column++)
                     cameraRotation[row * 3 + column] = c[row, column];
-            Matrix4x4 vp = p * camera.worldToCameraMatrix;
+            Matrix4x4 vp = p * camera.worldToCameraMatrix * spaceToWorld.inverse;
             for (int row = 0; row < 4; row++)
                 for (int column = 0; column < 4; column++)
                     cameraViewProj[row * 4 + column] = vp[row, column];
@@ -553,6 +578,7 @@ namespace KSPRaytracing
             if (!Initialized) return;
             setInstances(instances, count);
             InstancesGeneration++;
+
         }
 
         // Pick tool: index in the instance list of a TLAS instance, and that list's generation

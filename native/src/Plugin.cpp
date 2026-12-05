@@ -12,6 +12,7 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <psapi.h>
 
 #include "Bridge/Bridge.h"
 #include "Denoiser/Denoiser.h"
@@ -161,6 +162,7 @@ namespace
         nvrhi::BindingSetHandle resolveBindings;
         uint32_t sigmaFrame = 0;
         bool sigmaHistory = false, sigmaFailed = false;
+        int historyResetLogs = 0;
         float sigmaPrevViewToClip[16] = {}, sigmaPrevWorldToView[16] = {};
         float prevViewProj[16] = {};
         bool hasPrev = false;
@@ -178,6 +180,8 @@ namespace
         float maxDistance = 10000.0f;
         float sunRadius = 0.0f; // apparent angular radius, radians
         int samples = 1;
+        int stabilizedFrames = -1; // SIGMA's stabilized frames for this view (lower while shadows slide), -1: the setting
+        uint64_t instancesGeneration = 0; // the frame's instance list (KSPRT_CommitShadowFrame), 0: the latest
 
         // Camera of the frame (main thread, every frame), for the denoiser guides
         bool hasCamera = false;
@@ -236,12 +240,22 @@ namespace
     {
         bool valid = false;
         float projection[4], cameraPos[4], cameraToWorld[12], viewProj[16];
+        int stabilizedFrames = -1;
     };
     FrameCamera g_frameCameras[MaxShadowViews];
     DebugView g_debugViews[MaxShadowViews];
     DebugViewRequest g_debugRequests[MaxShadowViews];
     ShadowViewRequest g_shadowRequests[MaxShadowViews];
     std::mutex g_shadowMutex;
+
+    // Parameters and camera of each frame, snapshot by KSPRT_CommitShadowFrame on the main thread: the render event
+    // names its slot, so the render thread uses the frame it's drawing even when the main thread is already a frame
+    // ahead (Unity's multithreaded rendering; the IVA camera, drawn last, got the next frame's camera: flickering motion)
+    constexpr int ShadowFrameSlots = 8;
+    uint64_t g_frameInstancesWanted = 0; // render thread: the instance generation of the shadow event being run
+
+    ShadowViewRequest g_shadowFrames[MaxShadowViews][ShadowFrameSlots];
+    int g_shadowFrameNext[MaxShadowViews] = {};
 
     nvrhi::ShaderHandle g_shadowShader;
     nvrhi::BindingLayoutHandle g_shadowLayout;
@@ -479,6 +493,10 @@ namespace
     std::vector<int> g_meshReleases;
     std::vector<InstanceData> g_instances;
     uint64_t g_instancesGeneration = 0;
+    // The last instance lists by generation: a shadow event builds the list of its own frame (KSPRT_CommitShadowFrame),
+    // not one the main thread already sent for the next frame (IVA camera, drawn last: a frame of motion off)
+    constexpr size_t InstanceHistory = 6;
+    std::deque<std::pair<uint64_t, std::vector<InstanceData>>> g_instanceHistory;
 
     // Render thread only
     std::vector<SkinnedMeshData> g_pendingSkinnedMeshes;
@@ -564,11 +582,14 @@ namespace
     // Terrain is one sided for shadow rays (they cull back faces, every other instance disables culling): Parallax
     // displaces the terrain it draws, rays from below our flat quads would otherwise hit their underside
     constexpr uint32_t TerrainMask = 1u << 0; // RaytracingScene.MaskTerrain
+    // Above the instance mask (8 bits) and the category in InstanceID (24 bits): one sided for shadow rays like
+    // terrain (closed building shells, NativeScene.OneSidedFlag)
+    constexpr uint32_t OneSidedFlag = 1u << 24;
 
     nvrhi::rt::InstanceFlags InstanceFlagsFor(uint32_t mask, bool alphaTested)
     {
         nvrhi::rt::InstanceFlags flags = alphaTested ? nvrhi::rt::InstanceFlags::None : nvrhi::rt::InstanceFlags::ForceOpaque;
-        if (!(mask & TerrainMask))
+        if (!(mask & (TerrainMask | OneSidedFlag)))
             flags = flags | nvrhi::rt::InstanceFlags::TriangleCullDisable;
         return flags;
     }
@@ -725,6 +746,7 @@ namespace
     nvrhi::rt::AccelStructHandle g_tlas;
     size_t g_tlasCapacity = 0;
     uint64_t g_tlasGeneration = ~0ull;
+    uint32_t g_tlasViewsUsed = 0; // shadow views that used the current build: a view using it again had a frame without movement
     uint32_t g_tlasInstances = 0, g_tlasMissingBlas = 0, g_tlasBuilds = 0;
 
     // Pick tool: index in the instance list C# sent of every TLAS instance, for the last TLAS build
@@ -746,7 +768,18 @@ namespace
         int32_t staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
         int32_t blasBuilds, refits, rebuilds, posed; // last frame
         int64_t staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
+        int64_t uploadBytes, scratchBytes; // NVRHI's chunk pools (upload: CPU visible, scratch: AS builds)
+        int64_t processCommitBytes;        // the whole process (KSP), committed memory
     };
+
+    int64_t ProcessCommitBytes()
+    {
+        PROCESS_MEMORY_COUNTERS_EX counters = {};
+        counters.cb = sizeof(counters);
+        if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+            return 0;
+        return static_cast<int64_t>(counters.PrivateUsage);
+    }
 
     // One set of timer queries per command list, a few in flight
     struct TimerSet
@@ -833,6 +866,7 @@ namespace
             g_meshFallbacks.clear();
             g_meshReleases.clear();
             g_instances.clear();
+            g_instanceHistory.clear();
             g_skinnedMeshRequests.clear();
             g_skinnedInstanceRequests.clear();
             g_poses.clear();
@@ -1279,7 +1313,7 @@ namespace
     }
 
     // Render thread: picks up new textures and the parameters for a shadow view, returns false when it has no textures
-    bool UpdateShadowView(int index, ShadowConstants& constants)
+    bool UpdateShadowView(int index, int slot, ShadowConstants& constants)
     {
         ID3D11Texture2D* input = nullptr;
         ID3D11Texture2D* mask = nullptr;
@@ -1297,17 +1331,21 @@ namespace
                 request.input = request.mask = request.guide = nullptr;
                 request.pending = false;
             }
-            memcpy(constants.lightDir, request.lightDir, sizeof(constants.lightDir));
-            constants.maxDistance = request.maxDistance;
+            // This frame's snapshot, or the latest parameters (events without a slot)
+            const ShadowViewRequest& params = slot >= 0 && slot < ShadowFrameSlots ? g_shadowFrames[index][slot] : request;
+            memcpy(constants.lightDir, params.lightDir, sizeof(constants.lightDir));
+            constants.maxDistance = params.maxDistance;
 
             FrameCamera& camera = g_frameCameras[index];
-            camera.valid = request.hasCamera;
-            memcpy(camera.projection, request.projection, sizeof(camera.projection));
-            memcpy(camera.cameraPos, request.cameraPos, sizeof(camera.cameraPos));
-            memcpy(camera.cameraToWorld, request.cameraToWorld, sizeof(camera.cameraToWorld));
-            memcpy(camera.viewProj, request.viewProj, sizeof(camera.viewProj));
-            constants.cosSunRadius = request.sunRadius > 0.0f ? std::cos(std::min(request.sunRadius, 0.5f)) : 1.0f;
-            constants.samples = static_cast<uint32_t>(std::clamp(request.samples, 1, 64));
+            camera.valid = params.hasCamera;
+            memcpy(camera.projection, params.projection, sizeof(camera.projection));
+            memcpy(camera.cameraPos, params.cameraPos, sizeof(camera.cameraPos));
+            memcpy(camera.cameraToWorld, params.cameraToWorld, sizeof(camera.cameraToWorld));
+            memcpy(camera.viewProj, params.viewProj, sizeof(camera.viewProj));
+            camera.stabilizedFrames = params.stabilizedFrames;
+            g_frameInstancesWanted = slot >= 0 ? params.instancesGeneration : 0;
+            constants.cosSunRadius = params.sunRadius > 0.0f ? std::cos(std::min(params.sunRadius, 0.5f)) : 1.0f;
+            constants.samples = static_cast<uint32_t>(std::clamp(params.samples, 1, 64));
             static uint32_t frame = 0;
             constants.frame = frame++;
         }
@@ -2599,7 +2637,7 @@ namespace
             g_commandList->writeBuffer(g_prevTransformBuffer, g_prevTransformData.data(), g_prevTransformData.size() * sizeof(float));
     }
 
-    void BuildScene(const std::vector<MeshGeometry>& ready, const std::vector<TextureData>& readyTextures)
+    void BuildScene(const std::vector<MeshGeometry>& ready, const std::vector<TextureData>& readyTextures, int view, uint64_t wantedGeneration)
     {
         EnsurePools();
         UploadTextures(readyTextures);
@@ -2675,8 +2713,22 @@ namespace
         {
             std::lock_guard<std::mutex> lock(g_sceneMutex);
             generation = g_instancesGeneration;
-            if (generation != g_tlasGeneration)
-                g_frameInstances = g_instances;
+            const std::vector<InstanceData>* list = &g_instances;
+            if (wantedGeneration != 0)
+            {
+                for (const auto& entry : g_instanceHistory)
+                    if (entry.first == wantedGeneration)
+                    {
+                        generation = entry.first;
+                        list = &entry.second;
+                        break;
+                    }
+            }
+            // Never back to an older list than the one built (events run in order, this is only a safety)
+            if (g_tlasGeneration != ~0ull && generation < g_tlasGeneration)
+                generation = g_tlasGeneration;
+            else if (generation != g_tlasGeneration)
+                g_frameInstances = *list;
             memcpy(camera, g_cameraPosition, sizeof(camera));
         }
 
@@ -2685,8 +2737,12 @@ namespace
         {
             UploadGeometryInfos();
 
-            // Same instance list as the last build: nothing moved since
-            if (!g_prevTransformsStill)
+            // Same instance list as the last build. Another view of the same frame: keeps the previous transforms of the
+            // build. The same view again: a frame without a new list, nothing moved since.
+            const uint32_t viewBit = view >= 0 && view < 32 ? (1u << view) : 0u;
+            const bool sameView = (g_tlasViewsUsed & viewBit) != 0;
+            g_tlasViewsUsed |= viewBit;
+            if (sameView && !g_prevTransformsStill)
             {
                 g_prevTransformData.clear();
                 for (const auto& desc : g_instanceDescs)
@@ -2697,6 +2753,7 @@ namespace
             return;
         }
         g_tlasGeneration = generation;
+        g_tlasViewsUsed = view >= 0 && view < 32 ? (1u << view) : 0u;
         g_forceTlasRebuild = false;
 
         g_instanceDescs.clear();
@@ -2901,7 +2958,10 @@ namespace
                 std::to_string(g_textures.size()) + " alpha textures, " + std::to_string(g_geometryInfos.size()) + " alpha geometries, " +
                 std::to_string(g_scatterGroups.size()) + " scatter groups (" + std::to_string(g_tlasScatterInstances) + " instances, " +
                 std::to_string(g_tlasClutterInstances) + " ground clutter), " +
-                std::to_string(g_readbacks.size()) + " being read back, " + std::to_string(g_staleReadbacks) + " stale readbacks read again");
+                std::to_string(g_readbacks.size()) + " being read back, " + std::to_string(g_staleReadbacks) + " stale readbacks read again; " +
+                "NVRHI upload " + std::to_string(g_commandList->getInternalMemoryUsage().uploadBytes / (1024 * 1024)) + " MB, scratch " +
+                std::to_string(g_commandList->getInternalMemoryUsage().scratchBytes / (1024 * 1024)) + " MB, process committed " +
+                std::to_string(ProcessCommitBytes() / (1024 * 1024)) + " MB");
     }
 
     uint64_t AccelStructBytes(nvrhi::rt::IAccelStruct* as)
@@ -2988,6 +3048,13 @@ namespace
         for (const auto& instance : g_skinnedInstances)
             stats.skinnedBytes += BufferBytes(instance.second.bones) + BufferBytes(instance.second.posed) + AccelStructBytes(instance.second.blas);
         stats.tlasBytes = AccelStructBytes(g_tlas);
+        if (g_commandList)
+        {
+            nvrhi::CommandListMemoryUsage usage = g_commandList->getInternalMemoryUsage();
+            stats.uploadBytes = static_cast<int64_t>(usage.uploadBytes);
+            stats.scratchBytes = static_cast<int64_t>(usage.scratchBytes);
+        }
+        stats.processCommitBytes = ProcessCommitBytes();
 
         for (int i = 0; i < MaxShadowViews; i++)
         {
@@ -3126,8 +3193,11 @@ namespace
 
     // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
     // mask, D3D11 copies it back into Unity's mask texture. The shared fence orders both directions on the GPU.
-    void RenderShadows(int index)
+    // data: the view index, + (frame slot + 1) << 8 (KSPRT_CommitShadowFrame)
+    void RenderShadows(intptr_t data)
     {
+        const int index = static_cast<int>(data & 0xFF);
+        const int slot = static_cast<int>((data >> 8) & 0xFF) - 1;
         if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
             return;
 
@@ -3135,7 +3205,7 @@ namespace
         CollectRetired();
 
         ShadowConstants constants = {};
-        if (!UpdateShadowView(index, constants))
+        if (!UpdateShadowView(index, slot, constants))
             return;
 
         ShadowView& view = g_shadowViews[index];
@@ -3161,7 +3231,7 @@ namespace
         g_commandList->open();
         BeginTimers();
 
-        BuildScene(ready, readyTextures);
+        BuildScene(ready, readyTextures, index, g_frameInstancesWanted);
         if (!g_tlas || !g_geometryBuffer || !g_uvPool.buffer)
         {
             EndTimers();
@@ -3315,7 +3385,9 @@ namespace
             {
                 std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
                 frame.planeDistanceSensitivity = g_sigmaTuning.planeDistanceSensitivity;
-                frame.maxStabilizedFrameNum = g_sigmaTuning.maxStabilizedFrameNum;
+                frame.maxStabilizedFrameNum = camera.stabilizedFrames >= 0
+                    ? std::min(g_sigmaTuning.maxStabilizedFrameNum, static_cast<uint32_t>(camera.stabilizedFrames))
+                    : g_sigmaTuning.maxStabilizedFrameNum;
                 frame.disocclusionThreshold = g_sigmaTuning.disocclusionThreshold;
                 frame.splitScreen = g_sigmaTuning.splitScreen;
             }
@@ -3373,6 +3445,13 @@ namespace
         }
         else
         {
+            // Diagnostics: a frame without denoising (the history restarts afterwards: a visible pop)
+            if (view.sigmaHistory && (constants.flags & 1u) && view.historyResetLogs < 40)
+            {
+                view.historyResetLogs++;
+                Log("shadow view " + std::to_string(index) + ": SIGMA skipped a frame (guides " + (guidesRan ? "ran" : "didn't run") +
+                    ", camera " + (camera.valid ? "valid" : "invalid") + ", guides debug " + (guidesDebug ? "on" : "off") + "), history restarts");
+            }
             view.sigmaHistory = false; // history restarts when denoising resumes
         }
 
@@ -3462,7 +3541,7 @@ namespace
 
         switch (eventId)
         {
-        case RenderEvent_Shadows: RenderShadows(static_cast<int>(reinterpret_cast<intptr_t>(data))); break;
+        case RenderEvent_Shadows: RenderShadows(reinterpret_cast<intptr_t>(data)); break;
         default: break;
         }
     }
@@ -3609,6 +3688,29 @@ KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const
     memcpy(request.viewProj, viewProj, sizeof(request.viewProj));
 }
 
+// Snapshots the view's current parameters and camera for this frame's render event, returns the slot to pass with it
+KSPRT_EXPORT int KSPRT_CommitShadowFrame(int view)
+{
+    if (view < 0 || view >= MaxShadowViews) return -1;
+
+    uint64_t instancesGeneration;
+    {
+        std::lock_guard<std::mutex> sceneLock(g_sceneMutex);
+        instancesGeneration = g_instancesGeneration;
+    }
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    const int slot = g_shadowFrameNext[view];
+    g_shadowFrameNext[view] = (slot + 1) % ShadowFrameSlots;
+
+    ShadowViewRequest& frame = g_shadowFrames[view][slot];
+    frame = g_shadowRequests[view];
+    frame.input = frame.mask = frame.guide = nullptr; // textures stay with the request
+    frame.pending = false;
+    frame.instancesGeneration = instancesGeneration;
+    return slot;
+}
+
 // SIGMA tuning: plane distance sensitivity, stabilized frames (0-7), disocclusion threshold, split screen (0-1, noisy
 // input left of it)
 KSPRT_EXPORT void KSPRT_SetSigmaSettings(float planeDistanceSensitivity, int maxStabilizedFrameNum, float disocclusionThreshold, float splitScreen)
@@ -3647,6 +3749,16 @@ KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, fl
     request.maxDistance = maxDistance;
     request.sunRadius = sunRadius;
     request.samples = samples;
+}
+
+// SIGMA's stabilized frames for a view this frame, at most the setting (-1: the setting). Lowered while the sun turns
+// relative to the vessel: its shadows slide over surfaces the motion vectors follow, the history would lag behind
+KSPRT_EXPORT void KSPRT_SetShadowStabilization(int view, int frames)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    g_shadowRequests[view].stabilizedFrames = frames;
 }
 
 // World debug view of a shadow view: Unity's output texture (ARGBFloat RenderTexture, GetNativeTexturePtr), adopted
@@ -3897,6 +4009,8 @@ KSPRT_EXPORT void KSPRT_SetInstances(const InstanceData* instances, int count)
     std::lock_guard<std::mutex> lock(g_sceneMutex);
     g_instances.assign(instances, instances + (count > 0 && instances ? count : 0));
     g_instancesGeneration++;
+    g_instanceHistory.emplace_back(g_instancesGeneration, g_instances);
+    while (g_instanceHistory.size() > InstanceHistory) g_instanceHistory.pop_front();
 }
 
 // Enables the D3D12 debug layer for the next KSPRT_Initialize (slow, development only)

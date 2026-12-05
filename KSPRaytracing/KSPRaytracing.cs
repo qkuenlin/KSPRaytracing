@@ -44,6 +44,10 @@ namespace KSPRaytracing
             NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
+            SceneSources.SetShadowlessMeshes(settings.shadowlessMeshes);
+            NativeScene.GlassMaterials.Clear();
+            foreach (string name in (settings.glassMaterials ?? "").Split(','))
+                if (name.Trim().Length > 0) NativeScene.GlassMaterials.Add(name.Trim());
 
             if (!settings.useRaytracedShadows)
             {
@@ -120,6 +124,12 @@ namespace KSPRaytracing
 
         void Update()
         {
+            // IVA view: the parts around the interior are left out of the scene, the interior shades itself
+            CameraManager cameras = CameraManager.Instance;
+            SceneSources.HideIvaShells = settings != null && settings.ivaShadows && settings.includeIVA && HighLogic.LoadedSceneIsFlight &&
+                                         cameras != null && (cameras.currentCameraMode == CameraManager.CameraMode.IVA ||
+                                                             cameras.currentCameraMode == CameraManager.CameraMode.Internal);
+
             NativePlugin.DrainLog();
             // Real time, not game time: also marks frames for the native GPU timer, which needs it to change every frame
             NativePlugin.SetTime(Time.realtimeSinceStartup);
@@ -185,7 +195,9 @@ namespace KSPRaytracing
                 $"  candidates: {SceneRenderers.GroupCount} groups, {SceneRenderers.SnapshotCount} scene snapshot, {SceneRenderers.TerrainCount} terrain quads\n" +
                 $"GPU memory: {Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)}\n" +
                 $"  BLAS {Megabytes(latest.staticBlasBytes)}, geometry {Megabytes(latest.staticGeometryBytes)}, skinned {Megabytes(latest.skinnedBytes)}\n" +
-                $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}";
+                $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}\n" +
+                $"  NVRHI upload {Megabytes(latest.uploadBytes)}, scratch {Megabytes(latest.scratchBytes)}\n" +
+                $"KSP committed memory: {Megabytes(latest.processCommitBytes)}";
         }
 
         // Master switch: off stops everything (no scene updates, no plugin events, no waits on D3D12) and, on D3D11,
@@ -380,6 +392,10 @@ namespace KSPRaytracing
             Camera internalCamera = Utils.FindCamera("InternalCamera");
             if (internalCamera != null && internalCamera.GetComponent<RTWorldDebugOverlay>() == null)
                 internalCamera.gameObject.AddComponent<RTWorldDebugOverlay>();
+
+            // Its own shadow view, traced in the world (RaytracedShadows.internalSpace)
+            if (settings.ivaShadows && settings.includeIVA && RaytracedShadows.NativeMode)
+                AddRaytracedShadows(internalCamera);
         }
 
         void OnGUI()

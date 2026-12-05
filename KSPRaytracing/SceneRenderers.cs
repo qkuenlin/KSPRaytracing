@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 
 namespace KSPRaytracing
@@ -181,6 +182,7 @@ namespace KSPRaytracing
         static void OnLevelWasLoaded()
         {
             Clear();
+            detachedDirty = true;
             NativeScene.OnSceneLoaded();
             snapshotFrames.Add(Time.frameCount);
             snapshotFrames.Add(Time.frameCount + SnapshotDelayFrames);
@@ -194,7 +196,7 @@ namespace KSPRaytracing
         }
 
         // Events can come in bursts (a part unpacked per part of a vessel): one request per frame
-        static void RequestScan(int delay = 1)
+        public static void RequestScan(int delay = 1)
         {
             int frame = Time.frameCount + delay;
             if (!scanFrames.Contains(frame)) scanFrames.Add(frame);
@@ -233,7 +235,28 @@ namespace KSPRaytracing
         {
             foreach (var kv in groups)
                 if (kv.Key is ShipConstruct || kv.Key is Part) kv.Value.dirty = true;
+            detachedDirty = true;
             RequestScan();
+        }
+
+        // Editors: parts left detached (neither the ship nor held), each the root of its own assembly. Found by a search
+        // of the scene's parts when the editor changes (on layer 1 meanwhile, so not in the snapshot either); the part
+        // list icons (UI layers) aren't parts of the scene.
+        static readonly List<Part> detachedParts = new List<Part>();
+        static bool detachedDirty = true;
+
+        static void FindDetachedParts(ShipConstruct ship, Part held)
+        {
+            detachedDirty = false;
+            detachedParts.Clear();
+            foreach (Part part in Object.FindObjectsOfType<Part>())
+            {
+                if (part == null || part.parent != null || part == held) continue;
+                int layer = part.gameObject.layer;
+                if (layer == 5 || layer == 25) continue;
+                if (ship != null && ship.parts.Contains(part)) continue;
+                detachedParts.Add(part);
+            }
         }
 
         // ------------------------------------------------------------------------------------------------------------
@@ -266,6 +289,11 @@ namespace KSPRaytracing
                 Part selected = EditorLogic.SelectedPart;
                 if (selected != null && (ship == null || !ship.parts.Contains(selected)))
                     UseGroup(selected, selected.transform, null);
+
+                if (detachedDirty) FindDetachedParts(ship, selected);
+                foreach (Part part in detachedParts)
+                    if (part != null && part != selected && part.parent == null)
+                        UseGroup(part, part.transform, null);
             }
 
             // Groups gone (vessels unloaded or destroyed, parts dropped)
@@ -437,19 +465,40 @@ namespace KSPRaytracing
             var missed = new List<string>();
             int missedCount = 0;
 
+            // Every renderer left out, by the filter that rejected it, with a few names
+            var rejected = new Dictionary<string, List<string>>();
+            var rejectedCounts = new Dictionary<string, int>();
+
+            string Describe(Renderer renderer) =>
+                $"{renderer.name} (layer {renderer.gameObject.layer}, parent {(renderer.transform.parent != null ? renderer.transform.parent.name : "none")})";
+
             void Check(Renderer renderer)
             {
-                if (renderer == null || collected.Contains(renderer)) return;
-                if (!SceneSources.IsValidSource(renderer, NativeScene.LastLayerMask, NativeScene.LastTerrainDistance, false)) return;
+                if (renderer == null) return;
+
+                string reason = SceneSources.RejectionReason(renderer, NativeScene.LastLayerMask, NativeScene.LastTerrainDistance);
+                if (reason != null)
+                {
+                    if (reason == "renderer disabled" || reason == "inactive") return;
+                    rejectedCounts[reason] = rejectedCounts.TryGetValue(reason, out int n) ? n + 1 : 1;
+                    if (!rejected.TryGetValue(reason, out var names)) rejected[reason] = names = new List<string>();
+                    if (names.Count < 6) names.Add(Describe(renderer));
+                    return;
+                }
+
+                if (collected.Contains(renderer)) return;
 
                 missedCount++;
                 if (missed.Count < 20)
-                    missed.Add($"{renderer.name} (layer {renderer.gameObject.layer}, parent {(renderer.transform.parent != null ? renderer.transform.parent.name : "none")})");
+                    missed.Add(Describe(renderer));
             }
 
             foreach (var renderer in Object.FindObjectsOfType<MeshRenderer>()) Check(renderer);
             if (includeSkinned)
                 foreach (var renderer in Object.FindObjectsOfType<SkinnedMeshRenderer>()) Check(renderer);
+
+            foreach (var entry in rejectedCounts.OrderByDescending(e => e.Value))
+                Debug.Log($"[KSPRaytracing] Scene renderers check: {entry.Value} left out: {entry.Key}, e.g. {string.Join(", ", rejected[entry.Key])}");
 
             if (missedCount == 0)
                 Debug.Log($"[KSPRaytracing] Scene renderers check: nothing missed ({collected.Count} collected)");

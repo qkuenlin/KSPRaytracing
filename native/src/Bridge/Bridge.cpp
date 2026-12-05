@@ -49,6 +49,9 @@ namespace
     // Shared fence, one increasing value for both directions
     ComPtr<ID3D12Fence> g_fence12;
     ComPtr<ID3D11Fence> g_fence11;
+    // D3D11 only: orders the copies into shared textures after the work before them (KSPD3D12_CopyToShared)
+    ComPtr<ID3D11Fence> g_copyFence;
+    uint64_t g_copyFenceValue = 0;
     std::atomic<uint64_t> g_fenceValue { 0 };
 
     int g_clients = 0;
@@ -218,6 +221,8 @@ namespace
         CollectReleasedTextures(true);
 
         g_fence11.Reset();
+        g_copyFence.Reset();
+        g_copyFenceValue = 0;
         g_fence12.Reset();
         g_queue.Reset();
         g_device.Reset();
@@ -362,6 +367,8 @@ KSPD3D12_API bool KSPD3D12_Initialize(void* d3d11Resource)
     if (FAILED(hr))
         return Fail("CreateSharedHandle (fence) " + Hex(hr));
 
+    if (FAILED(g_d3d11Device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_copyFence))))
+        g_copyFence.Reset(); // the copies then go without it
     hr = g_d3d11Device->OpenSharedFence(fenceHandle, IID_PPV_ARGS(&g_fence11));
     CloseHandle(fenceHandle);
     if (FAILED(hr))
@@ -432,6 +439,8 @@ KSPD3D12_API uint64_t KSPD3D12_D3D11ToD3D12()
     uint64_t value = ++g_fenceValue;
     g_d3d11Context->Signal(g_fence11.Get(), value);
     g_d3d11Context->Flush(); // submit the work and the signal now, D3D12 waits for them
+
+
     g_queue->Wait(g_fence12.Get(), value);
     CollectReleasedTextures(false);
     return value;
@@ -541,8 +550,18 @@ KSPD3D12_API void KSPD3D12_GetTextureInfo(KSPD3D12_SharedTexture* texture, uint3
 
 KSPD3D12_API void KSPD3D12_CopyToShared(KSPD3D12_SharedTexture* texture)
 {
-    if (texture && g_d3d11Context)
-        g_d3d11Context->CopyResource(texture->shared11.Get(), texture->unityTexture.Get());
+    if (!texture || !g_d3d11Context) return;
+
+    // The copy read Unity's texture before the draw that had just written it landed now and then (IVA camera: the
+    // previous frame's ray origins, shadows a frame off; the driver doesn't order the copy after it on its own). The
+    // context signals and waits on a fence of its own first: the copy starts once the work before it is complete.
+    if (g_copyFence)
+    {
+        const uint64_t value = ++g_copyFenceValue;
+        g_d3d11Context->Signal(g_copyFence.Get(), value);
+        g_d3d11Context->Wait(g_copyFence.Get(), value);
+    }
+    g_d3d11Context->CopyResource(texture->shared11.Get(), texture->unityTexture.Get());
 }
 
 KSPD3D12_API void KSPD3D12_CopyFromShared(KSPD3D12_SharedTexture* texture)
