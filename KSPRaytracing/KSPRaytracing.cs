@@ -45,6 +45,7 @@ namespace KSPRaytracing
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
             SceneSources.SetShadowlessMeshes(settings.shadowlessMeshes);
+            NativeScene.VertexDataForAll = settings.rtgi;
             NativeScene.GlassMaterials.Clear();
             foreach (string name in (settings.glassMaterials ?? "").Split(','))
                 if (name.Trim().Length > 0) NativeScene.GlassMaterials.Add(name.Trim());

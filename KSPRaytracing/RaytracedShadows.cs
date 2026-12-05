@@ -27,7 +27,8 @@ namespace KSPRaytracing
         public static bool ShowRawMask = false;
 
         // Keep in sync with WorldDebug.shader
-        public enum WorldDebugMode { Shaded, Normals, Distance, SunShadow, Categories, InstanceIds }
+        // Albedo, SmoothNormals, Lit: native mode with rtgi (the surfaces' vertex data and materials)
+        public enum WorldDebugMode { Shaded, Normals, Distance, SunShadow, Categories, InstanceIds, Albedo, SmoothNormals, Lit }
 
         static WorldDebugMode worldDebugMode = WorldDebugMode.Shaded;
 

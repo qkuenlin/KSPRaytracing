@@ -1,7 +1,8 @@
 // Debug view of the native ray tracing world: primary rays from the camera into the scene's TLAS. Writes the texture
 // KSPRaytracing/WorldDebug.shader displays (same as DebugRayGen in RaytracedShadows.raytrace for the Unity backend):
 //   x = hit distance (-1 on miss), y = sun visibility at the hit point,
-//   z = category mask of the hit instance (its InstanceID), or the instance index + 1 in the InstanceIds mode,
+//   z = category mask of the hit instance (its InstanceID), or the instance index + 1 in the InstanceIds mode, or the
+//       color of the surface modes (Albedo, SmoothNormals, Lit: RGB8 packed in 24 bits, r in the low byte),
 //   w = TLAS instance index + 1 of the hit (0 on miss), for the pick tool.
 
 #include "AlphaTest.hlsli"
@@ -28,11 +29,21 @@ struct Constants
 ConstantBuffer<Constants> g_Constants : register(b0);
 
 static const uint ModeInstanceIds = 5;
+static const uint ModeAlbedo = 6;        // the material's main texture * color, unlit
+static const uint ModeSmoothNormals = 7; // interpolated vertex normals, world space
+static const uint ModeLit = 8;           // albedo lit by the sun with the smooth normals and ray traced shadows
 // Or'd into mode: the center pixel traces the shadow pass's own ray (origin from Input) instead, and writes
 // x = hit distance (negative for a back face, 0 if lit), y = visibility, z = origin valid (Input.w), w = instance + 1
 static const uint PickShadowCasterFlag = 256;
 // Or'd into mode: the center pixel's z is the hit triangle's index in its geometry (pick tool), instead of the category
 static const uint PickPrimitiveFlag = 512;
+
+// RGB8 in a float's exact integer range (24 bits), r in the low byte (WorldDebug.shader unpacks it)
+float PackColor(float3 color)
+{
+    uint3 c = (uint3)round(saturate(color) * 255.0);
+    return (float)(c.r | (c.g << 8) | (c.b << 16));
+}
 
 // Pick tool: instance + 1 and the BLAS geometry (submesh) hit, exact in a float (instances < 2^18, geometries < 64)
 float PickCode(uint instance, uint geometry)
@@ -110,6 +121,22 @@ void main(uint3 id : SV_DispatchThreadID)
 
     uint mode = g_Constants.mode & 0xFF;
     float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
+    if (mode >= ModeAlbedo && mode <= ModeLit)
+    {
+        Surface surface = GetSurface(query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
+                                     query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
+                                     (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
+                                     query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
+                                     t * 2.0 / (p.y * g_Constants.height)); // a pixel's cone: its angle (from the vertical fov) times the distance
+        float3 color;
+        if (mode == ModeAlbedo)
+            color = surface.albedo;
+        else if (mode == ModeSmoothNormals)
+            color = surface.normal * 0.5 + 0.5;
+        else
+            color = surface.albedo * (0.2 + 0.8 * saturate(dot(surface.normal, g_Constants.lightDir)) * visibility);
+        info = PackColor(color);
+    }
     if ((g_Constants.mode & PickPrimitiveFlag) && id.x == g_Constants.width / 2 && id.y == g_Constants.height / 2)
         info = (float)query.CommittedPrimitiveIndex();
     Output[id.xy] = float4(t, visibility, info, PickCode(instance, query.CommittedGeometryIndex()));

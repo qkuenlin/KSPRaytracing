@@ -271,7 +271,11 @@ namespace
 
     enum PositionFormat { PositionFloat32 = 0, PositionFloat16 = 1 };
 
-    enum UvFormat { UvNone = 0, UvFloat32 = 1, UvFloat16 = 2 };
+    // Vertex attributes read back for the vertex data (KSPRT_RegisterMesh), their component counts and formats
+    enum VertexAttribute { AttributeUv = 0, AttributeNormal = 1, AttributeColor = 2, AttributeUv1 = 3, AttributeCount = 4 };
+    constexpr int AttributeComponents[AttributeCount] = { 2, 3, 4, 2 };
+    const char* const AttributeNames[AttributeCount] = { "UV", "normal", "color", "UV1" };
+    enum AttributeFormat { FormatNone = 0, FormatFloat32 = 1, FormatFloat16 = 2, FormatUNorm8 = 3 };
 
     struct MeshRequest
     {
@@ -281,9 +285,15 @@ namespace
         bool index32 = false;
         std::vector<int> submeshes; // index start, index count, base vertex per submesh
 
-        // Alpha testing data (only for meshes used with alpha cut materials): UV0 stream
-        ComPtr<ID3D11Buffer> uvBuffer; // may be the position stream
-        int uvStride = 0, uvOffset = 0, uvFormat = UvNone;
+        // Vertex data (meshes used with alpha cut materials, every mesh with RTGI): UVs, normals and colors per triangle
+        // corner in the vertex data pool, from their streams (each may be missing: zero UVs, face normals, white)
+        bool vertexData = false;
+        struct Attribute
+        {
+            ComPtr<ID3D11Buffer> buffer; // the stream's, may be the position stream or another attribute's
+            int stride = 0, offset = 0, format = FormatNone;
+        };
+        Attribute attributes[AttributeCount];
 
         // Mesh.bounds (center, extents) when registered: the positions read back must match them. Unity uploads a
         // modified mesh lazily, so a copy issued before the upload reads the buffer's previous content (PQS reuses
@@ -300,17 +310,23 @@ namespace
     struct MeshReadback
     {
         MeshRequest request; // Unity's buffers kept until the content is accepted (see MeshRequest::bounds)
-        ComPtr<ID3D11Buffer> vertexStaging, indexStaging, uvStaging; // uvStaging null when in the position stream
+        ComPtr<ID3D11Buffer> vertexStaging, indexStaging;
+        std::vector<ComPtr<ID3D11Buffer>> streamStaging; // attribute streams other than the positions', one per buffer
+        int attributeStream[AttributeCount] = { -1, -1, -1, -1 }; // -1: none, 0: the position stream, n: streamStaging[n - 1]
     };
 
-    // Positions (float3) and 32 bit indices of a mesh read back, waiting for its BLAS build, and its UVs (half2) when
-    // it's used with alpha cut materials
+    // Positions (float3) and 32 bit indices of a mesh read back, waiting for its BLAS build, and its vertex data when
+    // requested: UVs (half2) and normals (oct16), each empty when the mesh has none
     struct MeshGeometry
     {
         int id = 0;
         std::vector<float> positions;
         std::vector<uint32_t> indices;
-        std::vector<uint32_t> uvs; // R16G16_FLOAT per vertex, empty without alpha data
+        bool vertexData = false;
+        std::vector<uint32_t> uvs;     // R16G16_FLOAT per vertex
+        std::vector<uint32_t> uvs1;    // R16G16_FLOAT per vertex, only when requested (materials with a mask on UV1)
+        std::vector<uint16_t> normals; // octahedral, 2 x snorm8 per vertex (EncodeOct16)
+        std::vector<uint16_t> colors;  // RGB565 per vertex
         struct Range { uint32_t indexStart, indexCount, baseVertex, submesh; };
         std::vector<Range> ranges;
         uint32_t vertexCount = 0;
@@ -333,10 +349,19 @@ namespace
     // Keep in sync with NativeScene.MaterialEntry (C#)
     struct MaterialEntry
     {
-        int32_t textureId; // < 0: opaque submesh
+        int32_t textureId;        // alpha test texture, < 0: opaque submesh
         float cutoff;
-        float st[4];       // _MainTex_ST
+        float st[4];              // _MainTex_ST (both textures)
+        int32_t albedoTextureId;  // _MainTex, < 0: none (color only)
+        float color[4];           // _Color
+        uint32_t flags;           // MaterialFlags
+        int32_t albedo2TextureId; // MaterialBlend: the second texture, < 0: none (color2 only)
+        int32_t maskTextureId;    // MaterialBlend: lerp(first, second, mask.r), < 0: none (the first only)
+        float st2[4], color2[4], maskSt[4];
     };
+
+    // Keep in sync with AlphaTest.hlsli and NativeScene.MaterialFlags
+    enum MaterialFlags : uint32_t { MaterialVertexColor = 1, MaterialBlend = 2, MaterialFirstObjectXZ = 4 };
 
     struct TextureRequest
     {
@@ -347,18 +372,20 @@ namespace
     struct TextureReadback
     {
         int id;
-        ComPtr<ID3D11Texture2D> staging;
+        ComPtr<ID3D11Texture2D> staging; // the chain from the first mip read back (512 px at most) to 1x1
         nvrhi::Format format;
-        UINT width, height;
+        UINT width, height, mips;
         bool compressed;
     };
 
+    // A texture read back, mip by mip (format UNKNOWN: not usable, a placeholder without slot)
     struct TextureData
     {
         int id;
         nvrhi::Format format;
-        UINT width, height, rowPitch;
-        std::vector<uint8_t> data;
+        UINT width, height;
+        std::vector<UINT> rowPitches;
+        std::vector<std::vector<uint8_t>> mips;
     };
 
     struct NativeTexture
@@ -371,12 +398,23 @@ namespace
     // Keep in sync with GeometryInfo in AlphaTest.hlsli
     struct GeometryInfo
     {
-        uint32_t uvStart; // 3 UVs per triangle
-        uint32_t textureSlot;
+        uint32_t dataStart;  // vertex data of the geometry's first triangle (dataLayout's stride each), ~0 = none
+        uint32_t alphaSlot;  // alpha test texture, ~0 = opaque
         float cutoff;
-        uint32_t padding;
+        uint32_t albedoSlot; // ~0 = none (color only)
         float st[4];
+        float color[4];
+        uint32_t flags;      // MaterialFlags
+        uint32_t albedo2Slot, maskSlot;
+        uint32_t dataLayout; // the mesh's vertex data layout (see StoreVertexData)
+        float st2[4], color2[4], maskSt[4];
+        float uvDensity[2];  // UV0 and UV1 units per object space meter (texture levels from the rays' footprint)
+        float padding[2];
     };
+
+    // Vertex data layout of a mesh (see StoreVertexData): stride per triangle in uints (low 8 bits), and which
+    // attributes it has (VertexHas* << 8). Keep in sync with AlphaTest.hlsli.
+    enum VertexDataLayout : uint32_t { VertexHasUv0 = 1, VertexHasUv1 = 2, VertexHasColors = 4 };
 
     // First fit allocator of element ranges, for the pools
     struct RangeAllocator
@@ -624,10 +662,12 @@ namespace
     uint32_t g_textureSlotNext = 0;
     std::vector<uint32_t> g_freeTextureSlots;
 
-    GeometryPool g_uvPool = { "alpha UV pool", 4, nvrhi::Format::RG16_FLOAT, nullptr, {} };
+    GeometryPool g_vertexDataPool = { "vertex data pool", 4, nvrhi::Format::R32_UINT, nullptr, {} };
 
-    // Geometry infos per (mesh, material set) used by instances, rebuilt from scratch when anything they reference goes
-    std::unordered_map<uint64_t, uint32_t> g_geometryBases;
+    // Geometry infos per (mesh, material set) used by instances, rebuilt from scratch when anything they reference goes.
+    // The first one is the "no data" info, of the instances without (InstanceContributionToHitGroupIndex 0).
+    struct GeometryBase { uint32_t base; bool alphaTested; };
+    std::unordered_map<uint64_t, GeometryBase> g_geometryBases;
     std::vector<GeometryInfo> g_geometryInfos;
     bool g_geometryDirty = true;
     nvrhi::BufferHandle g_geometryBuffer;
@@ -700,9 +740,13 @@ namespace
         uint64_t geometryBytes = 0, blasBytes = 0;
         float radius = 0.0f; // largest vertex distance from the mesh origin, for the scatter size filter
 
-        // Alpha testing data: its slice of the UV pool (3 UVs per triangle, count 0 without), and the BLAS geometries' ranges
-        uint32_t uvOffset = 0, uvCount = 0;
+        // Its slice of the vertex data pool (count 0 without), each BLAS geometry's start in it, and their ranges
+        uint32_t dataOffset = 0, dataCount = 0;
+        std::vector<uint32_t> rangeData;
+        std::vector<std::array<float, 2>> rangeUvDensity; // UV0 and UV1 per meter, per BLAS geometry
         std::vector<MeshGeometry::Range> ranges;
+        uint32_t dataLayout = 0; // stride | VertexHas* << 8
+        bool hasUvs = false;     // alpha testing needs them
     };
     std::unordered_map<int, NativeMesh> g_meshes;
     std::vector<InstanceData> g_frameInstances;
@@ -884,8 +928,8 @@ namespace
         g_newTextures.clear();
         g_textureSlotNext = 0;
         g_freeTextureSlots.clear();
-        g_uvPool.buffer = nullptr;
-        g_uvPool.allocator = RangeAllocator();
+        g_vertexDataPool.buffer = nullptr;
+        g_vertexDataPool.allocator = RangeAllocator();
         g_geometryBases.clear();
         g_geometryInfos.clear();
         g_geometryDirty = true;
@@ -1489,38 +1533,73 @@ namespace
         return static_cast<uint16_t>(half);
     }
 
-    // UV0 of every vertex as R16G16_FLOAT, from the mapped buffer holding the UV stream
-    bool ExtractUvs(const MeshRequest& request, const uint8_t* data, UINT bytes, MeshGeometry& geometry)
+    // Octahedral encoding of a unit vector in 2 x snorm8 (x in the low byte), exact along the axes
+    uint16_t EncodeOct16(float x, float y, float z)
     {
-        const int uvBytes = request.uvFormat == UvFloat16 ? 4 : 8;
-        if (request.uvStride < uvBytes || request.uvOffset + uvBytes > request.uvStride ||
-            static_cast<uint64_t>(request.vertexCount) * request.uvStride > bytes)
+        float l = std::fabs(x) + std::fabs(y) + std::fabs(z);
+        if (!(l > 1e-20f) || !std::isfinite(l)) return 0x7F00; // +y: (0, 1, 0) has x = 0, y = 1
+        x /= l; y /= l;
+        if (z < 0.0f)
         {
-            Log("scene: mesh " + std::to_string(request.id) + " UV layout doesn't match its buffer, no alpha testing");
-            return false;
+            float ox = (1.0f - std::fabs(y)) * (x >= 0.0f ? 1.0f : -1.0f);
+            float oy = (1.0f - std::fabs(x)) * (y >= 0.0f ? 1.0f : -1.0f);
+            x = ox; y = oy;
         }
-
-        geometry.uvs.resize(static_cast<size_t>(request.vertexCount));
-        for (int i = 0; i < request.vertexCount; i++)
-        {
-            const uint8_t* v = data + static_cast<size_t>(i) * request.uvStride + request.uvOffset;
-            if (request.uvFormat == UvFloat16)
-            {
-                memcpy(&geometry.uvs[i], v, 4);
-            }
-            else
-            {
-                float uv[2];
-                memcpy(uv, v, 8);
-                if (!std::isfinite(uv[0])) uv[0] = 0.0f;
-                if (!std::isfinite(uv[1])) uv[1] = 0.0f;
-                geometry.uvs[i] = FloatToHalf(uv[0]) | (static_cast<uint32_t>(FloatToHalf(uv[1])) << 16);
-            }
-        }
-        return true;
+        int qx = static_cast<int>(std::lround(std::clamp(x, -1.0f, 1.0f) * 127.0f));
+        int qy = static_cast<int>(std::lround(std::clamp(y, -1.0f, 1.0f) * 127.0f));
+        return static_cast<uint16_t>((qx & 0xFF) | ((qy & 0xFF) << 8));
     }
 
-    // Positions and indices from the mapped Unity buffers, validated (an index out of range would read outside the
+    uint16_t EncodeRgb565(float r, float g, float b)
+    {
+        auto q = [](float v, float max) { return static_cast<uint32_t>(std::lround(std::clamp(std::isfinite(v) ? v : 1.0f, 0.0f, 1.0f) * max)); };
+        return static_cast<uint16_t>((q(r, 31.0f) << 11) | (q(g, 63.0f) << 5) | q(b, 31.0f));
+    }
+
+    // An attribute of every vertex into the geometry (UVs as half2, normals as oct16, colors as RGB565), from the
+    // mapped buffer holding its stream
+    void ExtractAttribute(const MeshRequest& request, int attribute, const void* mapped, UINT bytes, MeshGeometry& geometry)
+    {
+        const MeshRequest::Attribute& a = request.attributes[attribute];
+        const int components = AttributeComponents[attribute];
+        const int componentBytes = a.format == FormatFloat32 ? 4 : a.format == FormatFloat16 ? 2 : 1;
+        const int size = components * componentBytes;
+        if (a.stride < size || a.offset + size > a.stride || static_cast<uint64_t>(request.vertexCount) * a.stride > bytes)
+        {
+            Log("scene: mesh " + std::to_string(request.id) + " " + AttributeNames[attribute] + " layout doesn't match its buffer, not used");
+            return;
+        }
+
+        const uint8_t* data = static_cast<const uint8_t*>(mapped);
+        const size_t count = static_cast<size_t>(request.vertexCount);
+        if (attribute == AttributeUv) geometry.uvs.resize(count);
+        else if (attribute == AttributeUv1) geometry.uvs1.resize(count);
+        else if (attribute == AttributeNormal) geometry.normals.resize(count);
+        else geometry.colors.resize(count);
+
+        for (size_t i = 0; i < count; i++)
+        {
+            const uint8_t* v = data + i * a.stride + a.offset;
+            float c[4] = {};
+            for (int k = 0; k < components; k++)
+            {
+                const uint8_t* component = v + k * componentBytes;
+                if (a.format == FormatFloat32) memcpy(&c[k], component, 4);
+                else if (a.format == FormatFloat16) { uint16_t h; memcpy(&h, component, 2); c[k] = HalfToFloat(h); }
+                else c[k] = *component / 255.0f;
+                if (!std::isfinite(c[k])) c[k] = 0.0f;
+            }
+
+            if (attribute == AttributeUv || attribute == AttributeUv1)
+                (attribute == AttributeUv ? geometry.uvs : geometry.uvs1)[i] = FloatToHalf(c[0]) | (static_cast<uint32_t>(FloatToHalf(c[1])) << 16);
+            else if (attribute == AttributeNormal)
+                geometry.normals[i] = EncodeOct16(c[0], c[1], c[2]);
+            else
+                geometry.colors[i] = EncodeRgb565(c[0], c[1], c[2]);
+        }
+    }
+
+    // Positions and indices from the mapped Unity buffers, validated    // Positions and indices from the mapped Unity buffers, validated (an index out of range would read outside the
     // vertex buffer on the GPU)
     bool ExtractGeometry(const MeshRequest& request, const uint8_t* vertices, UINT vertexBytes, const uint8_t* indices, UINT indexBytes, MeshGeometry& geometry)
     {
@@ -1698,9 +1777,11 @@ namespace
         }
     }
 
-    // Starts the readback of a reduced mip (512 px at most) of a Unity texture: alpha testing doesn't need more
-    void StartTextureReadback(const TextureRequest& request)
+    // Starts the readback of a Unity texture from a reduced mip (512 px at most: alpha testing and the materials of the
+    // ray tracing world don't need more) down to its smallest, for sampling at the rays' footprint
+    void StartTextureReadback(const TextureRequest& request, std::vector<TextureData>& ready)
     {
+        const TextureData unusable = { request.id, nvrhi::Format::UNKNOWN, 0, 0, {}, {} };
         D3D11_TEXTURE2D_DESC desc = {};
         request.texture->GetDesc(&desc);
 
@@ -1709,7 +1790,8 @@ namespace
         if (format == nvrhi::Format::UNKNOWN || desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
         {
             Log("scene: texture " + std::to_string(request.id) + " not usable for alpha testing (format " + std::to_string(desc.Format) +
-                ", " + std::to_string(desc.ArraySize) + " slices), treated as opaque");
+                ", " + std::to_string(desc.ArraySize) + " slices), not used");
+            ready.push_back(unusable);
             return;
         }
 
@@ -1726,7 +1808,7 @@ namespace
         D3D11_TEXTURE2D_DESC stagingDesc = {};
         stagingDesc.Width = std::max(1u, desc.Width >> mip);
         stagingDesc.Height = std::max(1u, desc.Height >> mip);
-        stagingDesc.MipLevels = 1;
+        stagingDesc.MipLevels = desc.MipLevels - mip;
         stagingDesc.ArraySize = 1;
         stagingDesc.Format = desc.Format;
         stagingDesc.SampleDesc.Count = 1;
@@ -1737,11 +1819,13 @@ namespace
         if (FAILED(g_d3d11Device->CreateTexture2D(&stagingDesc, nullptr, &staging)))
         {
             Log("scene: staging texture for texture " + std::to_string(request.id) + " failed");
+            ready.push_back(unusable);
             return;
         }
 
-        g_d3d11Context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, request.texture.Get(), D3D11CalcSubresource(mip, 0, desc.MipLevels), nullptr);
-        g_textureReadbacks.push_back({ request.id, staging, format, stagingDesc.Width, stagingDesc.Height, compressed });
+        for (UINT m = 0; m < stagingDesc.MipLevels; m++)
+            g_d3d11Context->CopySubresourceRegion(staging.Get(), m, 0, 0, 0, request.texture.Get(), D3D11CalcSubresource(mip + m, 0, desc.MipLevels), nullptr);
+        g_textureReadbacks.push_back({ request.id, staging, format, stagingDesc.Width, stagingDesc.Height, stagingDesc.MipLevels, compressed });
     }
 
     void UpdateTextureReadbacks(std::vector<TextureData>& ready)
@@ -1750,21 +1834,33 @@ namespace
         {
             TextureReadback& readback = g_textureReadbacks[i];
 
+            // The last mip first: the copies were issued together, done when it is
             D3D11_MAPPED_SUBRESOURCE mapped = {};
-            HRESULT hr = g_d3d11Context->Map(readback.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            HRESULT hr = g_d3d11Context->Map(readback.staging.Get(), readback.mips - 1, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { i++; continue; }
+            if (SUCCEEDED(hr)) g_d3d11Context->Unmap(readback.staging.Get(), readback.mips - 1);
+
+            TextureData data = { readback.id, readback.format, readback.width, readback.height, {}, {} };
+            for (UINT m = 0; m < readback.mips && SUCCEEDED(hr); m++)
+            {
+                hr = g_d3d11Context->Map(readback.staging.Get(), m, D3D11_MAP_READ, 0, &mapped);
+                if (FAILED(hr)) break;
+                UINT height = std::max(1u, readback.height >> m);
+                UINT rows = readback.compressed ? (height + 3) / 4 : height;
+                const uint8_t* bytes = static_cast<const uint8_t*>(mapped.pData);
+                data.rowPitches.push_back(mapped.RowPitch);
+                data.mips.emplace_back(bytes, bytes + static_cast<size_t>(mapped.RowPitch) * rows);
+                g_d3d11Context->Unmap(readback.staging.Get(), m);
+            }
 
             if (SUCCEEDED(hr))
             {
-                UINT rows = readback.compressed ? (readback.height + 3) / 4 : readback.height;
-                TextureData data = { readback.id, readback.format, readback.width, readback.height, mapped.RowPitch, {} };
-                data.data.assign(static_cast<const uint8_t*>(mapped.pData), static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(mapped.RowPitch) * rows);
-                g_d3d11Context->Unmap(readback.staging.Get(), 0);
                 ready.push_back(std::move(data));
             }
             else
             {
                 Log("scene: texture " + std::to_string(readback.id) + " readback failed " + Hex(hr));
+                ready.push_back({ readback.id, nvrhi::Format::UNKNOWN, 0, 0, {}, {} });
             }
 
             g_textureReadbacks.erase(g_textureReadbacks.begin() + i);
@@ -1974,10 +2070,10 @@ namespace
         }
     }
 
-    void ReleaseMeshAlphaData(NativeMesh& mesh)
+    void ReleaseMeshVertexData(NativeMesh& mesh)
     {
-        RetireRange(g_uvPool, mesh.uvOffset, mesh.uvCount);
-        mesh.uvCount = 0;
+        RetireRange(g_vertexDataPool, mesh.dataOffset, mesh.dataCount);
+        mesh.dataCount = 0;
     }
 
     // Anything geometry infos refer to is gone: rebuilt from scratch at the next TLAS build
@@ -2087,9 +2183,9 @@ namespace
             {
                 g_blasBytes -= mesh->second.geometryBytes;
                 Retire(mesh->second.blas);
-                if (mesh->second.uvCount > 0)
+                if (mesh->second.dataCount > 0)
                 {
-                    ReleaseMeshAlphaData(mesh->second);
+                    ReleaseMeshVertexData(mesh->second);
                     InvalidateGeometryInfos();
                 }
                 g_meshes.erase(mesh);
@@ -2160,7 +2256,7 @@ namespace
         }
 
         for (const TextureRequest& request : textureRequests)
-            StartTextureReadback(request);
+            StartTextureReadback(request, readyTextures);
         UpdateTextureReadbacks(readyTextures);
 
         for (ScatterGroupRequest& request : scatterRequests)
@@ -2180,11 +2276,30 @@ namespace
                 continue;
             }
 
-            // UVs in another stream than the positions get their own staging copy
-            if (request.uvFormat != UvNone && request.uvBuffer && request.uvBuffer.Get() != request.vertexBuffer.Get())
+            // Attribute streams other than the positions': one staging copy per buffer
+            std::vector<ID3D11Buffer*> streamBuffers;
+            for (int a = 0; a < AttributeCount; a++)
             {
-                readback.uvStaging = CreateStagingCopy(request.uvBuffer.Get());
-                if (!readback.uvStaging) request.uvFormat = UvNone;
+                const MeshRequest::Attribute& attribute = request.attributes[a];
+                if (attribute.format == FormatNone || !attribute.buffer) continue;
+
+                ID3D11Buffer* buffer = attribute.buffer.Get();
+                if (buffer == request.vertexBuffer.Get())
+                {
+                    readback.attributeStream[a] = 0;
+                    continue;
+                }
+                auto known = std::find(streamBuffers.begin(), streamBuffers.end(), buffer);
+                if (known != streamBuffers.end())
+                {
+                    readback.attributeStream[a] = static_cast<int>(known - streamBuffers.begin()) + 1;
+                    continue;
+                }
+                ComPtr<ID3D11Buffer> staging = CreateStagingCopy(buffer);
+                if (!staging) continue;
+                streamBuffers.push_back(buffer);
+                readback.streamStaging.push_back(staging);
+                readback.attributeStream[a] = static_cast<int>(streamBuffers.size());
             }
 
             // Unity's buffers are kept while the content may have to be read again (bounds check)
@@ -2192,7 +2307,8 @@ namespace
             {
                 request.vertexBuffer.Reset();
                 request.indexBuffer.Reset();
-                request.uvBuffer.Reset();
+                for (MeshRequest::Attribute& attribute : request.attributes)
+                    attribute.buffer.Reset();
             }
             readback.request = std::move(request);
             g_readbacks.push_back(std::move(readback));
@@ -2202,21 +2318,35 @@ namespace
         {
             MeshReadback& readback = g_readbacks[i];
 
-            D3D11_MAPPED_SUBRESOURCE vertices = {}, indices = {}, uvs = {};
+            D3D11_MAPPED_SUBRESOURCE vertices = {}, indices = {};
 
-            // UVs in their own stream first: the other copies were issued at the same time
-            bool uvMapped = false;
-            if (readback.uvStaging)
+            // The attribute streams first: the other copies were issued at the same time
+            const size_t streamCount = readback.streamStaging.size();
+            std::vector<D3D11_MAPPED_SUBRESOURCE> streams(streamCount);
+            std::vector<bool> streamMapped(streamCount, false);
+            auto unmapStreams = [&]()
             {
-                HRESULT uvHr = g_d3d11Context->Map(readback.uvStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &uvs);
-                if (uvHr == DXGI_ERROR_WAS_STILL_DRAWING) { i++; continue; }
-                uvMapped = SUCCEEDED(uvHr);
+                for (size_t k = 0; k < streamCount; k++)
+                    if (streamMapped[k]) g_d3d11Context->Unmap(readback.streamStaging[k].Get(), 0);
+            };
+            bool drawing = false;
+            for (size_t k = 0; k < streamCount && !drawing; k++)
+            {
+                HRESULT streamHr = g_d3d11Context->Map(readback.streamStaging[k].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &streams[k]);
+                drawing = streamHr == DXGI_ERROR_WAS_STILL_DRAWING;
+                streamMapped[k] = SUCCEEDED(streamHr);
+            }
+            if (drawing)
+            {
+                unmapStreams();
+                i++;
+                continue;
             }
 
             HRESULT hr = g_d3d11Context->Map(readback.vertexStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &vertices);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
             {
-                if (uvMapped) g_d3d11Context->Unmap(readback.uvStaging.Get(), 0);
+                unmapStreams();
                 i++;
                 continue;
             }
@@ -2227,7 +2357,7 @@ namespace
                 if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
                 {
                     g_d3d11Context->Unmap(readback.vertexStaging.Get(), 0);
-                    if (uvMapped) g_d3d11Context->Unmap(readback.uvStaging.Get(), 0);
+                    unmapStreams();
                     i++;
                     continue;
                 }
@@ -2259,19 +2389,21 @@ namespace
                     }
                     if (extracted)
                     {
-                        if (readback.request.uvFormat != UvNone)
+                        for (int a = 0; a < AttributeCount; a++)
                         {
-                            if (uvMapped)
+                            const int stream = readback.attributeStream[a];
+                            if (stream == 0)
                             {
-                                D3D11_BUFFER_DESC uvDesc = {};
-                                readback.uvStaging->GetDesc(&uvDesc);
-                                ExtractUvs(readback.request, static_cast<const uint8_t*>(uvs.pData), uvDesc.ByteWidth, geometry);
+                                ExtractAttribute(readback.request, a, vertices.pData, vertexDesc.ByteWidth, geometry);
                             }
-                            else if (!readback.uvStaging)
+                            else if (stream > 0 && streamMapped[stream - 1])
                             {
-                                ExtractUvs(readback.request, static_cast<const uint8_t*>(vertices.pData), vertexDesc.ByteWidth, geometry);
+                                D3D11_BUFFER_DESC streamDesc = {};
+                                readback.streamStaging[stream - 1]->GetDesc(&streamDesc);
+                                ExtractAttribute(readback.request, a, streams[stream - 1].pData, streamDesc.ByteWidth, geometry);
                             }
                         }
+                        geometry.vertexData = readback.request.vertexData;
                         ready.push_back(std::move(geometry));
                     }
 
@@ -2279,8 +2411,7 @@ namespace
                 }
                 g_d3d11Context->Unmap(readback.vertexStaging.Get(), 0);
             }
-            if (uvMapped)
-                g_d3d11Context->Unmap(readback.uvStaging.Get(), 0);
+            unmapStreams();
 
             if (FAILED(hr))
                 Log("scene: mesh " + std::to_string(readback.request.id) + " readback failed " + Hex(hr));
@@ -2473,24 +2604,102 @@ namespace
         return pool.allocator.Allocate(count, offset);
     }
 
-    // UVs of a mesh used with alpha cut materials into the pool, per triangle corner in index order: the UVs of a
-    // geometry's triangle p are at its range's indexStart + p * 3, no index lookup on hits
-    void StoreAlphaData(const MeshGeometry& geometry, NativeMesh& mesh)
+    // UVs, normals and colors of a mesh into the vertex data pool, per triangle in index order, the triangles of each BLAS
+    // geometry back to back: a hit reads its triangle's data in one place, without an index lookup. Per triangle, what
+    // the mesh has, in this order: the corners' UV0 (half2, 3 uints), their UV1 (3 uints), then 16 bit values two per
+    // uint: their normals (oct16, always: face normals without) and their colors (RGB565). The layout (stride and what's
+    // there) goes in the mesh's geometry infos.
+    void StoreVertexData(const MeshGeometry& geometry, NativeMesh& mesh)
     {
-        if (geometry.uvs.empty() || geometry.indices.empty()) return;
+        if (!geometry.vertexData || geometry.indices.empty()) return;
 
-        std::vector<uint32_t> corners(geometry.indices.size());
+        size_t triangles = 0;
         for (const MeshGeometry::Range& range : geometry.ranges)
-            for (uint32_t i = range.indexStart; i < range.indexStart + range.indexCount; i++)
-                corners[i] = geometry.uvs[range.baseVertex + geometry.indices[i]];
+            triangles += range.indexCount / 3;
+        if (triangles == 0) return;
 
-        uint32_t uvOffset;
-        if (!AllocatePool(g_uvPool, static_cast<uint32_t>(corners.size()), uvOffset)) return;
-        g_commandList->writeBuffer(g_uvPool.buffer, corners.data(), corners.size() * 4, static_cast<uint64_t>(uvOffset) * 4);
+        const bool hasUv0 = !geometry.uvs.empty(), hasUv1 = !geometry.uvs1.empty(), hasColors = !geometry.colors.empty();
+        const uint32_t shorts = hasColors ? 6 : 3;
+        const uint32_t stride = (hasUv0 ? 3 : 0) + (hasUv1 ? 3 : 0) + (shorts + 1) / 2;
+        const uint32_t layout = stride | ((hasUv0 ? VertexHasUv0 : 0) | (hasUv1 ? VertexHasUv1 : 0) | (hasColors ? VertexHasColors : 0)) << 8;
 
-        mesh.uvOffset = uvOffset;
-        mesh.uvCount = static_cast<uint32_t>(corners.size());
+        std::vector<uint32_t> data(triangles * stride);
+        std::vector<uint32_t> rangeData;
+        std::vector<std::array<float, 2>> rangeUvDensity;
+        size_t t = 0;
+
+        // Area of a triangle in UV space (half2 corners)
+        auto uvArea = [](const std::vector<uint32_t>& uvs, const uint32_t* v)
+        {
+            float u[3], w[3];
+            for (int k = 0; k < 3; k++) { u[k] = HalfToFloat(static_cast<uint16_t>(uvs[v[k]])); w[k] = HalfToFloat(static_cast<uint16_t>(uvs[v[k]] >> 16)); }
+            float area = 0.5f * std::fabs((u[1] - u[0]) * (w[2] - w[0]) - (u[2] - u[0]) * (w[1] - w[0]));
+            return std::isfinite(area) ? area : 0.0f;
+        };
+
+        for (const MeshGeometry::Range& range : geometry.ranges)
+        {
+            rangeData.push_back(static_cast<uint32_t>(t * stride));
+            double worldArea = 0.0, uv0Area = 0.0, uv1Area = 0.0;
+            for (uint32_t p = 0; p < range.indexCount / 3; p++, t++)
+            {
+                uint32_t v[3];
+                for (int k = 0; k < 3; k++)
+                    v[k] = range.baseVertex + geometry.indices[range.indexStart + p * 3 + k];
+
+                {
+                    const float* a = &geometry.positions[static_cast<size_t>(v[0]) * 3];
+                    const float* b = &geometry.positions[static_cast<size_t>(v[1]) * 3];
+                    const float* c = &geometry.positions[static_cast<size_t>(v[2]) * 3];
+                    float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                    float x = e1[1] * e2[2] - e1[2] * e2[1], y = e1[2] * e2[0] - e1[0] * e2[2], z = e1[0] * e2[1] - e1[1] * e2[0];
+                    worldArea += 0.5 * std::sqrt(static_cast<double>(x) * x + static_cast<double>(y) * y + static_cast<double>(z) * z);
+                    if (hasUv0) uv0Area += uvArea(geometry.uvs, v);
+                    if (hasUv1) uv1Area += uvArea(geometry.uvs1, v);
+                }
+
+                uint16_t values[6] = {};
+                if (!geometry.normals.empty())
+                {
+                    for (int k = 0; k < 3; k++) values[k] = geometry.normals[v[k]];
+                }
+                else
+                {
+                    // Unity's front faces are clockwise: (b - a) x (c - a) points out of them
+                    const float* a = &geometry.positions[static_cast<size_t>(v[0]) * 3];
+                    const float* b = &geometry.positions[static_cast<size_t>(v[1]) * 3];
+                    const float* c = &geometry.positions[static_cast<size_t>(v[2]) * 3];
+                    float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                    values[0] = values[1] = values[2] = EncodeOct16(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]);
+                }
+                if (hasColors)
+                    for (int k = 0; k < 3; k++) values[3 + k] = geometry.colors[v[k]];
+
+                uint32_t* out = &data[t * stride];
+                if (hasUv0)
+                    for (int k = 0; k < 3; k++) *out++ = geometry.uvs[v[k]];
+                if (hasUv1)
+                    for (int k = 0; k < 3; k++) *out++ = geometry.uvs1[v[k]];
+                for (uint32_t k = 0; k < shorts; k += 2)
+                    *out++ = values[k] | (k + 1 < shorts ? static_cast<uint32_t>(values[k + 1]) << 16 : 0u);
+            }
+
+            // UV units per meter: the square root of the UV area per world area, over the geometry
+            auto density = [worldArea](double uv) { return worldArea > 1e-12 ? static_cast<float>(std::sqrt(uv / worldArea)) : 0.0f; };
+            rangeUvDensity.push_back({ density(uv0Area), density(uv1Area) });
+        }
+
+        uint32_t offset;
+        if (!AllocatePool(g_vertexDataPool, static_cast<uint32_t>(data.size()), offset)) return;
+        g_commandList->writeBuffer(g_vertexDataPool.buffer, data.data(), data.size() * 4, static_cast<uint64_t>(offset) * 4);
+
+        mesh.dataOffset = offset;
+        mesh.dataCount = static_cast<uint32_t>(data.size());
+        mesh.dataLayout = layout;
+        mesh.rangeData = std::move(rangeData);
+        mesh.rangeUvDensity = std::move(rangeUvDensity);
         mesh.ranges = geometry.ranges;
+        mesh.hasUvs = hasUv0;
         g_forceTlasRebuild = true;
     }
 
@@ -2498,14 +2707,26 @@ namespace
     {
         for (const TextureData& data : ready)
         {
+            if (data.format == nvrhi::Format::UNKNOWN || data.mips.empty())
+            {
+                g_textures[data.id] = {};
+                g_forceTlasRebuild = true;
+                continue;
+            }
+
             nvrhi::TextureHandle texture = g_device->createTexture(nvrhi::TextureDesc()
                 .setWidth(data.width)
                 .setHeight(data.height)
+                .setMipLevels(static_cast<uint32_t>(data.mips.size()))
                 .setFormat(data.format)
                 .setInitialState(nvrhi::ResourceStates::ShaderResource)
                 .setKeepInitialState(true)
-                .setDebugName("alpha texture " + std::to_string(data.id)));
-            if (!texture) continue;
+                .setDebugName("material texture " + std::to_string(data.id)));
+            if (!texture)
+            {
+                g_textures[data.id] = {};
+                continue;
+            }
 
             uint32_t slot;
             if (!g_freeTextureSlots.empty())
@@ -2519,64 +2740,114 @@ namespace
             }
             else
             {
-                Log("scene: texture table full, texture " + std::to_string(data.id) + " treated as opaque");
+                Log("scene: texture table full, texture " + std::to_string(data.id) + " not used");
+                g_textures[data.id] = {};
                 continue;
             }
 
-            g_commandList->writeTexture(texture, 0, 0, data.data.data(), data.rowPitch);
+            uint64_t bytes = 0;
+            for (size_t m = 0; m < data.mips.size(); m++)
+            {
+                g_commandList->writeTexture(texture, 0, static_cast<uint32_t>(m), data.mips[m].data(), data.rowPitches[m]);
+                bytes += data.mips[m].size();
+            }
             g_device->writeDescriptorTable(g_textureTable, nvrhi::BindingSetItem::Texture_SRV(slot, texture));
 
-            g_textures[data.id] = { texture, slot, data.data.size() };
+            g_textures[data.id] = { texture, slot, bytes };
             g_newTextures.push_back(texture);
             g_forceTlasRebuild = true;
         }
     }
 
-    // Geometry infos of a mesh used with a material set, false when the instance stays opaque (no alpha cut material,
-    // or its data isn't ready yet)
-    bool GetGeometryBase(int meshId, const NativeMesh& mesh, int materialSet, uint32_t& base)
+    // The first geometry info: instances without vertex data (InstanceContributionToHitGroupIndex 0)
+    void EnsureNoDataInfo()
     {
+        if (!g_geometryInfos.empty()) return;
+        GeometryInfo info = {};
+        info.dataStart = info.alphaSlot = info.albedoSlot = info.albedo2Slot = info.maskSlot = ~0u;
+        info.st[0] = info.st[1] = 1.0f;
+        info.color[0] = info.color[1] = info.color[2] = 0.5f;
+        info.color[3] = 1.0f;
+        g_geometryInfos.push_back(info);
+        g_geometryDirty = true;
+    }
+
+    // Geometry infos of a mesh used with a material set (-1: none), one per BLAS geometry: its vertex data and material.
+    // False (base 0, the no data info) without vertex data, or while a texture of the set is on its way (retried at the
+    // next build). alphaTested: some geometry has an alpha test texture, the instance can't be forced opaque.
+    bool GetGeometryBase(int meshId, const NativeMesh& mesh, int materialSet, uint32_t& base, bool& alphaTested)
+    {
+        base = 0;
+        alphaTested = false;
+
         uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(meshId)) << 32) | static_cast<uint32_t>(materialSet);
         auto found = g_geometryBases.find(key);
         if (found != g_geometryBases.end())
         {
-            base = found->second;
+            base = found->second.base;
+            alphaTested = found->second.alphaTested;
             return true;
         }
 
-        if (mesh.uvCount == 0) return false;
-        auto set = g_materialSets.find(materialSet);
-        if (set == g_materialSets.end()) return false;
+        if (mesh.dataCount == 0) return false;
 
-        // Every alpha texture has to be there, otherwise retried at the next build
-        bool anyAlpha = false;
-        for (const MaterialEntry& entry : set->second)
+        const std::vector<MaterialEntry>* entries = nullptr;
+        if (materialSet >= 0)
         {
-            if (entry.textureId < 0) continue;
-            if (g_textures.find(entry.textureId) == g_textures.end()) return false;
-            anyAlpha = true;
+            auto set = g_materialSets.find(materialSet);
+            if (set == g_materialSets.end()) return false;
+            for (const MaterialEntry& entry : set->second)
+            {
+                if (entry.textureId >= 0 && g_textures.find(entry.textureId) == g_textures.end()) return false;
+                for (int32_t id : { entry.albedoTextureId, entry.albedo2TextureId, entry.maskTextureId })
+                    if (id >= 0 && g_textures.find(id) == g_textures.end()) return false;
+            }
+            entries = &set->second;
         }
-        if (!anyAlpha) return false;
 
+        // A texture that couldn't be used is there without a slot
+        auto slotOf = [](int32_t id) { auto texture = g_textures.find(id); return texture != g_textures.end() ? texture->second.slot : ~0u; };
+
+        EnsureNoDataInfo();
         base = static_cast<uint32_t>(g_geometryInfos.size());
-        for (const MeshGeometry::Range& range : mesh.ranges)
+        for (size_t r = 0; r < mesh.ranges.size(); r++)
         {
             GeometryInfo info = {};
-            info.uvStart = mesh.uvOffset + range.indexStart;
-            info.textureSlot = ~0u;
+            info.dataStart = mesh.dataOffset + mesh.rangeData[r];
+            info.dataLayout = mesh.dataLayout;
+            info.uvDensity[0] = mesh.rangeUvDensity[r][0];
+            info.uvDensity[1] = mesh.rangeUvDensity[r][1];
+            info.alphaSlot = info.albedoSlot = info.albedo2Slot = info.maskSlot = ~0u;
             info.st[0] = info.st[1] = 1.0f;
+            info.color[0] = info.color[1] = info.color[2] = info.color[3] = 1.0f;
 
-            if (range.submesh < set->second.size() && set->second[range.submesh].textureId >= 0)
+            uint32_t submesh = mesh.ranges[r].submesh;
+            if (entries && submesh < entries->size())
             {
-                const MaterialEntry& entry = set->second[range.submesh];
-                info.textureSlot = g_textures[entry.textureId].slot;
-                info.cutoff = entry.cutoff;
+                const MaterialEntry& entry = (*entries)[submesh];
                 memcpy(info.st, entry.st, sizeof(info.st));
+                memcpy(info.color, entry.color, sizeof(info.color));
+                info.flags = entry.flags;
+                memcpy(info.st2, entry.st2, sizeof(info.st2));
+                memcpy(info.color2, entry.color2, sizeof(info.color2));
+                memcpy(info.maskSt, entry.maskSt, sizeof(info.maskSt));
+                if (entry.albedoTextureId >= 0)
+                    info.albedoSlot = slotOf(entry.albedoTextureId);
+                if (entry.albedo2TextureId >= 0)
+                    info.albedo2Slot = slotOf(entry.albedo2TextureId);
+                if (entry.maskTextureId >= 0)
+                    info.maskSlot = slotOf(entry.maskTextureId);
+                if (entry.textureId >= 0 && mesh.hasUvs)
+                {
+                    info.alphaSlot = slotOf(entry.textureId);
+                    info.cutoff = entry.cutoff;
+                    alphaTested |= info.alphaSlot != ~0u;
+                }
             }
             g_geometryInfos.push_back(info);
         }
 
-        g_geometryBases[key] = base;
+        g_geometryBases[key] = { base, alphaTested };
         g_geometryDirty = true;
         return true;
     }
@@ -2586,6 +2857,7 @@ namespace
     {
         if (!g_geometryDirty && g_geometryBuffer) return;
         g_geometryDirty = false;
+        EnsureNoDataInfo();
 
         size_t count = std::max<size_t>(g_geometryInfos.size(), 1);
         if (!g_geometryBuffer || count > g_geometryCapacity)
@@ -2608,7 +2880,7 @@ namespace
     void EnsurePools()
     {
         uint32_t offset;
-        if (!g_uvPool.buffer && AllocatePool(g_uvPool, 1, offset)) g_uvPool.allocator.Free(offset, 1);
+        if (!g_vertexDataPool.buffer && AllocatePool(g_vertexDataPool, 1, offset)) g_vertexDataPool.allocator.Free(offset, 1);
     }
 
     // D3D12 side: BLAS builds for the meshes read back, then the TLAS from the latest instance list
@@ -2700,7 +2972,7 @@ namespace
                 const float* position = &geometry.positions[v];
                 mesh.radius = std::max(mesh.radius, std::sqrt(position[0] * position[0] + position[1] * position[1] + position[2] * position[2]));
             }
-            StoreAlphaData(geometry, mesh);
+            StoreVertexData(geometry, mesh);
             g_blasBytes += vertexBytes + indexBytes;
             g_frameBlasBuilds++;
         }
@@ -2782,8 +3054,8 @@ namespace
                 }
 
                 uint32_t geometryBase = 0;
-                bool alphaTested = scatter->second.materialSet >= 0 &&
-                                   GetGeometryBase(scatter->second.meshId, mesh->second, scatter->second.materialSet, geometryBase);
+                bool alphaTested = false;
+                GetGeometryBase(scatter->second.meshId, mesh->second, scatter->second.materialSet, geometryBase, alphaTested);
 
                 const float* g = instance.transform;
                 const float* gPrev = PreviousTransform(instance.key, g);
@@ -2874,8 +3146,7 @@ namespace
             if (mesh != g_meshes.end())
             {
                 blas = mesh->second.blas;
-                if (instance.materialSet >= 0)
-                    alphaTested = GetGeometryBase(meshId, mesh->second, instance.materialSet, geometryBase);
+                GetGeometryBase(meshId, mesh->second, instance.materialSet, geometryBase, alphaTested);
             }
             else
             {
@@ -3232,7 +3503,7 @@ namespace
         BeginTimers();
 
         BuildScene(ready, readyTextures, index, g_frameInstancesWanted);
-        if (!g_tlas || !g_geometryBuffer || !g_uvPool.buffer)
+        if (!g_tlas || !g_geometryBuffer || !g_vertexDataPool.buffer)
         {
             EndTimers();
             g_commandList->close();
@@ -3252,7 +3523,7 @@ namespace
         g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
         if (g_prevTransformBuffer)
             g_commandList->setBufferState(g_prevTransformBuffer, nvrhi::ResourceStates::ShaderResource);
-        g_commandList->setBufferState(g_uvPool.buffer, nvrhi::ResourceStates::ShaderResource);
+        g_commandList->setBufferState(g_vertexDataPool.buffer, nvrhi::ResourceStates::ShaderResource);
         for (nvrhi::ITexture* texture : g_newTextures)
             g_commandList->setTextureState(texture, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
         g_newTextures.clear();
@@ -3264,7 +3535,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                 .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
-                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
+                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(4, g_blueNoise))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
@@ -3280,7 +3551,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                 .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
-                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
+                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, debugView.output.texture))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(DebugConstants))),
@@ -3304,7 +3575,7 @@ namespace
                     .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                     .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
                     .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
-                    .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
+                    .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
                     .addItem(nvrhi::BindingSetItem::Texture_SRV(4, view.guide.texture))
                     .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, g_prevTransformBuffer))
                     .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
@@ -3812,7 +4083,7 @@ KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const fl
 // Ids are never reused.
 KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuffer, int vertexCount, int stride, int positionOffset,
                                      int positionFormat, int index32, int submeshCount, const int* submeshes,
-                                     void* uvBuffer, int uvStride, int uvOffset, int uvFormat, const float* bounds)
+                                     int vertexData, void* const* attributeBuffers, const int* attributeLayouts, const float* bounds)
 {
     if (!vertexBuffer || !indexBuffer || submeshCount <= 0 || !submeshes) return;
 
@@ -3832,13 +4103,21 @@ KSPRT_EXPORT void KSPRT_RegisterMesh(int id, void* vertexBuffer, void* indexBuff
         memcpy(request.bounds, bounds, sizeof(request.bounds));
     }
 
-    // UV0 for alpha testing (uvFormat 0: none, 1: float2, 2: half2), only for meshes used with alpha cut materials
-    if (uvBuffer && uvFormat != UvNone)
+    // Vertex data (alpha testing, RTGI): per attribute (UV0, normal, color, UV1) its stream's buffer, and its stride,
+    // offset and format (AttributeFormat) in attributeLayouts, 3 ints each. Each is optional (null buffer or format 0).
+    request.vertexData = vertexData != 0;
+    if (request.vertexData && attributeBuffers && attributeLayouts)
     {
-        request.uvBuffer = static_cast<ID3D11Buffer*>(uvBuffer);
-        request.uvStride = uvStride;
-        request.uvOffset = uvOffset;
-        request.uvFormat = uvFormat;
+        for (int a = 0; a < AttributeCount; a++)
+        {
+            const int* layout = attributeLayouts + a * 3;
+            if (!attributeBuffers[a] || layout[2] <= FormatNone || layout[2] > FormatUNorm8) continue;
+            MeshRequest::Attribute& attribute = request.attributes[a];
+            attribute.buffer = static_cast<ID3D11Buffer*>(attributeBuffers[a]); // AddRef
+            attribute.stride = layout[0];
+            attribute.offset = layout[1];
+            attribute.format = layout[2];
+        }
     }
 
     std::lock_guard<std::mutex> lock(g_sceneMutex);

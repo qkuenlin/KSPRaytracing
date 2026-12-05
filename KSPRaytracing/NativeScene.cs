@@ -52,14 +52,41 @@ namespace KSPRaytracing
         [StructLayout(LayoutKind.Sequential)]
         public struct MaterialEntry
         {
-            public int textureId; // < 0: opaque submesh
+            public int textureId; // alpha test texture, < 0: opaque submesh
             public float cutoff;
-            public float scaleX, scaleY, offsetX, offsetY; // _MainTex_ST
+            public float scaleX, scaleY, offsetX, offsetY; // _MainTex_ST (both textures)
+            public int albedoTextureId; // _MainTex (VertexDataForAll), < 0: none
+            public Color color;         // _Color
+            public int flags;           // MaterialVertexColor, MaterialBlend
+            public int albedo2TextureId, maskTextureId; // MaterialBlend: lerp(first, second, mask.r), < 0: none
+            public Vector4 st2;   // the second texture's scale (xy) and offset (zw)
+            public Color color2;
+            public Vector4 maskSt;
         }
 
-        // Keep in sync with PositionFormat and UvFormat in Plugin.cpp
+        // Keep in sync with MaterialFlags in Plugin.cpp
+        const int MaterialVertexColor = 1, MaterialBlend = 2, MaterialFirstObjectXZ = 4;
+
+        // The KSC ground's grass, per meter on the ground pieces' XZ plane: their UV0 densities differ (the VAB's is 5.5x
+        // the others') while the grass tiling is 1 everywhere, so the game can't be mapping it with UV0. 0.029 is the UV0
+        // density of most pieces (the fillers, the tracking station's), measured with the pick tool. Tarmac keeps UV0:
+        // its tiling compensates each piece's density (about 0.3 per meter everywhere).
+        const float KscGrassPerMeter = 0.029f;
+
+        // Keep in sync with PositionFormat and AttributeFormat in Plugin.cpp
         const int PositionFloat32 = 0, PositionFloat16 = 1;
-        const int UvNone = 0, UvFloat32 = 1, UvFloat16 = 2;
+        const int FormatNone = 0, FormatFloat32 = 1, FormatFloat16 = 2, FormatUNorm8 = 3;
+
+        // RTGI: every mesh registered with its vertex data (UVs, normals), every renderer with its material set (main
+        // texture and color), not only the alpha tested ones. Set before the scene is built (Settings.rtgi).
+        public static bool VertexDataForAll;
+
+        // What a mesh is registered with (or'd): its UVs, normals and colors, and its UV1 too for the materials that need it
+        const int VertexDataBasic = 1, VertexDataUv1 = 2;
+        static readonly HashSet<int> uv1MaterialSets = new HashSet<int>(); // material sets with a mask on UV1
+
+        static int NeedsVertexData(int materialSet) =>
+            (VertexDataForAll || materialSet >= 0 ? VertexDataBasic : 0) | (uv1MaterialSets.Contains(materialSet) ? VertexDataUv1 : 0);
 
         // Alpha cut materials (leaves, grass, cutout parts) are alpha tested by the rays, from their main texture
         class TextureEntry
@@ -74,6 +101,7 @@ namespace KSPRaytracing
             public int id;
             public float lastUsedTime;
             public readonly List<TextureEntry> textures = new List<TextureEntry>(); // kept alive while the set is used
+            public bool needsUv1; // a material samples a texture with UV1 (the KSC ground's blend mask)
         }
 
         static readonly Dictionary<int, TextureEntry> textures = new Dictionary<int, TextureEntry>();         // by Texture instance id
@@ -87,7 +115,8 @@ namespace KSPRaytracing
             public int id;
             public SceneSources.MeshSignature signature;
             public float lastUsedTime;
-            public bool alphaData; // registered with its UVs, for alpha testing
+            public int vertexData; // VertexData* registered with: alpha testing, RTGI
+            public bool alphaData => vertexData != 0;
             public int edgeState = -1; // terrain: the quad's edge state it was read with (its triangles depend on it)
             public int[] subset; // the submeshes registered, by geometry index (null: every submesh)
         }
@@ -368,7 +397,11 @@ namespace KSPRaytracing
                     mesh.GetUVs(channel, uvs);
                     if (uvs.Count != mesh.vertexCount) continue;
                     Vector2 center = (uvs[a] + uvs[b] + uvs[c]) / 3f;
-                    text += $"\nuv{channel}: {Uv(uvs[a])} {Uv(uvs[b])} {Uv(uvs[c])}, center {Uv(center)}";
+                    // UV units per world meter along the triangle's edges (texture tiling as seen in the world)
+                    float worldEdges = (pb - pa).magnitude + (pc - pb).magnitude + (pa - pc).magnitude;
+                    float uvEdges = (uvs[b] - uvs[a]).magnitude + (uvs[c] - uvs[b]).magnitude + (uvs[a] - uvs[c]).magnitude;
+                    text += $"\nuv{channel}: {Uv(uvs[a])} {Uv(uvs[b])} {Uv(uvs[c])}, center {Uv(center)}, " +
+                            $"{(worldEdges > 0f ? uvEdges / worldEdges : 0f):F4} per m";
 
                     if (channel != 0 || material == null) continue;
                     foreach (string property in new[] { "_MainTex", "_Illum" })
@@ -398,7 +431,9 @@ namespace KSPRaytracing
                         {
                             case UnityEngine.Rendering.ShaderPropertyType.Texture:
                                 Texture t = material.GetTexture(name);
-                                properties.Add($"{name}={(t != null ? t.name : "none")}");
+                                Vector2 scale = material.GetTextureScale(name), offset = material.GetTextureOffset(name);
+                                properties.Add($"{name}={(t != null ? $"{t.name} {t.width}x{t.height}" : "none")} " +
+                                               $"(scale {scale.x:G4}x{scale.y:G4}, offset {offset.x:G4}, {offset.y:G4})");
                                 break;
                             case UnityEngine.Rendering.ShaderPropertyType.Color:
                             case UnityEngine.Rendering.ShaderPropertyType.Vector:
@@ -754,7 +789,7 @@ namespace KSPRaytracing
                 if (subset.Count == 0) return;
 
                 materialSet = GetMaterialSet(subsetMaterials.ToArray(), subset.Count);
-                entry = GetSubsetEntry(mesh, subset, hash, materialSet >= 0);
+                entry = GetSubsetEntry(mesh, subset, hash, NeedsVertexData(materialSet));
             }
             else
             {
@@ -762,7 +797,7 @@ namespace KSPRaytracing
                 // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
                 // change of vertex or index count: their edge state is part of what the registration depends on
                 PQ quad = SceneSources.GetQuad(renderer);
-                entry = GetMeshEntry(mesh, materialSet >= 0, ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
+                entry = GetMeshEntry(mesh, NeedsVertexData(materialSet), ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
             }
             if (entry == null) return;
             entry.lastUsedTime = Time.unscaledTime;
@@ -829,7 +864,7 @@ namespace KSPRaytracing
         }
 
         // The renderer's material set (one entry per submesh), registered once per combination of materials; -1 when
-        // none of its materials is alpha cut
+        // none of its materials is alpha cut (always one with VertexDataForAll, unless it has no material)
         static int GetMaterialSet(Renderer renderer, Mesh mesh) => GetMaterialSet(renderer.sharedMaterials, mesh.subMeshCount);
 
         static int GetMaterialSet(Material[] materials, Mesh mesh) => GetMaterialSet(materials, mesh.subMeshCount);
@@ -837,16 +872,17 @@ namespace KSPRaytracing
         static int GetMaterialSet(Material[] materials, int subMeshCount)
         {
 
-            bool anyAlpha = false;
+            bool anyAlpha = false, anyMaterial = false;
             keyBuilder.Length = 0;
             for (int i = 0; i < subMeshCount; i++)
             {
                 Material material = i < materials.Length ? materials[i] : null;
                 bool alpha = IsAlphaTested(material);
                 anyAlpha |= alpha;
-                keyBuilder.Append(alpha ? material.GetInstanceID() : 0).Append(',');
+                anyMaterial |= material != null;
+                keyBuilder.Append(alpha || (VertexDataForAll && material != null) ? material.GetInstanceID() : 0).Append(',');
             }
-            if (!anyAlpha) return -1;
+            if (!anyAlpha && !(VertexDataForAll && anyMaterial)) return -1;
 
             string key = keyBuilder.ToString();
             if (!materialSets.TryGetValue(key, out MaterialSetEntry set))
@@ -856,40 +892,12 @@ namespace KSPRaytracing
                 for (int i = 0; i < subMeshCount; i++)
                 {
                     Material material = i < materials.Length ? materials[i] : null;
-                    if (!IsAlphaTested(material))
-                    {
-                        entries[i] = new MaterialEntry { textureId = -1 };
-                        continue;
-                    }
-
-                    if (IsGlass(material))
-                    {
-                        // The emissive map, with the main texture's tiling
-                        Vector2 glassScale = material.GetTextureScale("_MainTex"), glassOffset = material.GetTextureOffset("_MainTex");
-                        TextureEntry mask = GetTexture(material.GetTexture("_Illum"));
-                        set.textures.Add(mask);
-                        entries[i] = new MaterialEntry
-                        {
-                            textureId = mask.id,
-                            cutoff = -GlassThreshold,
-                            scaleX = glassScale.x, scaleY = glassScale.y, offsetX = glassOffset.x, offsetY = glassOffset.y,
-                        };
-                        continue;
-                    }
-
-                    Vector2 scale = material.GetTextureScale("_MainTex"), offset = material.GetTextureOffset("_MainTex");
-                    TextureEntry texture = GetTexture(material.GetTexture("_MainTex"));
-                    set.textures.Add(texture);
-                    entries[i] = new MaterialEntry
-                    {
-                        textureId = texture.id,
-                        cutoff = GetCutoff(material),
-                        scaleX = scale.x, scaleY = scale.y, offsetX = offset.x, offsetY = offset.y,
-                    };
+                    entries[i] = MaterialEntryOf(material, set);
                 }
 
                 NativePlugin.RegisterMaterialSet(set.id, entries);
                 materialSets[key] = set;
+                if (set.needsUv1) uv1MaterialSets.Add(set.id);
             }
 
             // The textures stay registered as long as a set using them does (the plugin treats a set whose texture is
@@ -898,6 +906,145 @@ namespace KSPRaytracing
             foreach (TextureEntry texture in set.textures)
                 texture.lastUsedTime = Time.unscaledTime;
             return set.id;
+        }
+
+        // A submesh's material: its main texture and color (VertexDataForAll), and the alpha test texture of alpha cut
+        // materials (the main texture, or the emissive map of glass, both with the main texture's tiling)
+        static MaterialEntry MaterialEntryOf(Material material, MaterialSetEntry set)
+        {
+            var entry = new MaterialEntry
+            {
+                textureId = -1, albedoTextureId = -1, albedo2TextureId = -1, maskTextureId = -1,
+                scaleX = 1f, scaleY = 1f, color = Color.white, color2 = Color.white,
+            };
+            if (material == null) return entry;
+
+            if (VertexDataForAll && SetSpecialMaterial(material, set, ref entry))
+                return entry;
+
+            Texture mainTexture = material.HasProperty("_MainTex") ? material.GetTexture("_MainTex") : null;
+            string albedoProperty = "_MainTex";
+            if (VertexDataForAll && !(mainTexture is Texture2D))
+            {
+                // Shaders without a main texture (terrain, KSC ground): the first color-like texture, if any
+                albedoProperty = FallbackAlbedoProperty(material);
+                mainTexture = albedoProperty != null ? material.GetTexture(albedoProperty) : null;
+            }
+            if (mainTexture != null)
+            {
+                Vector2 scale = material.GetTextureScale(albedoProperty), offset = material.GetTextureOffset(albedoProperty);
+                entry.scaleX = scale.x; entry.scaleY = scale.y; entry.offsetX = offset.x; entry.offsetY = offset.y;
+            }
+
+            if (VertexDataForAll)
+            {
+                // Without a main texture or color (PQS terrain shaders): mid grey
+                if (material.HasProperty("_Color")) entry.color = material.GetColor("_Color");
+                else if (!(mainTexture is Texture2D)) entry.color = new Color(0.5f, 0.5f, 0.5f, 1f);
+
+                if (mainTexture is Texture2D)
+                {
+                    TextureEntry albedo = GetTexture(mainTexture);
+                    set.textures.Add(albedo);
+                    entry.albedoTextureId = albedo.id;
+                }
+            }
+
+            if (IsGlass(material))
+            {
+                TextureEntry mask = GetTexture(material.GetTexture("_Illum"));
+                set.textures.Add(mask);
+                entry.textureId = mask.id;
+                entry.cutoff = -GlassThreshold;
+            }
+            else if (IsAlphaCut(material))
+            {
+                TextureEntry texture = GetTexture(mainTexture);
+                set.textures.Add(texture);
+                entry.textureId = texture.id;
+                entry.cutoff = GetCutoff(material);
+            }
+            return entry;
+        }
+
+        // RTGI: materials whose albedo isn't a main texture times a color. The KSC ground (KSP/Scenery/Diffuse Ground KSC*):
+        // grass and tarmac, each with its color, blended by a mask. PQS terrain (Terrain/PQS/*): the vertex colors, the
+        // planet's color map (its textures are a world space atlas, the mesh UVs aren't theirs).
+        static bool SetSpecialMaterial(Material material, MaterialSetEntry set, ref MaterialEntry entry)
+        {
+            string shader = material.shader != null ? material.shader.name : "";
+            if (shader.StartsWith("Terrain/PQS/"))
+            {
+                entry.flags = MaterialVertexColor;
+                return true;
+            }
+
+            if (shader.StartsWith("KSP/Scenery/Diffuse Ground KSC") && material.HasProperty("_NearGrassTexture"))
+            {
+                entry.flags = MaterialBlend | MaterialFirstObjectXZ;
+                entry.albedoTextureId = TextureIdOf(material, "_NearGrassTexture", set, out Vector4 grassSt);
+                entry.scaleX = grassSt.x * KscGrassPerMeter; entry.scaleY = grassSt.y * KscGrassPerMeter;
+                entry.offsetX = grassSt.z; entry.offsetY = grassSt.w;
+                if (material.HasProperty("_GrassColor")) entry.color = material.GetColor("_GrassColor");
+                entry.albedo2TextureId = TextureIdOf(material, "_TarmacTexture", set, out entry.st2);
+                // _TarmacColor left out: 0.887 on the facility grounds, 1 on the fillers, while the game shows the tarmac
+                // evenly (it would be 11% darker around the VAB and tracking station otherwise)
+                entry.maskTextureId = TextureIdOf(material, "_BlendMaskTexture", set, out entry.maskSt);
+                set.needsUv1 = true; // the mask covers the whole ground piece in UV1, UV0 tiles the grass and tarmac
+                return true;
+            }
+            return false;
+        }
+
+        // A texture property's registered texture (-1 without a 2D texture) and its scale and offset
+        static int TextureIdOf(Material material, string property, MaterialSetEntry set, out Vector4 st)
+        {
+            st = new Vector4(1f, 1f, 0f, 0f);
+            if (!material.HasProperty(property) || !(material.GetTexture(property) is Texture2D texture)) return -1;
+
+            Vector2 scale = material.GetTextureScale(property), offset = material.GetTextureOffset(property);
+            st = new Vector4(scale.x, scale.y, offset.x, offset.y);
+            TextureEntry entry = GetTexture(texture);
+            set.textures.Add(entry);
+            return entry.id;
+        }
+
+        // Texture properties that hold no albedo
+        static readonly string[] NonAlbedoNames = { "bump", "normal", "spec", "mask", "illum", "emiss", "occlusion", "_ao", "detail", "noise",
+                                                    "height", "displac", "parallax", "cube", "reflect", "ramp", "influence", "fog", "light" };
+        static readonly HashSet<Shader> loggedAlbedoShaders = new HashSet<Shader>();
+
+        // RTGI: the albedo texture of a material without a _MainTex, null without one. Logs the shader's texture and color
+        // properties once (what the choice was made from)
+        static string FallbackAlbedoProperty(Material material)
+        {
+            Shader shader = material.shader;
+            if (shader == null) return null;
+
+            string chosen = null;
+            var described = new List<string>();
+            for (int i = 0; i < shader.GetPropertyCount(); i++)
+            {
+                string name = shader.GetPropertyName(i);
+                var type = shader.GetPropertyType(i);
+                if (type == UnityEngine.Rendering.ShaderPropertyType.Color)
+                {
+                    described.Add($"{name} = {material.GetColor(name)}");
+                    continue;
+                }
+                if (type != UnityEngine.Rendering.ShaderPropertyType.Texture) continue;
+
+                Texture texture = material.GetTexture(name);
+                described.Add($"{name} = {(texture != null ? $"{texture.name} ({texture.GetType().Name})" : "none")}");
+                string lower = name.ToLowerInvariant();
+                if (chosen == null && texture is Texture2D && Array.TrueForAll(NonAlbedoNames, n => !lower.Contains(n)))
+                    chosen = name;
+            }
+
+            if (loggedAlbedoShaders.Add(shader))
+                Debug.Log($"[KSPRaytracing] RTGI: shader {shader.name} (material {material.name}) has no _MainTex, albedo from " +
+                          $"{chosen ?? "its color only"}. Properties: {string.Join(", ", described)}");
+            return chosen;
         }
 
         static TextureEntry GetTexture(Texture texture)
@@ -1022,18 +1169,18 @@ namespace KSPRaytracing
 
         // The registered mesh, registering it (again, with a new id, when it was rebuilt in place) if needed.
         // Null if it can't be used, or isn't on the GPU yet (retried at the next scan).
-        static MeshEntry GetMeshEntry(Mesh mesh, bool alphaData, ref int registered, int edgeState = -1)
+        static MeshEntry GetMeshEntry(Mesh mesh, int vertexData, ref int registered, int edgeState = -1)
         {
             int key = mesh.GetInstanceID();
 
             if (meshes.TryGetValue(key, out MeshEntry entry))
             {
-                // Registered again with its UVs when a renderer with alpha cut materials uses it, and when a terrain
-                // quad's triangles changed with its edge state
-                if (entry.signature.Matches(mesh) && (entry.alphaData || !alphaData) && entry.edgeState == edgeState)
+                // Registered again with more vertex data when a renderer needs it (alpha cut materials, UV1), and when a
+                // terrain quad's triangles changed with its edge state
+                if (entry.signature.Matches(mesh) && (entry.vertexData & vertexData) == vertexData && entry.edgeState == edgeState)
                     return entry;
 
-                alphaData |= entry.alphaData;
+                vertexData |= entry.vertexData;
                 meshes.Remove(key);
             }
             MeshEntry replaced = entry;
@@ -1044,7 +1191,7 @@ namespace KSPRaytracing
                 return null;
             }
 
-            entry = Register(mesh, key, alphaData);
+            entry = Register(mesh, key, vertexData);
             if (entry != null) entry.edgeState = edgeState;
             if (entry != null)
             {
@@ -1107,7 +1254,7 @@ namespace KSPRaytracing
                 for (int i = 0; i < subset.Count; i++) subsetMaterials[i] = owners[subset[i]];
                 int materialSet = GetMaterialSet(subsetMaterials, subset.Count);
 
-                MeshEntry entry = GetSubsetEntry(mesh, subset, hash, materialSet >= 0);
+                MeshEntry entry = GetSubsetEntry(mesh, subset, hash, NeedsVertexData(materialSet));
                 if (entry == null) continue;
                 entry.lastUsedTime = Time.unscaledTime;
 
@@ -1129,18 +1276,19 @@ namespace KSPRaytracing
         }
 
         // A mesh registered with only some of its submeshes (static batches, shadowless submeshes), keyed by the subset
-        static MeshEntry GetSubsetEntry(Mesh mesh, List<int> subset, int hash, bool alphaData)
+        static MeshEntry GetSubsetEntry(Mesh mesh, List<int> subset, int hash, int vertexData)
         {
             int key = hash ^ unchecked((int)0x5bd1e995); // apart from plain mesh keys
-            if (meshes.TryGetValue(key, out MeshEntry entry) && !(entry.signature.Matches(mesh) && (entry.alphaData || !alphaData)))
+            if (meshes.TryGetValue(key, out MeshEntry entry) && !(entry.signature.Matches(mesh) && (entry.vertexData & vertexData) == vertexData))
             {
+                vertexData |= entry.vertexData;
                 NativePlugin.ReleaseMesh(entry.id);
                 meshes.Remove(key);
                 entry = null;
             }
             if (entry == null)
             {
-                entry = Register(mesh, key, alphaData, subset.ToArray());
+                entry = Register(mesh, key, vertexData, subset.ToArray());
                 if (entry == null) return null;
                 entry.subset = subset.ToArray();
                 meshes[key] = entry;
@@ -1149,7 +1297,7 @@ namespace KSPRaytracing
             return entry;
         }
 
-        static MeshEntry Register(Mesh mesh, int key, bool alphaData, int[] subset = null)
+        static MeshEntry Register(Mesh mesh, int key, int vertexData, int[] subset = null)
         {
             VertexAttributeDescriptor[] attributes = mesh.GetVertexAttributes();
             int positionIndex = Array.FindIndex(attributes, a => a.attribute == VertexAttribute.Position);
@@ -1198,32 +1346,56 @@ namespace KSPRaytracing
                 submeshes[i * 3 + 2] = (int)mesh.GetBaseVertex(submesh);
             }
 
-            // UV0 for alpha testing: its stream's buffer, stride and offset
-            IntPtr uvBuffer = IntPtr.Zero;
-            int uvStride = 0, uvOffset = -1, uvFormat = UvNone;
-            int uvIndex = alphaData ? Array.FindIndex(attributes, a => a.attribute == VertexAttribute.TexCoord0) : -1;
-            if (uvIndex >= 0 && attributes[uvIndex].dimension >= 2 &&
-                (attributes[uvIndex].format == VertexAttributeFormat.Float32 || attributes[uvIndex].format == VertexAttributeFormat.Float16))
+            // Vertex data (alpha testing, RTGI): UV0, normals, colors and UV1 when asked, each from its stream's buffer,
+            // stride and offset (in the plugin's attribute order)
+            var attributeBuffers = new IntPtr[4];
+            var attributeLayouts = new int[12];
+            if (vertexData != 0)
             {
-                int uvStream = attributes[uvIndex].stream;
-                foreach (var attribute in attributes)
-                {
-                    if (attribute.stream != uvStream) continue;
-                    if (attribute.attribute == VertexAttribute.TexCoord0) uvOffset = uvStride;
-                    uvStride += FormatSize(attribute.format) * attribute.dimension;
-                }
-
-                uvBuffer = uvStream == stream ? vertexBuffer : mesh.GetNativeVertexBufferPtr(uvStream);
-                if (uvBuffer != IntPtr.Zero && uvOffset >= 0)
-                    uvFormat = attributes[uvIndex].format == VertexAttributeFormat.Float16 ? UvFloat16 : UvFloat32;
+                FindAttribute(mesh, attributes, VertexAttribute.TexCoord0, 2, stream, vertexBuffer, attributeBuffers, attributeLayouts, 0);
+                FindAttribute(mesh, attributes, VertexAttribute.Normal, 3, stream, vertexBuffer, attributeBuffers, attributeLayouts, 1);
+                FindAttribute(mesh, attributes, VertexAttribute.Color, 3, stream, vertexBuffer, attributeBuffers, attributeLayouts, 2);
+                if ((vertexData & VertexDataUv1) != 0)
+                    FindAttribute(mesh, attributes, VertexAttribute.TexCoord1, 2, stream, vertexBuffer, attributeBuffers, attributeLayouts, 3);
             }
 
             int id = nextMeshId++;
             NativePlugin.RegisterMesh(id, vertexBuffer, indexBuffer, mesh.vertexCount, stride, positionOffset, positionFormat,
-                                      mesh.indexFormat == IndexFormat.UInt32, submeshes,
-                                      uvFormat != UvNone ? uvBuffer : IntPtr.Zero, uvStride, Math.Max(uvOffset, 0), uvFormat, mesh.bounds);
+                                      mesh.indexFormat == IndexFormat.UInt32, submeshes, vertexData != 0, attributeBuffers, attributeLayouts, mesh.bounds);
 
-            return new MeshEntry { mesh = mesh, id = id, signature = SceneSources.MeshSignature.From(mesh), alphaData = uvFormat != UvNone };
+            return new MeshEntry { mesh = mesh, id = id, signature = SceneSources.MeshSignature.From(mesh), vertexData = vertexData };
+        }
+
+        // A vertex attribute (float32, float16, or unorm8 for colors) with at least that many components: its stream's
+        // buffer (the position stream's is already known) into buffers[slot], and stride, offset and format into
+        // layouts[slot * 3]. Left empty without one.
+        static void FindAttribute(Mesh mesh, VertexAttributeDescriptor[] attributes, VertexAttribute which, int minDimension, int positionStream,
+                                  IntPtr positionBuffer, IntPtr[] buffers, int[] layouts, int slot)
+        {
+            int index = Array.FindIndex(attributes, a => a.attribute == which);
+            if (index < 0 || attributes[index].dimension < minDimension) return;
+
+            VertexAttributeFormat format = attributes[index].format;
+            int code = format == VertexAttributeFormat.Float32 ? FormatFloat32 :
+                       format == VertexAttributeFormat.Float16 ? FormatFloat16 :
+                       format == VertexAttributeFormat.UNorm8 && which == VertexAttribute.Color ? FormatUNorm8 : FormatNone;
+            if (code == FormatNone) return;
+
+            int attributeStream = attributes[index].stream, stride = 0, offset = -1;
+            foreach (var attribute in attributes)
+            {
+                if (attribute.stream != attributeStream) continue;
+                if (attribute.attribute == which) offset = stride;
+                stride += FormatSize(attribute.format) * attribute.dimension;
+            }
+
+            IntPtr buffer = attributeStream == positionStream ? positionBuffer : mesh.GetNativeVertexBufferPtr(attributeStream);
+            if (buffer == IntPtr.Zero || offset < 0) return;
+
+            buffers[slot] = buffer;
+            layouts[slot * 3] = stride;
+            layouts[slot * 3 + 1] = offset;
+            layouts[slot * 3 + 2] = code;
         }
 
         static int FormatSize(VertexAttributeFormat format)

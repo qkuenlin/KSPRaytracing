@@ -93,7 +93,7 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMeshFn(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
                                      int positionFormat, int index32, int submeshCount, [In] int[] submeshes,
-                                     IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat, [In] float[] bounds);
+                                     int vertexData, [In] IntPtr[] attributeBuffers, [In] int[] attributeLayouts, [In] float[] bounds);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterTextureFn(int id, IntPtr texture);
@@ -483,16 +483,18 @@ namespace KSPRaytracing
         }
 
         // Scene (see NativeScene): Unity's GPU buffers of a mesh and its layout, read back by the plugin into a BLAS
-        // uvBuffer: the UV0 stream for alpha testing (IntPtr.Zero without), uvFormat 1 = float2, 2 = half2
+        // vertexData: UVs, normals and colors stored per triangle (alpha testing, RTGI). attributeBuffers: the UV0, normal
+        // and color streams' buffers (IntPtr.Zero without), attributeLayouts: stride, offset and format of each
+        // (NativeScene.Format*)
         public static void RegisterMesh(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
-                                        int positionFormat, bool index32, int[] submeshes, IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat,
-                                        Bounds bounds)
+                                        int positionFormat, bool index32, int[] submeshes, bool vertexData,
+                                        IntPtr[] attributeBuffers, int[] attributeLayouts, Bounds bounds)
         {
             // bounds: Mesh.bounds, the plugin reads the buffers again until their positions match (Unity uploads modified
             // meshes lazily, a readback before that gets the previous content)
             if (Initialized)
                 registerMesh(id, vertexBuffer, indexBuffer, vertexCount, stride, positionOffset, positionFormat, index32 ? 1 : 0, submeshes.Length / 3, submeshes,
-                             uvBuffer, uvStride, uvOffset, uvFormat,
+                             vertexData ? 1 : 0, attributeBuffers, attributeLayouts,
                              new[] { bounds.center.x, bounds.center.y, bounds.center.z, bounds.extents.x, bounds.extents.y, bounds.extents.z });
         }
 

@@ -37,6 +37,7 @@ namespace KSPRaytracing
         [Persistent] public bool shadowDenoiser = true;
         [Persistent] public string shadowlessMeshes = "";
         [Persistent] public string glassMaterials = "model_sph_interior, model_vab_interior";
+        [Persistent] public bool rtgi = false; // native: every mesh with its UVs, normals and material (ray traced GI)
         [Persistent] public float sigmaPlaneDistanceSensitivity = 0.02f;
         [Persistent] public int sigmaMaxStabilizedFrames = 7;
         [Persistent] public float sigmaDisocclusionThreshold = 0.01f;

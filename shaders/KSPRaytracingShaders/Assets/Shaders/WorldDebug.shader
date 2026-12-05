@@ -7,6 +7,7 @@
 //   3 SunShadow    ray traced sun visibility at the hit point
 //   4 Categories   instance mask category (RaytracingScene.Mask*), lightly shaded
 //   5 InstanceIds  8-bit instance hash, one color per id, lightly shaded
+//   6 Albedo, 7 SmoothNormals, 8 Lit: the color the native plugin packed in z (RGB8, r in the low byte), as is
 // Sky / misses are dark blue in every mode.
 Shader "KSPRaytracing/WorldDebug"
 {
@@ -80,6 +81,12 @@ Shader "KSPRaytracing/WorldDebug"
                 float3 center; float4 data;
                 if (!Fetch(p, center, data))
                     return float4(0.02, 0.03, 0.08, 1.0);
+
+                if (_RTDebugMode >= 6)
+                {
+                    uint packed = (uint)(data.z + 0.5);
+                    return float4(float3(packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFF) / 255.0, 1.0);
+                }
 
                 // Pick the neighbour closest in depth on each axis to avoid smearing normals across silhouettes
                 float3 l, r, d, u; float4 dummy;
