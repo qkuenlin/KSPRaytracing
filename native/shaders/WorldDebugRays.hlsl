@@ -6,6 +6,7 @@
 //   w = TLAS instance index + 1 of the hit (0 on miss), for the pick tool.
 
 #include "AlphaTest.hlsli"
+#include "Surface.hlsli"
 
 Texture2D<float4> Input : register(t0); // the shadow pass's ray origins (ShadowRays.hlsl), for the shadow caster pick
 RaytracingAccelerationStructure Scene : register(t1);
@@ -28,10 +29,14 @@ struct Constants
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
-static const uint ModeInstanceIds = 5;
-static const uint ModeAlbedo = 6;        // the material's main texture * color, unlit
-static const uint ModeSmoothNormals = 7; // interpolated vertex normals, world space
-static const uint ModeLit = 8;           // albedo lit by the sun with the smooth normals and ray traced shadows
+// The surface modes (Lit to Smoothness) write a color in z, the others the hit's category or instance
+static const uint ModeLit = 0;           // albedo lit by the sun with the smooth normals and ray traced shadows, plus emission
+static const uint ModeAlbedo = 1;        // the material's main texture * color, unlit
+static const uint ModeSmoothNormals = 2; // interpolated vertex normals, world space
+static const uint ModeEmissive = 3;      // the material's emitted color
+static const uint ModeSpecular = 4;      // its specular color
+static const uint ModeSmoothness = 5;    // its smoothness (grey)
+static const uint ModeInstanceIds = 9;
 // Or'd into mode: the center pixel traces the shadow pass's own ray (origin from Input) instead, and writes
 // x = hit distance (negative for a back face, 0 if lit), y = visibility, z = origin valid (Input.w), w = instance + 1
 static const uint PickShadowCasterFlag = 256;
@@ -121,9 +126,9 @@ void main(uint3 id : SV_DispatchThreadID)
 
     uint mode = g_Constants.mode & 0xFF;
     float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
-    if (mode >= ModeAlbedo && mode <= ModeLit)
+    if (mode <= ModeSmoothness)
     {
-        Surface surface = GetSurface(query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
+        Surface surface = GetSurface(instance, query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
                                      query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
                                      (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
                                      query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
@@ -133,8 +138,17 @@ void main(uint3 id : SV_DispatchThreadID)
             color = surface.albedo;
         else if (mode == ModeSmoothNormals)
             color = surface.normal * 0.5 + 0.5;
+        else if (mode == ModeEmissive)
+            color = surface.emissive;
+        else if (mode == ModeSpecular)
+            color = surface.specular;
+        else if (mode == ModeSmoothness)
+            color = surface.smoothness;
         else
-            color = surface.albedo * (0.2 + 0.8 * saturate(dot(surface.normal, g_Constants.lightDir)) * visibility);
+            color = surface.albedo * (0.2 + 0.8 * saturate(dot(surface.normal, g_Constants.lightDir)) * visibility) + surface.emissive;
+        // Invalid values (NaN, infinite, negative) in magenta: they would show as black
+        if (any(!isfinite(color)) || any(color < 0.0))
+            color = float3(1.0, 0.0, 1.0);
         info = PackColor(color);
     }
     if ((g_Constants.mode & PickPrimitiveFlag) && id.x == g_Constants.width / 2 && id.y == g_Constants.height / 2)

@@ -43,6 +43,7 @@ namespace KSPRaytracing
             public uint mask;
             public int materialSet; // alpha cut materials of the renderer, -1 = opaque
             public int key;         // stable across frames: renderer instance id, or ScatterKey for a scatter group
+            public Color emissive;  // RTGI: the emitted color of its MaterialInstanceEmissive submeshes (EmissiveDriver), rgb
         }
 
         // Instance keys of scatter groups, apart from Unity's instance ids
@@ -62,10 +63,18 @@ namespace KSPRaytracing
             public Vector4 st2;   // the second texture's scale (xy) and offset (zw)
             public Color color2;
             public Vector4 maskSt;
+            public int specularTextureId, emissiveTextureId; // < 0: none (the colors alone)
+            public Vector4 specularSt, emissiveSt;
+            public Color specular; // rgb: specular color (MaterialMetallic: r = metallic), a: smoothness (0 rough - 1 mirror)
+            public Color emissive; // rgb: emitted color, times the emissive texture
         }
 
         // Keep in sync with MaterialFlags in Plugin.cpp
         const int MaterialVertexColor = 1, MaterialBlend = 2, MaterialFirstObjectXZ = 4;
+        const int MaterialSpecularInAlbedoAlpha = 8;  // KSP's specular shaders: the specular mask is the main texture's alpha
+        const int MaterialMetallic = 16;              // Unity's Standard: specular.r and the specular texture's r are metallic
+        const int MaterialSmoothnessInSpecularAlpha = 32; // smoothness times the specular texture's alpha
+        const int MaterialInstanceEmissive = 64;          // emission times the instance's color (Instance.emissive, EmissiveDriver)
 
         // The KSC ground's grass, per meter on the ground pieces' XZ plane: their UV0 densities differ (the VAB's is 5.5x
         // the others') while the grass tiling is 1 everywhere, so the game can't be mapping it with UV0. 0.029 is the UV0
@@ -104,6 +113,140 @@ namespace KSPRaytracing
             public bool needsUv1; // a material samples a texture with UV1 (the KSC ground's blend mask)
         }
 
+        // RTGI: what changes a renderer's emitted color at runtime. Its emissive submeshes under that driver are flagged
+        // MaterialInstanceEmissive: the material set holds what doesn't change (texture, and the color for NightLight,
+        // white otherwise), the instance the color, every frame (InstanceEmissiveOf)
+        enum EmissiveDriver { None, NightLight, PropertyBlock, LightMaterial, Animated }
+
+        struct EmissiveSetup
+        {
+            public EmissiveDriver driver;
+            public string property; // the color property it drives
+        }
+
+        // KSP/Scenery/Emissive/* (the KSC's lights): on at night only. Their _EmissiveColor stays the same all day, the
+        // shaders fade them with the sun (nothing in KSP's code switches them). Approximated from the sun's elevation at
+        // the camera: off above +6 degrees, fully on below -6 degrees.
+        public static float NightFactor { get; private set; } = 1f;
+
+        static void UpdateNightFactor(Vector3 cameraPosition)
+        {
+            CelestialBody sun = Planetarium.fetch != null ? Planetarium.fetch.Sun : null;
+            CelestialBody body = FlightGlobals.Bodies != null && FlightGlobals.Bodies.Count > 0 ? FlightGlobals.getMainBody((Vector3d)cameraPosition) : null;
+            if (sun == null || body == null || body == sun)
+            {
+                NightFactor = 1f;
+                return;
+            }
+            Vector3d up = ((Vector3d)cameraPosition - body.position).normalized;
+            Vector3d toSun = (sun.position - (Vector3d)cameraPosition).normalized;
+            float sinElevation = (float)Vector3d.Dot(up, toSun);
+            NightFactor = Mathf.Clamp01((0.1f - sinElevation) / 0.2f);
+        }
+
+        static bool IsNightLight(Material material) =>
+            material != null && material.shader != null && material.shader.name.StartsWith("KSP/Scenery/Emissive/");
+
+        static readonly Dictionary<int, EmissiveSetup> rendererEmissive = new Dictionary<int, EmissiveSetup>(); // by renderer id
+        static EmissiveSetup currentEmissive; // the renderer GetMaterialSet makes a set for
+        static MaterialPropertyBlock propertyBlock;
+
+        // A renderer's driver: a part's ModuleColorChanger on an emissive color (cockpit and cabin lights: in the renderer's
+        // property block, off = black), a part's ModuleLight (lamps: their material's color), other emissive part materials
+        // (animated: engines' heat glow, by Animation clips, in the property block or the material), the KSC's night lights
+        static EmissiveSetup EmissiveSetupOf(Renderer renderer, Material[] materials)
+        {
+            if (!VertexDataForAll || renderer == null) return default;
+            int id = renderer.GetInstanceID();
+            if (rendererEmissive.TryGetValue(id, out EmissiveSetup setup)) return setup;
+
+            Part part = renderer.GetComponentInParent<Part>();
+            if (part != null && part.Modules != null)
+            {
+                foreach (PartModule module in part.Modules)
+                {
+                    if (module is ModuleColorChanger changer &&
+                        (changer.shaderProperty == "_EmissiveColor" || changer.shaderProperty == "_EmissionColor"))
+                    {
+                        setup = new EmissiveSetup { driver = EmissiveDriver.PropertyBlock, property = changer.shaderProperty };
+                        break;
+                    }
+                    if (module is ModuleLight && setup.driver == EmissiveDriver.None)
+                        setup = new EmissiveSetup { driver = EmissiveDriver.LightMaterial, property = "_EmissiveColor" };
+                }
+            }
+            if (setup.driver == EmissiveDriver.None && part != null)
+            {
+                foreach (Material material in materials)
+                {
+                    if (material == null) continue;
+                    string property = material.HasProperty("_EmissiveColor") ? "_EmissiveColor" : material.HasProperty("_EmissionColor") ? "_EmissionColor" : null;
+                    if (property == null) continue;
+                    setup = new EmissiveSetup { driver = EmissiveDriver.Animated, property = property };
+                    break;
+                }
+            }
+            if (setup.driver == EmissiveDriver.None) setup = NightLightSetupOf(materials);
+            rendererEmissive[id] = setup;
+            return setup;
+        }
+
+        static EmissiveSetup NightLightSetupOf(Material[] materials)
+        {
+            if (VertexDataForAll)
+                foreach (Material material in materials)
+                    if (IsNightLight(material)) return new EmissiveSetup { driver = EmissiveDriver.NightLight, property = "_EmissiveColor" };
+            return default;
+        }
+
+        // The instance's emitted color for its MaterialInstanceEmissive submeshes, this frame
+        static Color InstanceEmissiveOf(Source source)
+        {
+            switch (source.emissive.driver)
+            {
+                case EmissiveDriver.NightLight:
+                    return new Color(NightFactor, NightFactor, NightFactor, 1f);
+                case EmissiveDriver.PropertyBlock:
+                    if (source.renderer.HasPropertyBlock())
+                    {
+                        if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
+                        source.renderer.GetPropertyBlock(propertyBlock);
+                        Color color = propertyBlock.GetColor(source.emissive.property);
+                        return new Color(color.r, color.g, color.b, 1f);
+                    }
+                    return MaterialEmissiveOf(source.renderer, source.emissive.property); // not set yet: the material's
+                case EmissiveDriver.LightMaterial:
+                    return MaterialEmissiveOf(source.renderer, source.emissive.property);
+                case EmissiveDriver.Animated:
+                {
+                    // The property block's when set (black: not animated there, Unity can't tell unset apart), else the material's
+                    if (source.renderer.HasPropertyBlock())
+                    {
+                        if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
+                        source.renderer.GetPropertyBlock(propertyBlock);
+                        Color color = propertyBlock.GetColor(source.emissive.property);
+                        if (color.maxColorComponent > 0f) return new Color(color.r, color.g, color.b, 1f);
+                    }
+                    return MaterialEmissiveOf(source.renderer, source.emissive.property);
+                }
+            }
+            return Color.white;
+        }
+
+        // The color of the renderer's first material with the property
+        static Color MaterialEmissiveOf(Renderer renderer, string property)
+        {
+            foreach (Material material in renderer.sharedMaterials)
+            {
+                if (material != null && material.HasProperty(property))
+                {
+                    Color color = material.GetColor(property);
+                    return new Color(color.r, color.g, color.b, 1f);
+                }
+            }
+            return Color.white;
+        }
+
         static readonly Dictionary<int, TextureEntry> textures = new Dictionary<int, TextureEntry>();         // by Texture instance id
         static readonly Dictionary<string, MaterialSetEntry> materialSets = new Dictionary<string, MaterialSetEntry>(); // by material instance ids
         static readonly System.Text.StringBuilder keyBuilder = new System.Text.StringBuilder();
@@ -137,6 +280,7 @@ namespace KSPRaytracing
             public bool isInternal;
             public uint mask;
             public int materialSet = -1;
+            public EmissiveSetup emissive; // RTGI: what drives its emitted color (with a material set)
             public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
             public bool staticBatch; // a static batch's combined mesh (renderer: one of its members), vertices in world space
             public InternalModel internalModel; // IVA: the interior the renderer belongs to (placed with its part)
@@ -266,6 +410,7 @@ namespace KSPRaytracing
             if (lastUpdateFrame == Time.frameCount) return;
             lastUpdateFrame = Time.frameCount;
             updateStopwatch.Restart();
+            if (camera != null) UpdateNightFactor(camera.transform.position);
 
             // Internal space to the world for this frame, used for the interior and the IVA camera alike: KSP can move
             // the internal space between the cameras' renders while the vessel moves (IVA shadows a frame off, flicker)
@@ -311,6 +456,7 @@ namespace KSPRaytracing
                     mask = source.mask,
                     materialSet = source.skinned != null ? -1 : source.materialSet,
                     key = renderer.GetInstanceID(),
+                    emissive = source.skinned == null && source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white,
                 };
                 frameSources.Add(source);
             }
@@ -325,7 +471,8 @@ namespace KSPRaytracing
 
         // Pick tool: what the instance at this index of that generation's list is
         // geometry: the BLAS geometry hit (a submesh, in order: exact unless a submesh had no usable triangles)
-        public static string DescribeInstance(long generation, int index, int geometry = -1, int primitive = -1)
+        // hitPoint: where the pick ray hit (world space), the textures are sampled there
+        public static string DescribeInstance(long generation, int index, int geometry = -1, int primitive = -1, Vector3? hitPoint = null)
         {
             int slot = (int)(generation % PickHistory);
             if (generation < 0 || historyGenerations[slot] != generation || historySources[slot] == null || index < 0 || index >= historySources[slot].Count)
@@ -360,20 +507,33 @@ namespace KSPRaytracing
                 submesh = $"\nhit submesh {geometry}: " + (hitMaterial == null ? "no material" :
                           $"{hitMaterial.name} ({(hitMaterial.shader != null ? hitMaterial.shader.name : "no shader")}, queue {hitMaterial.renderQueue}), " +
                           $"alpha tested {(source.materialSet >= 0 && IsAlphaTested(hitMaterial) ? (IsGlass(hitMaterial) ? "yes (glass mask)" : "yes") : "no")}");
-                submesh += DescribeTriangle(renderer, mesh, geometry, primitive, hitMaterial);
+                submesh += DescribeTriangle(renderer, mesh, geometry, primitive, hitMaterial, hitPoint);
             }
             else if (geometry >= 0)
                 submesh = $"\nhit geometry {geometry}" + (source.staticBatch ? " of the static batch" : "");
+
+            string emission = "";
+            if (source.emissive.driver != EmissiveDriver.None)
+            {
+                emission = $"\nemission driver {source.emissive.driver} ({source.emissive.property}): instance color {InstanceEmissiveOf(source)}";
+                if (renderer.HasPropertyBlock())
+                {
+                    if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
+                    renderer.GetPropertyBlock(propertyBlock);
+                    emission += $", property block {source.emissive.property} {propertyBlock.GetColor(source.emissive.property)}";
+                }
+                else emission += ", no property block";
+            }
 
             return $"{string.Join("/", path)}\n" +
                    $"layer {renderer.gameObject.layer}, {origin}, {(source.skinned != null ? "skinned, " : "")}shadows {renderer.shadowCastingMode}, " +
                    $"mask 0x{source.mask:X}, mesh id {source.entry?.id}\n" +
                    $"mesh {(mesh != null ? $"{mesh.name} ({mesh.vertexCount} vertices{(mesh.isReadable ? "" : ", not readable")})" : "none")}, size {renderer.bounds.size}\n" +
-                   $"materials: {string.Join(", ", materials)}" + submesh;
+                   $"materials: {string.Join(", ", materials)}" + emission + submesh;
         }
 
         // Pick tool: the triangle hit, its UVs and texel (to tell glass apart from what shares its submesh and material)
-        static string DescribeTriangle(Renderer renderer, Mesh mesh, int submesh, int primitive, Material material)
+        static string DescribeTriangle(Renderer renderer, Mesh mesh, int submesh, int primitive, Material material, Vector3? hitPoint)
         {
             if (mesh == null || primitive < 0 || submesh >= mesh.subMeshCount) return "";
             if (!mesh.isReadable) return $"\ntriangle {primitive} (mesh not readable)";
@@ -397,21 +557,35 @@ namespace KSPRaytracing
                     mesh.GetUVs(channel, uvs);
                     if (uvs.Count != mesh.vertexCount) continue;
                     Vector2 center = (uvs[a] + uvs[b] + uvs[c]) / 3f;
+                    string at = "the center";
+                    if (hitPoint.HasValue)
+                    {
+                        // The hit's barycentrics on the triangle (world space), its UV
+                        Vector3 e1 = pb - pa, e2 = pc - pa, d = hitPoint.Value - pa;
+                        float d11 = Vector3.Dot(e1, e1), d12 = Vector3.Dot(e1, e2), d22 = Vector3.Dot(e2, e2);
+                        float d1 = Vector3.Dot(d, e1), d2 = Vector3.Dot(d, e2), det = d11 * d22 - d12 * d12;
+                        if (Mathf.Abs(det) > 1e-12f)
+                        {
+                            float v = (d22 * d1 - d12 * d2) / det, w = (d11 * d2 - d12 * d1) / det;
+                            center = uvs[a] * (1f - v - w) + uvs[b] * v + uvs[c] * w;
+                            at = $"the hit (barycentrics {v:F3}, {w:F3}, {(hitPoint.Value - pa - e1 * v - e2 * w).magnitude:F3} m off the plane)";
+                        }
+                    }
                     // UV units per world meter along the triangle's edges (texture tiling as seen in the world)
                     float worldEdges = (pb - pa).magnitude + (pc - pb).magnitude + (pa - pc).magnitude;
                     float uvEdges = (uvs[b] - uvs[a]).magnitude + (uvs[c] - uvs[b]).magnitude + (uvs[a] - uvs[c]).magnitude;
-                    text += $"\nuv{channel}: {Uv(uvs[a])} {Uv(uvs[b])} {Uv(uvs[c])}, center {Uv(center)}, " +
+                    text += $"\nuv{channel}: {Uv(uvs[a])} {Uv(uvs[b])} {Uv(uvs[c])}, at {at} {Uv(center)}, " +
                             $"{(worldEdges > 0f ? uvEdges / worldEdges : 0f):F4} per m";
 
                     if (channel != 0 || material == null) continue;
-                    foreach (string property in new[] { "_MainTex", "_Illum" })
+                    foreach (string property in new[] { "_MainTex", "_Illum", "_Emissive", "_EmissionMap", "_SpecMap" })
                     {
                         var texture = material.HasProperty(property) ? material.GetTexture(property) as Texture2D : null;
                         if (texture == null) continue;
                         Texture2D copy = ReadableCopy(texture);
                         Color texel = copy.GetPixelBilinear(center.x, center.y);
                         string file = SaveTriangleTexture(copy, $"{texture.name}_tri{primitive}", uvs[a], uvs[b], uvs[c]);
-                        text += $"\n{property} {texture.name} {texture.width}x{texture.height} {texture.format}: texel at the center " +
+                        text += $"\n{property} {texture.name} {texture.width}x{texture.height} {texture.format}: texel at {at} " +
                                 $"({texel.r:F3}, {texel.g:F3}, {texel.b:F3}, {texel.a:F3}), saved to {file}";
                     }
                 }
@@ -770,6 +944,7 @@ namespace KSPRaytracing
             Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
             int materialSet;
             MeshEntry entry;
+            EmissiveSetup emissive;
 
             HashSet<int> shadowless = SceneSources.ShadowlessSubmeshes(mesh);
             if (shadowless != null)
@@ -788,12 +963,18 @@ namespace KSPRaytracing
                 }
                 if (subset.Count == 0) return;
 
-                materialSet = GetMaterialSet(subsetMaterials.ToArray(), subset.Count);
+                emissive = EmissiveSetupOf(renderer, materials);
+                currentEmissive = emissive;
+                try { materialSet = GetMaterialSet(subsetMaterials.ToArray(), subset.Count); }
+                finally { currentEmissive = default; }
                 entry = GetSubsetEntry(mesh, subset, hash, NeedsVertexData(materialSet));
             }
             else
             {
-                materialSet = GetMaterialSet(renderer, mesh);
+                emissive = EmissiveSetupOf(renderer, renderer.sharedMaterials);
+                currentEmissive = emissive;
+                try { materialSet = GetMaterialSet(renderer, mesh); }
+                finally { currentEmissive = default; }
                 // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
                 // change of vertex or index count: their edge state is part of what the registration depends on
                 PQ quad = SceneSources.GetQuad(renderer);
@@ -816,6 +997,7 @@ namespace KSPRaytracing
 
             source.entry = entry;
             source.materialSet = entry.alphaData ? materialSet : -1;
+            source.emissive = source.materialSet >= 0 ? emissive : default;
             scanKeep.Add(renderer);
         }
 
@@ -884,6 +1066,8 @@ namespace KSPRaytracing
             }
             if (!anyAlpha && !(VertexDataForAll && anyMaterial)) return -1;
 
+            if (currentEmissive.driver != EmissiveDriver.None)
+                keyBuilder.Append((int)currentEmissive.driver).Append(currentEmissive.property);
             string key = keyBuilder.ToString();
             if (!materialSets.TryGetValue(key, out MaterialSetEntry set))
             {
@@ -910,12 +1094,19 @@ namespace KSPRaytracing
 
         // A submesh's material: its main texture and color (VertexDataForAll), and the alpha test texture of alpha cut
         // materials (the main texture, or the emissive map of glass, both with the main texture's tiling)
+        // The emissive color property MaterialEntryOf's material uses, null without
+        static string emissiveProperty;
+
         static MaterialEntry MaterialEntryOf(Material material, MaterialSetEntry set)
         {
+            emissiveProperty = null;
             var entry = new MaterialEntry
             {
                 textureId = -1, albedoTextureId = -1, albedo2TextureId = -1, maskTextureId = -1,
+                specularTextureId = -1, emissiveTextureId = -1,
                 scaleX = 1f, scaleY = 1f, color = Color.white, color2 = Color.white,
+                specularSt = new Vector4(1f, 1f, 0f, 0f), emissiveSt = new Vector4(1f, 1f, 0f, 0f),
+                specular = Color.clear, emissive = Color.clear,
             };
             if (material == null) return entry;
 
@@ -947,6 +1138,17 @@ namespace KSPRaytracing
                     TextureEntry albedo = GetTexture(mainTexture);
                     set.textures.Add(albedo);
                     entry.albedoTextureId = albedo.id;
+                }
+
+                SetSpecularAndEmissive(material, set, ref entry, IsAlphaCut(material) || material.renderQueue >= 3000);
+
+                // Driven at runtime: the instance's color (InstanceEmissiveOf) times this one's (NightLight: the material's,
+                // a factor; otherwise white, the instance's is the color)
+                if (emissiveProperty != null && currentEmissive.driver != EmissiveDriver.None && emissiveProperty == currentEmissive.property &&
+                    (currentEmissive.driver != EmissiveDriver.NightLight || IsNightLight(material)))
+                {
+                    entry.flags |= MaterialInstanceEmissive;
+                    if (currentEmissive.driver != EmissiveDriver.NightLight) entry.emissive = Color.white;
                 }
             }
 
@@ -994,6 +1196,92 @@ namespace KSPRaytracing
                 return true;
             }
             return false;
+        }
+
+        static readonly HashSet<Shader> loggedSurfaceShaders = new HashSet<Shader>();
+
+        // RTGI: the material's specular (color and smoothness) and emission, from KSP's shaders (_SpecColor and _Shininess
+        // with the mask in the main texture's alpha, or _SpecMap and _SpecTint; _Emissive times _EmissiveColor) or Unity's
+        // Standard (_Metallic/_MetallicGlossMap, _SpecColor/_SpecGlossMap, _Glossiness; _EmissionMap times _EmissionColor).
+        // Material values only: what KSP drives through property blocks (thermal glow, animated lights) isn't seen.
+        // transparentAlpha: the main texture's alpha is coverage, not a specular mask. Logs each shader's sources once.
+        static void SetSpecularAndEmissive(Material material, MaterialSetEntry set, ref MaterialEntry entry, bool transparentAlpha)
+        {
+            var mainSt = new Vector4(entry.scaleX, entry.scaleY, entry.offsetX, entry.offsetY);
+            string specularSource = "none", emissiveSource = "none";
+
+            bool standard = material.HasProperty("_Glossiness") || material.HasProperty("_GlossMapScale");
+            if (standard && material.HasProperty("_Metallic"))
+            {
+                // Metallic workflow: the map's r is metallic and its alpha the smoothness (both on the main UVs)
+                entry.flags |= MaterialMetallic;
+                entry.specularTextureId = TextureIdOf(material, "_MetallicGlossMap", set, out _);
+                bool map = entry.specularTextureId >= 0;
+                float metallic = map ? 1f : material.GetFloat("_Metallic");
+                float smoothness = map && material.HasProperty("_GlossMapScale") ? material.GetFloat("_GlossMapScale") :
+                                   material.HasProperty("_Glossiness") ? material.GetFloat("_Glossiness") : 0.5f;
+                if (map) { entry.flags |= MaterialSmoothnessInSpecularAlpha; entry.specularSt = mainSt; }
+                entry.specular = new Color(metallic, 0f, 0f, smoothness);
+                specularSource = map ? "_MetallicGlossMap" : $"_Metallic {metallic:F2}";
+            }
+            else if (standard && material.HasProperty("_SpecColor"))
+            {
+                entry.specularTextureId = TextureIdOf(material, "_SpecGlossMap", set, out _);
+                bool map = entry.specularTextureId >= 0;
+                Color color = map ? Color.white : material.GetColor("_SpecColor");
+                float smoothness = map && material.HasProperty("_GlossMapScale") ? material.GetFloat("_GlossMapScale") :
+                                   material.HasProperty("_Glossiness") ? material.GetFloat("_Glossiness") : 0.5f;
+                if (map) { entry.flags |= MaterialSmoothnessInSpecularAlpha; entry.specularSt = mainSt; }
+                entry.specular = new Color(color.r, color.g, color.b, smoothness);
+                specularSource = map ? "_SpecGlossMap" : "_SpecColor";
+            }
+            else if (material.HasProperty("_Shininess") && (material.HasProperty("_SpecColor") || material.HasProperty("_SpecTint")))
+            {
+                // KSP (Blinn-Phong, exponent _Shininess * 128): the smoothness of a GGX lobe of about the same width
+                float exponent = Mathf.Max(material.GetFloat("_Shininess") * 128f, 1f);
+                float smoothness = 1f - Mathf.Sqrt(Mathf.Sqrt(2f / (exponent + 2f)));
+                Color color = material.GetColor(material.HasProperty("_SpecTint") ? "_SpecTint" : "_SpecColor");
+                entry.specular = new Color(color.r, color.g, color.b, smoothness);
+
+                entry.specularTextureId = TextureIdOf(material, "_SpecMap", set, out entry.specularSt);
+                if (entry.specularTextureId >= 0)
+                {
+                    specularSource = "_SpecMap";
+                }
+                else if (entry.albedoTextureId >= 0 && !transparentAlpha)
+                {
+                    entry.flags |= MaterialSpecularInAlbedoAlpha;
+                    specularSource = "_MainTex alpha";
+                }
+                else
+                {
+                    specularSource = "the color";
+                }
+                specularSource += $", shininess {material.GetFloat("_Shininess"):F3}";
+            }
+
+            if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Emissive"))
+            {
+                entry.emissive = material.GetColor("_EmissiveColor");
+                entry.emissiveTextureId = TextureIdOf(material, "_Emissive", set, out _);
+                entry.emissiveSt = mainSt; // on the main UVs (the shaders have no _Emissive_ST)
+                emissiveSource = $"_Emissive {material.GetTexture("_Emissive")?.name ?? "none"} times _EmissiveColor {entry.emissive}";
+                emissiveProperty = "_EmissiveColor";
+            }
+            else if (material.HasProperty("_EmissionColor") && material.IsKeywordEnabled("_EMISSION"))
+            {
+                entry.emissive = material.GetColor("_EmissionColor");
+                entry.emissiveTextureId = TextureIdOf(material, "_EmissionMap", set, out _);
+                entry.emissiveSt = mainSt;
+                emissiveSource = entry.emissiveTextureId >= 0 ? "_EmissionMap" : "_EmissionColor";
+                emissiveProperty = "_EmissionColor";
+            }
+            if (entry.emissive.maxColorComponent <= 0f && entry.emissiveTextureId < 0) entry.emissive = Color.clear;
+
+            Shader shader = material.shader;
+            if (shader != null && loggedSurfaceShaders.Add(shader))
+                Debug.Log($"[KSPRaytracing] RTGI: shader {shader.name} (material {material.name}): specular from {specularSource}, " +
+                          $"emission from {emissiveSource}");
         }
 
         // A texture property's registered texture (-1 without a 2D texture) and its scale and offset
@@ -1252,7 +1540,11 @@ namespace KSPRaytracing
 
                 var subsetMaterials = new Material[subset.Count];
                 for (int i = 0; i < subset.Count; i++) subsetMaterials[i] = owners[subset[i]];
-                int materialSet = GetMaterialSet(subsetMaterials, subset.Count);
+                EmissiveSetup emissive = NightLightSetupOf(subsetMaterials);
+                currentEmissive = emissive;
+                int materialSet;
+                try { materialSet = GetMaterialSet(subsetMaterials, subset.Count); }
+                finally { currentEmissive = default; }
 
                 MeshEntry entry = GetSubsetEntry(mesh, subset, hash, NeedsVertexData(materialSet));
                 if (entry == null) continue;
@@ -1271,6 +1563,7 @@ namespace KSPRaytracing
                 source.staticBatch = true;
                 source.entry = entry;
                 source.materialSet = entry.alphaData ? materialSet : -1;
+                source.emissive = source.materialSet >= 0 ? emissive : default;
                 scanKeep.Add(keyRenderer);
             }
         }

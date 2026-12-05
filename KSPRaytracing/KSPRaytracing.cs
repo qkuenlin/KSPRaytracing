@@ -518,6 +518,8 @@ namespace KSPRaytracing
                         RaytracedShadows.DebugMode = (RaytracedShadows.WorldDebugMode)(((int)RaytracedShadows.DebugMode + 1) % count);
                     }
 
+                    if (RaytracedShadows.DebugMode <= RaytracedShadows.WorldDebugMode.Smoothness && !RaytracedShadows.SurfaceModesAvailable)
+                        GUILayout.Label("Needs native mode with rtgi: showing SunShadow");
                     if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
                         GUILayout.Label("Terrain: green, Parts: grey, Kerbals: orange,\nIVA: magenta, Scenery: blue, Other: yellow,\nSkinned: cyan");
 

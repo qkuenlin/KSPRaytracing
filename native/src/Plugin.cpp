@@ -340,10 +340,11 @@ namespace
         uint32_t mask;
         int32_t materialSet; // alpha cut materials of the renderer, -1 = opaque
         int32_t key;         // stable across frames (renderer, scatter group): previous transforms for motion vectors
+        float emissive[4];   // RTGI: the emitted color of its MaterialInstanceEmissive submeshes (rgb)
     };
 
     // ----------------------------------------------------------------------------------------------------------------
-    // Alpha testing (see AlphaTest.hlsli): textures read back from Unity, material sets per renderer, and the indices
+    // Alpha testing and materials (see AlphaTest.hlsli, Materials.hlsli): textures read back from Unity, material sets per renderer, and the indices
     // and UVs of alpha cut meshes in two shared pools
 
     // Keep in sync with NativeScene.MaterialEntry (C#)
@@ -358,10 +359,19 @@ namespace
         int32_t albedo2TextureId; // MaterialBlend: the second texture, < 0: none (color2 only)
         int32_t maskTextureId;    // MaterialBlend: lerp(first, second, mask.r), < 0: none (the first only)
         float st2[4], color2[4], maskSt[4];
+        int32_t specularTextureId, emissiveTextureId; // < 0: none (the colors alone)
+        float specularSt[4], emissiveSt[4];
+        float specular[4];        // rgb: specular color (MaterialMetallic: r = metallic), a: smoothness
+        float emissive[4];        // rgb: emitted color, times the emissive texture
     };
 
-    // Keep in sync with AlphaTest.hlsli and NativeScene.MaterialFlags
-    enum MaterialFlags : uint32_t { MaterialVertexColor = 1, MaterialBlend = 2, MaterialFirstObjectXZ = 4 };
+    // Keep in sync with Materials.hlsli and NativeScene.MaterialFlags
+    enum MaterialFlags : uint32_t
+    {
+        MaterialVertexColor = 1, MaterialBlend = 2, MaterialFirstObjectXZ = 4,
+        MaterialSpecularInAlbedoAlpha = 8, MaterialMetallic = 16, MaterialSmoothnessInSpecularAlpha = 32,
+        MaterialInstanceEmissive = 64, // emission times the instance's color (InstanceData.emissive)
+    };
 
     struct TextureRequest
     {
@@ -395,7 +405,7 @@ namespace
         uint64_t bytes = 0;
     };
 
-    // Keep in sync with GeometryInfo in AlphaTest.hlsli
+    // Keep in sync with GeometryInfo in GeometryData.hlsli
     struct GeometryInfo
     {
         uint32_t dataStart;  // vertex data of the geometry's first triangle (dataLayout's stride each), ~0 = none
@@ -409,11 +419,14 @@ namespace
         uint32_t dataLayout; // the mesh's vertex data layout (see StoreVertexData)
         float st2[4], color2[4], maskSt[4];
         float uvDensity[2];  // UV0 and UV1 units per object space meter (texture levels from the rays' footprint)
-        float padding[2];
+        uint32_t specularSlot, emissiveSlot; // ~0 = none
+        float specularSt[4], emissiveSt[4];
+        float specular[4], emissive[4];
     };
+    static_assert(sizeof(GeometryInfo) % 16 == 0, "GeometryInfo: 16 byte multiple");
 
     // Vertex data layout of a mesh (see StoreVertexData): stride per triangle in uints (low 8 bits), and which
-    // attributes it has (VertexHas* << 8). Keep in sync with AlphaTest.hlsli.
+    // attributes it has (VertexHas* << 8). Keep in sync with GeometryData.hlsli.
     enum VertexDataLayout : uint32_t { VertexHasUv0 = 1, VertexHasUv1 = 2, VertexHasColors = 4 };
 
     // First fit allocator of element ranges, for the pools
@@ -650,6 +663,7 @@ namespace
     // Alpha testing state (render thread unless noted)
     std::vector<TextureRequest> g_textureRequests;                                // g_sceneMutex
     std::vector<std::pair<int, std::vector<MaterialEntry>>> g_materialSetRequests; // g_sceneMutex
+
     std::vector<TextureReadback> g_textureReadbacks;
     std::unordered_map<int, NativeTexture> g_textures;
     std::unordered_map<int, std::vector<MaterialEntry>> g_materialSets;
@@ -758,6 +772,11 @@ namespace
     nvrhi::BufferHandle g_prevTransformBuffer;
     size_t g_prevTransformCapacity = 0;
     bool g_prevTransformsStill = false; // uploaded as "no motion" since the last build
+
+    // RTGI: every TLAS instance's emitted color (float4, InstanceData.emissive), uploaded with each TLAS build
+    std::vector<float> g_instanceEmissiveData;
+    nvrhi::BufferHandle g_instanceEmissiveBuffer;
+    size_t g_instanceEmissiveCapacity = 0;
 
     nvrhi::ShaderHandle g_guidesShader;
     nvrhi::BindingLayoutHandle g_guidesLayout;
@@ -950,6 +969,9 @@ namespace
         g_lastTransforms.clear();
         g_prevTransformBuffer = nullptr;
         g_prevTransformCapacity = 0;
+        g_instanceEmissiveData.clear();
+        g_instanceEmissiveBuffer = nullptr;
+        g_instanceEmissiveCapacity = 0;
         g_tlas = nullptr;
         g_tlasCapacity = 0;
         g_tlasGeneration = ~0ull;
@@ -1166,6 +1188,7 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(DebugConstants))));
@@ -2799,7 +2822,7 @@ namespace
             for (const MaterialEntry& entry : set->second)
             {
                 if (entry.textureId >= 0 && g_textures.find(entry.textureId) == g_textures.end()) return false;
-                for (int32_t id : { entry.albedoTextureId, entry.albedo2TextureId, entry.maskTextureId })
+                for (int32_t id : { entry.albedoTextureId, entry.albedo2TextureId, entry.maskTextureId, entry.specularTextureId, entry.emissiveTextureId })
                     if (id >= 0 && g_textures.find(id) == g_textures.end()) return false;
             }
             entries = &set->second;
@@ -2817,7 +2840,7 @@ namespace
             info.dataLayout = mesh.dataLayout;
             info.uvDensity[0] = mesh.rangeUvDensity[r][0];
             info.uvDensity[1] = mesh.rangeUvDensity[r][1];
-            info.alphaSlot = info.albedoSlot = info.albedo2Slot = info.maskSlot = ~0u;
+            info.alphaSlot = info.albedoSlot = info.albedo2Slot = info.maskSlot = info.specularSlot = info.emissiveSlot = ~0u;
             info.st[0] = info.st[1] = 1.0f;
             info.color[0] = info.color[1] = info.color[2] = info.color[3] = 1.0f;
 
@@ -2831,6 +2854,14 @@ namespace
                 memcpy(info.st2, entry.st2, sizeof(info.st2));
                 memcpy(info.color2, entry.color2, sizeof(info.color2));
                 memcpy(info.maskSt, entry.maskSt, sizeof(info.maskSt));
+                memcpy(info.specularSt, entry.specularSt, sizeof(info.specularSt));
+                memcpy(info.emissiveSt, entry.emissiveSt, sizeof(info.emissiveSt));
+                memcpy(info.specular, entry.specular, sizeof(info.specular));
+                memcpy(info.emissive, entry.emissive, sizeof(info.emissive));
+                if (entry.specularTextureId >= 0)
+                    info.specularSlot = slotOf(entry.specularTextureId);
+                if (entry.emissiveTextureId >= 0)
+                    info.emissiveSlot = slotOf(entry.emissiveTextureId);
                 if (entry.albedoTextureId >= 0)
                     info.albedoSlot = slotOf(entry.albedoTextureId);
                 if (entry.albedo2TextureId >= 0)
@@ -2907,6 +2938,24 @@ namespace
 
         if (g_prevTransformBuffer && !g_prevTransformData.empty())
             g_commandList->writeBuffer(g_prevTransformBuffer, g_prevTransformData.data(), g_prevTransformData.size() * sizeof(float));
+    }
+
+    void UploadInstanceEmissive()
+    {
+        size_t count = std::max<size_t>(g_instanceEmissiveData.size() / 4, 1);
+        if (!g_instanceEmissiveBuffer || count > g_instanceEmissiveCapacity)
+        {
+            size_t capacity = std::max<size_t>(g_instanceEmissiveCapacity, 1024);
+            while (capacity < count) capacity *= 2;
+
+            Retire(g_instanceEmissiveBuffer);
+            g_instanceEmissiveBuffer = CreateStructuredBuffer(capacity * 16, 16, false, false, nvrhi::ResourceStates::ShaderResource, "instance emission");
+            g_instanceEmissiveCapacity = g_instanceEmissiveBuffer ? capacity : 0;
+            g_bindingsVersion++;
+        }
+
+        if (g_instanceEmissiveBuffer && !g_instanceEmissiveData.empty())
+            g_commandList->writeBuffer(g_instanceEmissiveBuffer, g_instanceEmissiveData.data(), g_instanceEmissiveData.size() * sizeof(float));
     }
 
     void BuildScene(const std::vector<MeshGeometry>& ready, const std::vector<TextureData>& readyTextures, int view, uint64_t wantedGeneration)
@@ -3031,6 +3080,7 @@ namespace
         g_instanceDescs.clear();
         g_tlasInputsBuilding.clear();
         g_prevTransformData.clear();
+        g_instanceEmissiveData.clear();
         g_lastTransformsBuilding.clear();
         g_tlasMissingBlas = 0;
         g_tlasScatterInstances = 0;
@@ -3116,6 +3166,7 @@ namespace
                         prev[i * 4 + 3] += gPrev[i * 4 + 3];
                     }
                     g_prevTransformData.insert(g_prevTransformData.end(), prev, prev + 12);
+                    g_instanceEmissiveData.insert(g_instanceEmissiveData.end(), instance.emissive, instance.emissive + 4);
                     g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
                     g_tlasScatterInstances++;
                 }
@@ -3165,13 +3216,14 @@ namespace
             desc.setTransform(instance.transform)
                 .setInstanceMask(instance.mask & 0xFF)
                 .setInstanceID(instance.mask & 0xFFFFFF) // category, read back by the world debug view
-                .setInstanceContributionToHitGroupIndex(geometryBase) // geometry infos, see AlphaTest.hlsli
+                .setInstanceContributionToHitGroupIndex(geometryBase) // geometry infos, see GeometryData.hlsli
                 .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
                 .setBLAS(blas);
             g_instanceDescs.push_back(desc);
 
             const float* prev = PreviousTransform(instance.key, instance.transform);
             g_prevTransformData.insert(g_prevTransformData.end(), prev, prev + 12);
+            g_instanceEmissiveData.insert(g_instanceEmissiveData.end(), instance.emissive, instance.emissive + 4);
             std::copy(instance.transform, instance.transform + 12, g_lastTransformsBuilding[instance.key].begin());
             g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
         }
@@ -3192,9 +3244,11 @@ namespace
             g_instanceDescs.resize(MaxTlasInstances);
             g_tlasInputsBuilding.resize(MaxTlasInstances);
             g_prevTransformData.resize(MaxTlasInstances * 12);
+            g_instanceEmissiveData.resize(MaxTlasInstances * 4);
         }
 
         UploadPrevTransforms();
+        UploadInstanceEmissive();
         g_prevTransformsStill = false;
 
         static int droppedWarnings = 0;
@@ -3523,6 +3577,8 @@ namespace
         g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
         if (g_prevTransformBuffer)
             g_commandList->setBufferState(g_prevTransformBuffer, nvrhi::ResourceStates::ShaderResource);
+        if (g_instanceEmissiveBuffer)
+            g_commandList->setBufferState(g_instanceEmissiveBuffer, nvrhi::ResourceStates::ShaderResource);
         g_commandList->setBufferState(g_vertexDataPool.buffer, nvrhi::ResourceStates::ShaderResource);
         for (nvrhi::ITexture* texture : g_newTextures)
             g_commandList->setTextureState(texture, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
@@ -3545,6 +3601,7 @@ namespace
             view.boundVersion = g_bindingsVersion;
         }
 
+        if (debug && !g_instanceEmissiveBuffer) UploadInstanceEmissive(); // before the first TLAS build
         if (debug && (!debugView.bindings || debugView.boundVersion != g_bindingsVersion))
         {
             debugView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
@@ -3552,6 +3609,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, g_instanceEmissiveBuffer))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, debugView.output.texture))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(DebugConstants))),

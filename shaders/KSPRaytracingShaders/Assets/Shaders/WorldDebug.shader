@@ -1,13 +1,12 @@
 // Displays the output of DebugRayGen (RaytracedShadows.raytrace): what the ray tracing world contains.
 // Normals are reconstructed from neighbouring hit distances (there are no closest-hit shaders, see the raytrace file).
 // Modes (RaytracedShadows.WorldDebugMode):
-//   0 Shaded       hue = distance (log scale), N.L, ray traced sun shadows
-//   1 Normals      reconstructed world space normals
-//   2 Distance     log scale grayscale with 10x bands
-//   3 SunShadow    ray traced sun visibility at the hit point
-//   4 Categories   instance mask category (RaytracingScene.Mask*), lightly shaded
-//   5 InstanceIds  8-bit instance hash, one color per id, lightly shaded
-//   6 Albedo, 7 SmoothNormals, 8 Lit: the color the native plugin packed in z (RGB8, r in the low byte), as is
+//   0-5 Lit, Albedo, SmoothNormals, Emissive, Specular, Smoothness: the color the native plugin packed in z (RGB8, r in
+//       the low byte), as is
+//   6 Distance     log scale grayscale with 10x bands
+//   7 SunShadow    ray traced sun visibility at the hit point
+//   8 Categories   instance mask category (RaytracingScene.Mask*), lightly shaded
+//   9 InstanceIds  8-bit instance hash, one color per id, lightly shaded
 // Sky / misses are dark blue in every mode.
 Shader "KSPRaytracing/WorldDebug"
 {
@@ -82,9 +81,11 @@ Shader "KSPRaytracing/WorldDebug"
                 if (!Fetch(p, center, data))
                     return float4(0.02, 0.03, 0.08, 1.0);
 
-                if (_RTDebugMode >= 6)
+                if (_RTDebugMode <= 5)
                 {
-                    uint packed = (uint)(data.z + 0.5);
+                    // An exact integer below 2^24: no + 0.5 (at 2^23 and above floats are 1 apart, an odd value would
+                    // round up and carry: saturated red wrapped to 0, white to black)
+                    uint packed = (uint)data.z;
                     return float4(float3(packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFF) / 255.0, 1.0);
                 }
 
@@ -106,38 +107,28 @@ Shader "KSPRaytracing/WorldDebug"
                 float visibility = data.y;
                 uint mask = (uint)(data.z + 0.5);
 
-                float ndotl = saturate(dot(normal, _RTShadowLightDir.xyz));
                 float headlight = saturate(dot(normal, -viewDir));
                 float lightShading = 0.35 + 0.65 * headlight;
 
                 float3 color;
 
-                if (_RTDebugMode == 1)
-                {
-                    color = normal * 0.5 + 0.5;
-                }
-                else if (_RTDebugMode == 2)
+                if (_RTDebugMode == 6)
                 {
                     float logDistance = log10(max(distance, 0.01));
                     float band = frac(logDistance);               // repeats every 10x
                     color = lerp(0.15, 1.0, saturate(logDistance / 5.0)).xxx * lerp(0.75, 1.0, band);
                 }
-                else if (_RTDebugMode == 3)
+                else if (_RTDebugMode == 7)
                 {
                     color = lerp(float3(0.1, 0.1, 0.3), float3(1.0, 0.95, 0.8), visibility) * lightShading;
                 }
-                else if (_RTDebugMode == 4)
+                else if (_RTDebugMode == 8)
                 {
                     color = CategoryColor(mask) * lightShading;
                 }
-                else if (_RTDebugMode == 5)
-                {
-                    color = IdColor(mask) * lightShading;
-                }
                 else
                 {
-                    float3 albedo = lerp(Hue(frac(log2(max(distance, 0.01)) / 6.0)), 1.0.xxx, 0.5);
-                    color = albedo * (0.15 + 0.25 * headlight + 0.6 * ndotl * visibility);
+                    color = IdColor(mask) * lightShading;
                 }
 
                 return float4(color, 1.0);

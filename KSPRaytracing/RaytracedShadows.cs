@@ -26,11 +26,18 @@ namespace KSPRaytracing
         // Shows this camera's ray traced shadow mask as is (before it goes into the sun's screen-space shadow mask)
         public static bool ShowRawMask = false;
 
-        // Keep in sync with WorldDebug.shader
-        // Albedo, SmoothNormals, Lit: native mode with rtgi (the surfaces' vertex data and materials)
-        public enum WorldDebugMode { Shaded, Normals, Distance, SunShadow, Categories, InstanceIds, Albedo, SmoothNormals, Lit }
+        // Keep in sync with WorldDebug.shader and WorldDebugRays.hlsl
+        // The surface modes (Lit to Smoothness) need native mode with rtgi (the surfaces' vertex data and materials),
+        // SunShadow is shown instead without
+        public enum WorldDebugMode { Lit, Albedo, SmoothNormals, Emissive, Specular, Smoothness, Distance, SunShadow, Categories, InstanceIds }
 
-        static WorldDebugMode worldDebugMode = WorldDebugMode.Shaded;
+        static WorldDebugMode worldDebugMode = WorldDebugMode.Lit;
+
+        public static bool SurfaceModesAvailable => NativeMode && NativeScene.VertexDataForAll;
+
+        // The mode traced and displayed
+        static WorldDebugMode EffectiveDebugMode =>
+            worldDebugMode <= WorldDebugMode.Smoothness && !SurfaceModesAvailable ? WorldDebugMode.SunShadow : worldDebugMode;
 
         public static WorldDebugMode DebugMode
         {
@@ -444,7 +451,8 @@ namespace KSPRaytracing
                 NativePlugin.SetDebugParams(nativeView, false, 0, Vector4.zero, Vector4.zero, Matrix4x4.identity, Vector3.zero, 0f, 0f);
         }
 
-        static void OnPickReadback(AsyncGPUReadbackRequest request, bool shadow)
+        // ray: the center pixel's camera ray (the hit point of a pick is along it at x meters)
+        static void OnPickReadback(AsyncGPUReadbackRequest request, bool shadow, Ray ray)
         {
             string prefix = shadow ? "Shadow caster: " : "Pick: ";
             if (request.hasError)
@@ -470,7 +478,8 @@ namespace KSPRaytracing
             int code = Mathf.RoundToInt(hit);
             int geometry = code / 262144, instance = code % 262144 - 1;
             int input = NativePlugin.GetTlasInput(instance, out long generation);
-            LastPick = prefix + (input < 0 ? "instance no longer known, pick again" : NativeScene.DescribeInstance(generation, input, geometry, Mathf.RoundToInt(data.z)));
+            LastPick = prefix + (input < 0 ? "instance no longer known, pick again" : NativeScene.DescribeInstance(generation, input, geometry, Mathf.RoundToInt(data.z),
+                                                                                                                     shadow ? (Vector3?)null : ray.GetPoint(data.x)));
             Debug.Log("[KSPRaytracing] " + LastPick.Replace("\n", " | "));
         }
 
@@ -516,7 +525,7 @@ namespace KSPRaytracing
                 }
 
                 pickingShadow = PickShadowRequested && NativeMode;
-                NativePlugin.SetDebugParams(nativeView, true, (int)worldDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
+                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
             }
             else
             {
@@ -536,7 +545,7 @@ namespace KSPRaytracing
             debugMaterial.SetVector(RTDebugProjectionProperty, projParams);
             debugMaterial.SetMatrix(RTDebugCameraToWorldProperty, cameraToWorld);
             debugMaterial.SetVector(RTDebugCameraPosProperty, camPosParam);
-            debugMaterial.SetInt(RTDebugModeProperty, (int)worldDebugMode);
+            debugMaterial.SetInt(RTDebugModeProperty, (int)EffectiveDebugMode);
             debugMaterial.SetVector(RTShadowLightDirProperty, lightDir);
 
             debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, debugMaterial, 0);
@@ -546,8 +555,9 @@ namespace KSPRaytracing
             {
                 bool shadow = pickingShadow;
                 PickRequested = PickShadowRequested = pickingShadow = false;
+                Ray ray = targetCamera.ViewportPointToRay(new Vector3((width / 2 + 0.5f) / width, (height / 2 + 0.5f) / height, 0f));
                 debugCommandBuffer.RequestAsyncReadback(debugTexture, 0, width / 2, 1, height / 2, 1, 0, 1,
-                                                        r => OnPickReadback(r, shadow));
+                                                        r => OnPickReadback(r, shadow, ray));
             }
 
             LatestDebugMaterial = debugMaterial;
