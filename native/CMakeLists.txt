@@ -26,15 +26,37 @@ list(SORT SDK_DXC_DIRS COMPARE NATURAL ORDER DESCENDING)
 find_program(DXC dxc HINTS ${SDK_DXC_DIRS} REQUIRED)
 message(STATUS "dxc: ${DXC}")
 
+# NRD (NVIDIA Real-time Denoisers, SIGMA for the shadows) on NRI, its render interface: static libraries, D3D12 only.
+# NRD and NRI download small dependencies at configure time (ShaderMake, MathLib, D3D12MemoryAllocator).
+set(NRI_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
+foreach(OPTION NRI_ENABLE_D3D11_SUPPORT NRI_ENABLE_VK_SUPPORT NRI_ENABLE_NONE_SUPPORT NRI_ENABLE_VALIDATION_SUPPORT
+               NRI_ENABLE_NVTX_SUPPORT NRI_ENABLE_AMDAGS NRI_ENABLE_NVAPI NRI_ENABLE_AGILITY_SDK_SUPPORT NRI_ENABLE_WGPU_SUPPORT
+               NRI_ENABLE_IMGUI_EXTENSION)
+    set(${OPTION} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(NRI_ENABLE_D3D12_SUPPORT ON CACHE BOOL "" FORCE)
+add_subdirectory(external/NRI EXCLUDE_FROM_ALL)
+# Windows SDK 10.0.26100 has the opacity micromap structs but not this constant, which NRI checks before defining its
+# own placeholder structs (redefinition otherwise). Same value as NRI's.
+target_compile_definitions(NRI_D3D12 PRIVATE D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BYTE_ALIGNMENT=128)
+
+set(NRD_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
+set(NRD_NRI OFF CACHE BOOL "" FORCE) # NRI above
+set(NRD_EMBEDS_DXIL_SHADERS ON CACHE BOOL "" FORCE)
+set(NRD_EMBEDS_SPIRV_SHADERS OFF CACHE BOOL "" FORCE)
+set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "" FORCE)
+set(SHADERMAKE_DXC_PATH "${DXC}" CACHE FILEPATH "" FORCE)
+add_subdirectory(external/NRD EXCLUDE_FROM_ALL)
+
 set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADER_HEADERS)
-foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning)
+foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning Guides SigmaResolve)
     set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
-        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -Fh "${OUT}" -Vn g_${SHADER}CS -Fo "${SHADER_OUT}/${SHADER}.cso" "${SRC}"
-        DEPENDS "${SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/AlphaTest.hlsli"
+        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -I "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders" -Fh "${OUT}" -Vn g_${SHADER}CS -Fo "${SHADER_OUT}/${SHADER}.cso" "${SRC}"
+        DEPENDS "${SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/AlphaTest.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders/NRD.hlsli"
         COMMENT "dxc ${SHADER}.hlsl")
     list(APPEND SHADER_HEADERS "${OUT}")
     list(APPEND SHADER_BINARIES "${SHADER_OUT}/${SHADER}.cso")
@@ -44,6 +66,10 @@ add_library(KSPRaytracingNative SHARED
     src/Plugin.cpp
     src/Bridge/Bridge.cpp
     src/Bridge/Bridge.h
+    src/BlueNoise.cpp
+    src/BlueNoise.h
+    src/Denoiser/Denoiser.cpp
+    src/Denoiser/Denoiser.h
     ${SHADER_HEADERS}
 )
 
@@ -51,7 +77,10 @@ target_include_directories(KSPRaytracingNative PRIVATE "${SHADER_OUT}")
 target_compile_definitions(KSPRaytracingNative PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(KSPRaytracingNative PRIVATE /W4 /permissive-)
 # nvrhi_d3d12 brings DirectX-Headers (<directx/d3d12.h>) and DirectX-Guids
-target_link_libraries(KSPRaytracingNative PRIVATE nvrhi nvrhi_d3d12 d3d11 dxgi)
+target_link_libraries(KSPRaytracingNative PRIVATE nvrhi nvrhi_d3d12 d3d11 dxgi NRD NRDIntegration NRI)
+add_dependencies(KSPRaytracingNative NRDShaders)
+# Map file (build dir only): function addresses for symbolizing crash dumps of release builds
+target_link_options(KSPRaytracingNative PRIVATE "/MAP:$<TARGET_FILE_DIR:KSPRaytracingNative>/KSPRaytracingNative.map")
 
 # Copy into the repo's GameData and, if KSPDir.props exists, into the KSP install.
 # PluginData, not Plugins: KSP tries to load every .dll elsewhere in GameData as a C# assembly, which fails on a native

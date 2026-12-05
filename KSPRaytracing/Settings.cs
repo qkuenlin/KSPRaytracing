@@ -18,6 +18,7 @@ namespace KSPRaytracing
 
         [Persistent] public float minPixelSize = 2f;
         [Persistent] public bool includeIVA = true;
+        [Persistent] public bool ivaShadows = true; // ray traced shadows in the IVA view (native mode)
         [Persistent] public bool includeSkinned = false;
         [Persistent] public int skinnedRefreshFrames = 0;
 
@@ -31,6 +32,14 @@ namespace KSPRaytracing
 
         // D3D11 native plugin: skinned BLASes refit every frame (false: fully rebuilt every frame, slower)
         [Persistent] public bool nativeSkinnedRefit = true;
+        [Persistent] public float sunSizeScale = 1f;
+        [Persistent] public int shadowSamples = 4;
+        [Persistent] public bool shadowDenoiser = true;
+        [Persistent] public string shadowlessMeshes = "";
+        [Persistent] public string glassMaterials = "model_sph_interior, model_vab_interior";
+        [Persistent] public float sigmaPlaneDistanceSensitivity = 0.02f;
+        [Persistent] public int sigmaMaxStabilizedFrames = 7;
+        [Persistent] public float sigmaDisocclusionThreshold = 0.01f;
 
         // D3D11 native plugin: Parallax Continued scatter instances smaller than this (meters) are left out (grass)
         [Persistent] public float parallaxMinScatterSize = 1f;

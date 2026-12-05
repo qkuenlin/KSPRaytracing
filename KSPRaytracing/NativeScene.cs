@@ -42,7 +42,11 @@ namespace KSPRaytracing
             public int meshId;
             public uint mask;
             public int materialSet; // alpha cut materials of the renderer, -1 = opaque
+            public int key;         // stable across frames: renderer instance id, or ScatterKey for a scatter group
         }
+
+        // Instance keys of scatter groups, apart from Unity's instance ids
+        public static int ScatterKey(int groupId) => int.MinValue + groupId;
 
         // Keep in sync with MaterialEntry in Plugin.cpp: one per submesh of a material set
         [StructLayout(LayoutKind.Sequential)]
@@ -85,6 +89,7 @@ namespace KSPRaytracing
             public float lastUsedTime;
             public bool alphaData; // registered with its UVs, for alpha testing
             public int edgeState = -1; // terrain: the quad's edge state it was read with (its triangles depend on it)
+            public int[] subset; // the submeshes registered, by geometry index (null: every submesh)
         }
 
         class SkinnedEntry
@@ -104,6 +109,9 @@ namespace KSPRaytracing
             public uint mask;
             public int materialSet = -1;
             public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
+            public bool staticBatch; // a static batch's combined mesh (renderer: one of its members), vertices in world space
+            public InternalModel internalModel; // IVA: the interior the renderer belongs to (placed with its part)
+            public bool internalModelChecked;
 
             // Skinned renderers: their own instance id in the plugin (used as the instance's mesh id) and pose
             public SkinnedMeshRenderer skinned;
@@ -126,6 +134,22 @@ namespace KSPRaytracing
         static readonly List<int> indexScratch = new List<int>();
         static readonly HashSet<int> unsupportedMeshes = new HashSet<int>();
         static readonly HashSet<Renderer> scanKeep = new HashSet<Renderer>();
+
+        // Static batching: Unity merges static renderers into combined meshes, vertices in world space, each renderer drawing
+        // its own range of submeshes. Registering the whole combined mesh per renderer, placed with the renderer's transform,
+        // made displaced copies of the whole batch (the VAB interior, dozens of times): instead, one instance per combined
+        // mesh, without transform, with the submeshes of its valid members. Collected per scan.
+        static readonly Dictionary<Mesh, List<MeshRenderer>> scanStaticBatches = new Dictionary<Mesh, List<MeshRenderer>>();
+
+        // Instance mask bit (above the ray mask and the category) making an instance one sided for shadow rays, like
+        // terrain: static batches are building shells, shadow rays starting a hair under their floors (depth precision,
+        // grazing light) hit them from behind otherwise. Keep in sync with OneSidedFlag in Plugin.cpp.
+        const uint OneSidedFlag = 1u << 24;
+
+        // Scenery and props (closed meshes: buildings, crates, vehicles) are one sided too, like static batches; parts,
+        // kerbals, skinned meshes and IVA stay two sided (thin parts such as solar panels shadow from behind as well)
+        static uint OneSided(uint mask) =>
+            (mask & (RaytracingScene.MaskScenery | RaytracingScene.MaskOther)) != 0 ? mask | OneSidedFlag : mask;
         static readonly List<Renderer> scanRemove = new List<Renderer>();
         static readonly List<int> meshRemove = new List<int>();
 
@@ -173,6 +197,7 @@ namespace KSPRaytracing
         // A new scene: nothing from the previous one is reused (called by SceneRenderers)
         public static void OnSceneLoaded()
         {
+            internalOffsets.Clear();
             if (meshes.Count > 0 || skinnedMeshes.Count > 0)
                 Debug.Log($"[KSPRaytracing] Native scene: scene loaded, {meshes.Count} meshes and {skinnedMeshes.Count} skinned meshes released");
             ReleaseScene();
@@ -212,6 +237,14 @@ namespace KSPRaytracing
             if (lastUpdateFrame == Time.frameCount) return;
             lastUpdateFrame = Time.frameCount;
             updateStopwatch.Restart();
+
+            // Internal space to the world for this frame, used for the interior and the IVA camera alike: KSP can move
+            // the internal space between the cameras' renders while the vessel moves (IVA shadows a frame off, flicker)
+            if (InternalSpace.Instance != null && FlightGlobals.ActiveVessel != null)
+            {
+                FrameInternalToWorld = Matrix4x4.TRS(InternalSpace.InternalToWorld(Vector3.zero), InternalSpace.InternalToWorld(Quaternion.identity), Vector3.one);
+                FrameInternalToWorldFrame = Time.frameCount;
+            }
             LastLayerMask = layerMask;
             LastTerrainDistance = terrainDistance;
 
@@ -229,8 +262,10 @@ namespace KSPRaytracing
             foreach (var source in sources.Values)
             {
                 Renderer renderer = source.renderer;
-                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
-                if (!TryGetTransform(source, out Matrix4x4 m)) continue;
+                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy)
+                    continue;
+                if (!TryGetTransform(source, out Matrix4x4 m))
+                    continue;
 
                 if (source.skinned != null)
                     SendPose(source);
@@ -246,6 +281,7 @@ namespace KSPRaytracing
                     meshId = source.skinned != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
                     materialSet = source.skinned != null ? -1 : source.materialSet,
+                    key = renderer.GetInstanceID(),
                 };
                 frameSources.Add(source);
             }
@@ -259,7 +295,8 @@ namespace KSPRaytracing
         }
 
         // Pick tool: what the instance at this index of that generation's list is
-        public static string DescribeInstance(long generation, int index)
+        // geometry: the BLAS geometry hit (a submesh, in order: exact unless a submesh had no usable triangles)
+        public static string DescribeInstance(long generation, int index, int geometry = -1, int primitive = -1)
         {
             int slot = (int)(generation % PickHistory);
             if (generation < 0 || historyGenerations[slot] != generation || historySources[slot] == null || index < 0 || index >= historySources[slot].Count)
@@ -283,15 +320,180 @@ namespace KSPRaytracing
             foreach (var material in renderer.sharedMaterials)
                 materials.Add(material == null ? "null" : $"{material.name} ({(material.shader != null ? material.shader.name : "no shader")}, queue {material.renderQueue})");
 
+            string submesh = "";
+            // The BLAS geometry is the submesh, or its position in the registered subset
+            int[] subset = source.entry?.subset;
+            if (geometry >= 0 && subset != null) geometry = geometry < subset.Length ? subset[geometry] : -1;
+            if (geometry >= 0 && !source.staticBatch && source.skinned == null)
+            {
+                Material[] shared = renderer.sharedMaterials;
+                Material hitMaterial = geometry < shared.Length ? shared[geometry] : null;
+                submesh = $"\nhit submesh {geometry}: " + (hitMaterial == null ? "no material" :
+                          $"{hitMaterial.name} ({(hitMaterial.shader != null ? hitMaterial.shader.name : "no shader")}, queue {hitMaterial.renderQueue}), " +
+                          $"alpha tested {(source.materialSet >= 0 && IsAlphaTested(hitMaterial) ? (IsGlass(hitMaterial) ? "yes (glass mask)" : "yes") : "no")}");
+                submesh += DescribeTriangle(renderer, mesh, geometry, primitive, hitMaterial);
+            }
+            else if (geometry >= 0)
+                submesh = $"\nhit geometry {geometry}" + (source.staticBatch ? " of the static batch" : "");
+
             return $"{string.Join("/", path)}\n" +
                    $"layer {renderer.gameObject.layer}, {origin}, {(source.skinned != null ? "skinned, " : "")}shadows {renderer.shadowCastingMode}, " +
                    $"mask 0x{source.mask:X}, mesh id {source.entry?.id}\n" +
                    $"mesh {(mesh != null ? $"{mesh.name} ({mesh.vertexCount} vertices{(mesh.isReadable ? "" : ", not readable")})" : "none")}, size {renderer.bounds.size}\n" +
-                   $"materials: {string.Join(", ", materials)}";
+                   $"materials: {string.Join(", ", materials)}" + submesh;
+        }
+
+        // Pick tool: the triangle hit, its UVs and texel (to tell glass apart from what shares its submesh and material)
+        static string DescribeTriangle(Renderer renderer, Mesh mesh, int submesh, int primitive, Material material)
+        {
+            if (mesh == null || primitive < 0 || submesh >= mesh.subMeshCount) return "";
+            if (!mesh.isReadable) return $"\ntriangle {primitive} (mesh not readable)";
+            try
+            {
+                int[] indices = mesh.GetIndices(submesh);
+                int triangles = indices.Length / 3;
+                if (primitive >= triangles) return $"\ntriangle {primitive} of {triangles}?";
+
+                int a = indices[primitive * 3], b = indices[primitive * 3 + 1], c = indices[primitive * 3 + 2];
+                Vector3[] vertices = mesh.vertices;
+                Matrix4x4 toWorld = renderer.localToWorldMatrix;
+                Vector3 pa = toWorld.MultiplyPoint3x4(vertices[a]), pb = toWorld.MultiplyPoint3x4(vertices[b]), pc = toWorld.MultiplyPoint3x4(vertices[c]);
+                Vector3 normal = Vector3.Cross(pb - pa, pc - pa);
+                string text = $"\ntriangle {primitive} of {triangles} (vertices {a}, {b}, {c}), area {normal.magnitude * 0.5f:F2} m², " +
+                              $"normal {normal.normalized:F2}, local center {(vertices[a] + vertices[b] + vertices[c]) / 3f:F2}";
+
+                var uvs = new List<Vector2>();
+                for (int channel = 0; channel < 2; channel++)
+                {
+                    mesh.GetUVs(channel, uvs);
+                    if (uvs.Count != mesh.vertexCount) continue;
+                    Vector2 center = (uvs[a] + uvs[b] + uvs[c]) / 3f;
+                    text += $"\nuv{channel}: {Uv(uvs[a])} {Uv(uvs[b])} {Uv(uvs[c])}, center {Uv(center)}";
+
+                    if (channel != 0 || material == null) continue;
+                    foreach (string property in new[] { "_MainTex", "_Illum" })
+                    {
+                        var texture = material.HasProperty(property) ? material.GetTexture(property) as Texture2D : null;
+                        if (texture == null) continue;
+                        Texture2D copy = ReadableCopy(texture);
+                        Color texel = copy.GetPixelBilinear(center.x, center.y);
+                        string file = SaveTriangleTexture(copy, $"{texture.name}_tri{primitive}", uvs[a], uvs[b], uvs[c]);
+                        text += $"\n{property} {texture.name} {texture.width}x{texture.height} {texture.format}: texel at the center " +
+                                $"({texel.r:F3}, {texel.g:F3}, {texel.b:F3}, {texel.a:F3}), saved to {file}";
+                    }
+                }
+
+                var colors = mesh.colors32;
+                if (colors != null && colors.Length == mesh.vertexCount)
+                    text += $"\nvertex colors {colors[a]} {colors[b]} {colors[c]}";
+
+                if (material != null)
+                {
+                    var properties = new List<string>();
+                    Shader shader = material.shader;
+                    for (int i = 0; shader != null && i < shader.GetPropertyCount(); i++)
+                    {
+                        string name = shader.GetPropertyName(i);
+                        switch (shader.GetPropertyType(i))
+                        {
+                            case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                                Texture t = material.GetTexture(name);
+                                properties.Add($"{name}={(t != null ? t.name : "none")}");
+                                break;
+                            case UnityEngine.Rendering.ShaderPropertyType.Color:
+                            case UnityEngine.Rendering.ShaderPropertyType.Vector:
+                                properties.Add($"{name}={material.GetVector(name)}");
+                                break;
+                            default:
+                                properties.Add($"{name}={material.GetFloat(name)}");
+                                break;
+                        }
+                    }
+                    text += $"\nmaterial properties: {string.Join(", ", properties)}";
+                }
+                return text;
+            }
+            catch (System.Exception e)
+            {
+                return $"\ntriangle {primitive}: {e.Message}";
+            }
+        }
+
+        static string Uv(Vector2 uv) => $"({uv.x:F4}, {uv.y:F4})";
+
+        // Pick tool: CPU copies of textures (most aren't readable), through a render texture, kept for later picks
+        static readonly Dictionary<Texture, Texture2D> readableCopies = new Dictionary<Texture, Texture2D>();
+
+        static Texture2D ReadableCopy(Texture2D texture)
+        {
+            if (texture.isReadable) return texture;
+            if (readableCopies.TryGetValue(texture, out Texture2D copy) && copy != null) return copy;
+
+            var target = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            RenderTexture previous = RenderTexture.active;
+            Graphics.Blit(texture, target);
+            RenderTexture.active = target;
+            copy = new Texture2D(texture.width, texture.height, TextureFormat.RGBA32, false, true);
+            copy.ReadPixels(new Rect(0, 0, texture.width, texture.height), 0, 0);
+            copy.Apply();
+            RenderTexture.active = previous;
+            RenderTexture.ReleaseTemporary(target);
+            readableCopies[texture] = copy;
+            return copy;
+        }
+
+        // The texture with the triangle's UV outline in magenta (alpha in a second file), next to KSP.log
+        static string SaveTriangleTexture(Texture2D source, string name, Vector2 a, Vector2 b, Vector2 c)
+        {
+            foreach (char invalid in System.IO.Path.GetInvalidFileNameChars()) name = name.Replace(invalid, '_');
+            int width = source.width, height = source.height;
+            Color32[] pixels = source.GetPixels32();
+            var alpha = new Color32[pixels.Length];
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                byte value = pixels[i].a;
+                alpha[i] = new Color32(value, value, value, 255);
+                pixels[i].a = 255;
+            }
+
+            void Line(Vector2 from, Vector2 to)
+            {
+                int steps = Mathf.Max(2, Mathf.CeilToInt(Mathf.Max(Mathf.Abs(to.x - from.x) * width, Mathf.Abs(to.y - from.y) * height) * 2f));
+                for (int i = 0; i <= steps; i++)
+                {
+                    Vector2 uv = Vector2.Lerp(from, to, i / (float)steps);
+                    int x = ((int)Mathf.Floor(uv.x * width) % width + width) % width;
+                    int y = ((int)Mathf.Floor(uv.y * height) % height + height) % height;
+                    for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int px = Mathf.Clamp(x + dx, 0, width - 1), py = Mathf.Clamp(y + dy, 0, height - 1);
+                        pixels[py * width + px] = alpha[py * width + px] = new Color32(255, 0, 255, 255);
+                    }
+                }
+            }
+            Line(a, b); Line(b, c); Line(c, a);
+
+            string folder = System.IO.Path.Combine(KSPUtil.ApplicationRootPath, "Logs", "KSPRaytracing");
+            System.IO.Directory.CreateDirectory(folder);
+            var image = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            image.SetPixels32(pixels);
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(folder, name + ".png"), image.EncodeToPNG());
+            image.SetPixels32(alpha);
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(folder, name + "_alpha.png"), image.EncodeToPNG());
+            UnityEngine.Object.Destroy(image);
+            return System.IO.Path.Combine(folder, name + ".png");
         }
 
         static bool TryGetTransform(Source source, out Matrix4x4 transform)
         {
+            // Combined meshes of static batches are in world space
+            if (source.staticBatch)
+            {
+                transform = Matrix4x4.identity;
+                return true;
+            }
+
             // Skinned poses are computed in the renderer's space without scale (see SendPose)
             bool skinned = source.skinned != null;
 
@@ -310,9 +512,52 @@ namespace KSPRaytracing
             }
 
             Transform t = source.renderer.transform;
-            transform = Matrix4x4.TRS(InternalSpace.InternalToWorld(t.position), InternalSpace.InternalToWorld(t.rotation), skinned ? Vector3.one : t.lossyScale);
+            Matrix4x4 local = Matrix4x4.TRS(t.position, t.rotation, skinned ? Vector3.one : t.lossyScale);
+
+            if (!source.internalModelChecked)
+            {
+                source.internalModelChecked = true;
+                source.internalModel = source.renderer.GetComponentInParent<InternalModel>();
+            }
+            transform = InternalToWorld(source.internalModel) * local;
+
             return true;
         }
+
+        // Internal space to the world for an interior: through its part's transform, which moves like the rest of the
+        // vessel every frame (KSP's InternalSpace.InternalToWorld can be a frame apart from the parts while the vessel
+        // moves: the interior's shadows flickered against the outside parts). The fixed offset between the part and
+        // its interior is measured once with KSP's mapping, its rotation snapped to the exact 90 degree steps.
+        static readonly Dictionary<InternalModel, Matrix4x4> internalOffsets = new Dictionary<InternalModel, Matrix4x4>();
+
+        public static Matrix4x4 InternalToWorld(InternalModel model)
+        {
+            if (model == null || model.part == null)
+                return FrameInternalToWorldFrame == Time.frameCount ? FrameInternalToWorld :
+                       Matrix4x4.TRS(InternalSpace.InternalToWorld(Vector3.zero), InternalSpace.InternalToWorld(Quaternion.identity), Vector3.one);
+
+            Transform part = model.part.transform, interior = model.transform;
+            if (!internalOffsets.TryGetValue(model, out Matrix4x4 offset))
+            {
+                // part local <- world <- internal space <- interior local
+                Matrix4x4 ksp = Matrix4x4.TRS(InternalSpace.InternalToWorld(Vector3.zero), InternalSpace.InternalToWorld(Quaternion.identity), Vector3.one);
+                offset = part.worldToLocalMatrix * ksp * interior.localToWorldMatrix;
+                for (int row = 0; row < 3; row++)
+                    for (int column = 0; column < 3; column++)
+                    {
+                        float v = offset[row, column];
+                        if (Mathf.Abs(v) < 0.02f) offset[row, column] = 0f;
+                        else if (Mathf.Abs(Mathf.Abs(v) - 1f) < 0.02f) offset[row, column] = Mathf.Sign(v);
+                    }
+                internalOffsets[model] = offset;
+                Debug.Log($"[KSPRaytracing] Native scene: interior {model.internalName} of {model.part.partInfo?.name} placed with its part, offset\n{offset}");
+            }
+            return part.localToWorldMatrix * offset * interior.worldToLocalMatrix;
+        }
+
+        // The internal space to world mapping of this frame's scene (see Update)
+        public static Matrix4x4 FrameInternalToWorld = Matrix4x4.identity;
+        public static int FrameInternalToWorldFrame = -1;
 
         // Bone matrices from the bind pose to the renderer's space without scale:
         // rendererSpace * bone.localToWorld * bindpose (missing bones collapse their vertices)
@@ -348,6 +593,7 @@ namespace KSPRaytracing
             scanMs = 0;
             scanRegistered = 0;
             scanKeep.Clear();
+            scanStaticBatches.Clear();
 
             stopwatch.Restart();
             SceneSources.BeginScan(camera);
@@ -415,6 +661,8 @@ namespace KSPRaytracing
 
         static void FinishScan()
         {
+            ProcessStaticBatches();
+
             scanRemove.Clear();
             foreach (var renderer in sources.Keys)
                 if (!scanKeep.Contains(renderer)) scanRemove.Add(renderer);
@@ -469,15 +717,53 @@ namespace KSPRaytracing
 
         static void ProcessRenderer(MeshRenderer renderer, int layerMask, float terrainDistance)
         {
+            if (renderer != null && renderer.isPartOfStaticBatch)
+            {
+                // No size filter: the batch's submeshes would change with the camera distance (registered again)
+                if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, true, ignoreSize: true)) return;
+                Mesh combined = SceneSources.GetSourceMesh(renderer, out _);
+                if (combined == null) return;
+                if (!scanStaticBatches.TryGetValue(combined, out var members))
+                    scanStaticBatches[combined] = members = new List<MeshRenderer>();
+                members.Add(renderer);
+                return;
+            }
+
             bool known = sources.TryGetValue(renderer, out Source source);
             if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) return;
 
             Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
-            int materialSet = GetMaterialSet(renderer, mesh);
-            // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
-            // change of vertex or index count: their edge state is part of what the registration depends on
-            PQ quad = SceneSources.GetQuad(renderer);
-            MeshEntry entry = GetMeshEntry(mesh, materialSet >= 0, ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
+            int materialSet;
+            MeshEntry entry;
+
+            HashSet<int> shadowless = SceneSources.ShadowlessSubmeshes(mesh);
+            if (shadowless != null)
+            {
+                // Some submeshes cast no shadow (settings): registered without them, the material set in the same order
+                Material[] materials = renderer.sharedMaterials;
+                var subset = new List<int>();
+                var subsetMaterials = new List<Material>();
+                int hash = mesh.GetInstanceID();
+                for (int i = 0; i < mesh.subMeshCount; i++)
+                {
+                    if (shadowless.Contains(i)) continue;
+                    subset.Add(i);
+                    subsetMaterials.Add(i < materials.Length ? materials[i] : null);
+                    hash = hash * 31 + i;
+                }
+                if (subset.Count == 0) return;
+
+                materialSet = GetMaterialSet(subsetMaterials.ToArray(), subset.Count);
+                entry = GetSubsetEntry(mesh, subset, hash, materialSet >= 0);
+            }
+            else
+            {
+                materialSet = GetMaterialSet(renderer, mesh);
+                // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
+                // change of vertex or index count: their edge state is part of what the registration depends on
+                PQ quad = SceneSources.GetQuad(renderer);
+                entry = GetMeshEntry(mesh, materialSet >= 0, ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
+            }
             if (entry == null) return;
             entry.lastUsedTime = Time.unscaledTime;
 
@@ -488,7 +774,7 @@ namespace KSPRaytracing
                 {
                     renderer = renderer,
                     isInternal = isInternal,
-                    mask = SceneSources.CategoryMask(isInternal, SceneSources.IsTerrain(renderer), false, renderer.gameObject.layer),
+                    mask = OneSided(SceneSources.CategoryMask(isInternal, SceneSources.IsTerrain(renderer), false, SceneSources.EffectiveLayer(renderer))),
                 };
                 sources[renderer] = source;
             }
@@ -504,6 +790,17 @@ namespace KSPRaytracing
         static readonly HashSet<Shader> loggedShaders = new HashSet<Shader>();
 
         // Also by keyword: Parallax's scatter materials enable ALPHA_CUTOFF but stay in the opaque queue
+        // Glass drawn with an opaque emissive shader (the SPH's glass walls and roof share their material with the walls):
+        // its emissive map lights the panes, used as a mask where rays pass (Settings.glassMaterials, by material name)
+        public static readonly HashSet<string> GlassMaterials = new HashSet<string>();
+        const float GlassThreshold = 0.25f; // emissive brightness above which a texel is glass
+
+        static bool IsGlass(Material material) =>
+            material != null && GlassMaterials.Count > 0 && GlassMaterials.Contains(material.name) &&
+            material.HasProperty("_Illum") && material.GetTexture("_Illum") is Texture2D;
+
+        static bool IsAlphaTested(Material material) => IsAlphaCut(material) || IsGlass(material);
+
         static bool IsAlphaCut(Material material)
         {
             if (material == null || material.renderQueue >= 3000) return false;
@@ -533,18 +830,19 @@ namespace KSPRaytracing
 
         // The renderer's material set (one entry per submesh), registered once per combination of materials; -1 when
         // none of its materials is alpha cut
-        static int GetMaterialSet(Renderer renderer, Mesh mesh) => GetMaterialSet(renderer.sharedMaterials, mesh);
+        static int GetMaterialSet(Renderer renderer, Mesh mesh) => GetMaterialSet(renderer.sharedMaterials, mesh.subMeshCount);
 
-        static int GetMaterialSet(Material[] materials, Mesh mesh)
+        static int GetMaterialSet(Material[] materials, Mesh mesh) => GetMaterialSet(materials, mesh.subMeshCount);
+
+        static int GetMaterialSet(Material[] materials, int subMeshCount)
         {
-            int subMeshCount = mesh.subMeshCount;
 
             bool anyAlpha = false;
             keyBuilder.Length = 0;
             for (int i = 0; i < subMeshCount; i++)
             {
                 Material material = i < materials.Length ? materials[i] : null;
-                bool alpha = IsAlphaCut(material);
+                bool alpha = IsAlphaTested(material);
                 anyAlpha |= alpha;
                 keyBuilder.Append(alpha ? material.GetInstanceID() : 0).Append(',');
             }
@@ -558,9 +856,24 @@ namespace KSPRaytracing
                 for (int i = 0; i < subMeshCount; i++)
                 {
                     Material material = i < materials.Length ? materials[i] : null;
-                    if (!IsAlphaCut(material))
+                    if (!IsAlphaTested(material))
                     {
                         entries[i] = new MaterialEntry { textureId = -1 };
+                        continue;
+                    }
+
+                    if (IsGlass(material))
+                    {
+                        // The emissive map, with the main texture's tiling
+                        Vector2 glassScale = material.GetTextureScale("_MainTex"), glassOffset = material.GetTextureOffset("_MainTex");
+                        TextureEntry mask = GetTexture(material.GetTexture("_Illum"));
+                        set.textures.Add(mask);
+                        entries[i] = new MaterialEntry
+                        {
+                            textureId = mask.id,
+                            cutoff = -GlassThreshold,
+                            scaleX = glassScale.x, scaleY = glassScale.y, offsetX = glassOffset.x, offsetY = glassOffset.y,
+                        };
                         continue;
                     }
 
@@ -630,7 +943,7 @@ namespace KSPRaytracing
                     skinned = renderer,
                     skin = skin,
                     isInternal = isInternal,
-                    mask = SceneSources.CategoryMask(isInternal, false, true, renderer.gameObject.layer),
+                    mask = SceneSources.CategoryMask(isInternal, false, true, SceneSources.EffectiveLayer(renderer)),
                     skinnedId = nextMeshId++,
                     pose = new float[bones.Length * 12],
                 };
@@ -749,7 +1062,94 @@ namespace KSPRaytracing
             return entry;
         }
 
-        static MeshEntry Register(Mesh mesh, int key, bool alphaData)
+        // A static batch's combined mesh: one instance per mesh, the submeshes of the members that passed the filters this
+        // scan, materials from the member owning each submesh (subMeshStartIndex, one submesh per material)
+        static void ProcessStaticBatches()
+        {
+            foreach (var batch in scanStaticBatches)
+            {
+                Mesh mesh = batch.Key;
+                List<MeshRenderer> members = batch.Value;
+                if (mesh == null || members.Count == 0) continue;
+
+                int count = mesh.subMeshCount;
+                var owners = new Material[count];
+                var included = new bool[count];
+                MeshRenderer keyRenderer = null;
+                foreach (MeshRenderer member in members)
+                {
+                    if (member == null) continue;
+                    if (keyRenderer == null || member.GetInstanceID() < keyRenderer.GetInstanceID()) keyRenderer = member;
+
+                    Material[] materials = member.sharedMaterials;
+                    int start = member.subMeshStartIndex;
+                    for (int i = 0; i < materials.Length; i++)
+                    {
+                        int submesh = start + i;
+                        if (submesh < 0 || submesh >= count) continue;
+                        included[submesh] = true;
+                        owners[submesh] = materials[i];
+                    }
+                }
+                if (keyRenderer == null) continue;
+
+                var subset = new List<int>();
+                int hash = mesh.GetInstanceID();
+                for (int i = 0; i < count; i++)
+                {
+                    if (!included[i]) continue;
+                    subset.Add(i);
+                    hash = hash * 31 + i;
+                }
+                if (subset.Count == 0) continue;
+
+                var subsetMaterials = new Material[subset.Count];
+                for (int i = 0; i < subset.Count; i++) subsetMaterials[i] = owners[subset[i]];
+                int materialSet = GetMaterialSet(subsetMaterials, subset.Count);
+
+                MeshEntry entry = GetSubsetEntry(mesh, subset, hash, materialSet >= 0);
+                if (entry == null) continue;
+                entry.lastUsedTime = Time.unscaledTime;
+
+                if (!sources.TryGetValue(keyRenderer, out Source source))
+                {
+                    source = new Source
+                    {
+                        renderer = keyRenderer,
+                        staticBatch = true,
+                        mask = SceneSources.CategoryMask(false, false, false, keyRenderer.gameObject.layer) | OneSidedFlag,
+                    };
+                    sources[keyRenderer] = source;
+                }
+                source.staticBatch = true;
+                source.entry = entry;
+                source.materialSet = entry.alphaData ? materialSet : -1;
+                scanKeep.Add(keyRenderer);
+            }
+        }
+
+        // A mesh registered with only some of its submeshes (static batches, shadowless submeshes), keyed by the subset
+        static MeshEntry GetSubsetEntry(Mesh mesh, List<int> subset, int hash, bool alphaData)
+        {
+            int key = hash ^ unchecked((int)0x5bd1e995); // apart from plain mesh keys
+            if (meshes.TryGetValue(key, out MeshEntry entry) && !(entry.signature.Matches(mesh) && (entry.alphaData || !alphaData)))
+            {
+                NativePlugin.ReleaseMesh(entry.id);
+                meshes.Remove(key);
+                entry = null;
+            }
+            if (entry == null)
+            {
+                entry = Register(mesh, key, alphaData, subset.ToArray());
+                if (entry == null) return null;
+                entry.subset = subset.ToArray();
+                meshes[key] = entry;
+                scanRegistered++;
+            }
+            return entry;
+        }
+
+        static MeshEntry Register(Mesh mesh, int key, bool alphaData, int[] subset = null)
         {
             VertexAttributeDescriptor[] attributes = mesh.GetVertexAttributes();
             int positionIndex = Array.FindIndex(attributes, a => a.attribute == VertexAttribute.Position);
@@ -787,13 +1187,15 @@ namespace KSPRaytracing
             if (positionOffset < 0 || vertexBuffer == IntPtr.Zero || indexBuffer == IntPtr.Zero)
                 return null;
 
-            int subMeshCount = mesh.subMeshCount;
+            // Every submesh, or a static batch's subset (in that order, as the material set)
+            int subMeshCount = subset != null ? subset.Length : mesh.subMeshCount;
             var submeshes = new int[subMeshCount * 3];
             for (int i = 0; i < subMeshCount; i++)
             {
-                submeshes[i * 3] = (int)mesh.GetIndexStart(i);
-                submeshes[i * 3 + 1] = (int)mesh.GetIndexCount(i);
-                submeshes[i * 3 + 2] = (int)mesh.GetBaseVertex(i);
+                int submesh = subset != null ? subset[i] : i;
+                submeshes[i * 3] = (int)mesh.GetIndexStart(submesh);
+                submeshes[i * 3 + 1] = (int)mesh.GetIndexCount(submesh);
+                submeshes[i * 3 + 2] = (int)mesh.GetBaseVertex(submesh);
             }
 
             // UV0 for alpha testing: its stream's buffer, stride and offset

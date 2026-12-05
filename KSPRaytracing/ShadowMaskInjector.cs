@@ -28,7 +28,8 @@ namespace KSPRaytracing
 
         static CommandBuffer buffer;
         static Material material;
-        static Light light;
+        // The lights the buffer is on: the sun, and the light of the IVA camera if it's another one
+        static readonly System.Collections.Generic.List<Light> lights = new System.Collections.Generic.List<Light>();
         static bool bufferReplaces;
         static Light warnedNoShadowsLight;
 
@@ -38,7 +39,7 @@ namespace KSPRaytracing
             if (!EnsureBuffer()) return;
 
             AttachTo(sun);
-            EnsureFirst();
+            EnsureFirst(sun);
 
             Shader.SetGlobalTexture(ShadowMaskProperty, mask);
             Shader.SetGlobalFloat(MaskActiveProperty, 1f);
@@ -54,9 +55,10 @@ namespace KSPRaytracing
         {
             Deactivate();
 
-            if (light != null && buffer != null)
-                light.RemoveCommandBuffer(MaskEvent, buffer);
-            light = null;
+            foreach (Light light in lights)
+                if (light != null && buffer != null)
+                    light.RemoveCommandBuffer(MaskEvent, buffer);
+            lights.Clear();
 
             buffer?.Release();
             buffer = null;
@@ -94,14 +96,11 @@ namespace KSPRaytracing
             return true;
         }
 
-        static void AttachTo(Light sun)
+        static void AttachTo(Light light)
         {
-            if (sun == light) return;
-
-            if (light != null)
-                light.RemoveCommandBuffer(MaskEvent, buffer);
-
-            light = sun;
+            lights.RemoveAll(l => l == null);
+            if (lights.Contains(light)) return;
+            lights.Add(light);
 
             if (light.shadows == LightShadows.None && warnedNoShadowsLight != light)
             {
@@ -115,7 +114,7 @@ namespace KSPRaytracing
         // apart by name. (Comparing references re-added our buffer once more every frame: thousands of full screen blits.)
         static bool IsOurs(CommandBuffer cb) => cb != null && cb.name == buffer.name;
 
-        static void EnsureFirst()
+        static void EnsureFirst(Light light)
         {
             CommandBuffer[] buffers = light.GetCommandBuffers(MaskEvent);
 

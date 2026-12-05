@@ -10,7 +10,7 @@ struct GeometryInfo
 {
     uint uvStart;       // UVs of this geometry's first triangle in UvPool (3 per triangle)
     uint textureSlot;   // Textures, 0xFFFFFFFF = opaque
-    float cutoff;
+    float cutoff;       // < 0: glass mask (an emissive map), opaque where its brightness is below -cutoff
     uint padding;
     float4 st;          // UV scale (xy) and offset (zw), the material's _MainTex_ST
 };
@@ -34,8 +34,10 @@ bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, floa
     float2 uv = uv0 * (1.0 - barycentrics.x - barycentrics.y) + uv1 * barycentrics.x + uv2 * barycentrics.y;
     uv = uv * g.st.xy + g.st.zw;
 
-    float alpha = Textures[NonUniformResourceIndex(g.textureSlot)].SampleLevel(AlphaSampler, uv, 0).a;
-    return alpha >= g.cutoff;
+    float4 texel = Textures[NonUniformResourceIndex(g.textureSlot)].SampleLevel(AlphaSampler, uv, 0);
+    if (g.cutoff < 0.0)
+        return max(texel.r, max(texel.g, texel.b)) < -g.cutoff; // lit window panes let the light through
+    return texel.a >= g.cutoff;
 }
 
 // Commits the candidates that pass the alpha test until the query is done

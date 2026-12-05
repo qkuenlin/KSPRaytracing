@@ -44,6 +44,10 @@ namespace KSPRaytracing
             NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
+            SceneSources.SetShadowlessMeshes(settings.shadowlessMeshes);
+            NativeScene.GlassMaterials.Clear();
+            foreach (string name in (settings.glassMaterials ?? "").Split(','))
+                if (name.Trim().Length > 0) NativeScene.GlassMaterials.Add(name.Trim());
 
             if (!settings.useRaytracedShadows)
             {
@@ -60,6 +64,13 @@ namespace KSPRaytracing
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
                 {
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
+                    RaytracedShadows.SunSizeScale = settings.sunSizeScale;
+                    RaytracedShadows.ShadowSamples = settings.shadowSamples;
+                    NativePlugin.Sigma = settings.shadowDenoiser;
+                    NativePlugin.SigmaPlaneDistanceSensitivity = settings.sigmaPlaneDistanceSensitivity;
+                    NativePlugin.SigmaMaxStabilizedFrames = settings.sigmaMaxStabilizedFrames;
+                    NativePlugin.SigmaDisocclusionThreshold = settings.sigmaDisocclusionThreshold;
+                    NativePlugin.SendSigmaSettings();
                     NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
                     NativeScene.ParallaxMinScatterRange = settings.parallaxMinScatterRange;
                     NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
@@ -113,6 +124,12 @@ namespace KSPRaytracing
 
         void Update()
         {
+            // IVA view: the parts around the interior are left out of the scene, the interior shades itself
+            CameraManager cameras = CameraManager.Instance;
+            SceneSources.HideIvaShells = settings != null && settings.ivaShadows && settings.includeIVA && HighLogic.LoadedSceneIsFlight &&
+                                         cameras != null && (cameras.currentCameraMode == CameraManager.CameraMode.IVA ||
+                                                             cameras.currentCameraMode == CameraManager.CameraMode.Internal);
+
             NativePlugin.DrainLog();
             // Real time, not game time: also marks frames for the native GPU timer, which needs it to change every frame
             NativePlugin.SetTime(Time.realtimeSinceStartup);
@@ -137,6 +154,7 @@ namespace KSPRaytracing
                 statsSum.gpuTlasMs += stats.gpuTlasMs;
                 statsSum.gpuShadowsMs += stats.gpuShadowsMs;
                 statsSum.gpuDebugMs += stats.gpuDebugMs;
+                statsSum.gpuDenoiseMs += stats.gpuDenoiseMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -167,7 +185,8 @@ namespace KSPRaytracing
                 $"  shadow rays {s.gpuShadowsMs / n:F2}, TLAS {s.gpuTlasMs / n:F2}\n" +
                 $"  skinning + refit {s.gpuSkinningMs / n:F2} ({s.posed / n:F0} posed: {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds)\n" +
                 $"  mesh BLAS builds {s.gpuMeshBuildsMs / n:F2} ({s.blasBuilds / n:F1} per frame)" +
-                (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") + "\n" +
+                (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") +
+                (s.gpuDenoiseMs > 0f ? $"\n  SIGMA denoiser {s.gpuDenoiseMs / n:F2}" : "") + "\n" +
                 $"Scene: {latest.tlasInstances} instances in the TLAS" + (latest.missingInstances > 0 ? $" ({latest.missingInstances} waiting)" : "") + "\n" +
                 $"  {latest.staticMeshes} meshes, {latest.skinnedMeshes} skinned meshes for {latest.skinnedInstances} skinned renderers" +
                 (latest.pendingReadbacks > 0 ? $"\n  {latest.pendingReadbacks} meshes being read back" : "") + "\n" +
@@ -176,7 +195,9 @@ namespace KSPRaytracing
                 $"  candidates: {SceneRenderers.GroupCount} groups, {SceneRenderers.SnapshotCount} scene snapshot, {SceneRenderers.TerrainCount} terrain quads\n" +
                 $"GPU memory: {Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)}\n" +
                 $"  BLAS {Megabytes(latest.staticBlasBytes)}, geometry {Megabytes(latest.staticGeometryBytes)}, skinned {Megabytes(latest.skinnedBytes)}\n" +
-                $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}";
+                $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}\n" +
+                $"  NVRHI upload {Megabytes(latest.uploadBytes)}, scratch {Megabytes(latest.scratchBytes)}\n" +
+                $"KSP committed memory: {Megabytes(latest.processCommitBytes)}";
         }
 
         // Master switch: off stops everything (no scene updates, no plugin events, no waits on D3D12) and, on D3D11,
@@ -209,7 +230,9 @@ namespace KSPRaytracing
                 {
                     NativePlugin.Initialize(settings.nativeDebugLayer);
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
-                    NativeScene.ParallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;           // native settings again
+                    NativePlugin.Sigma = NativePlugin.Sigma;                                           // native settings again
+                    NativePlugin.SendSigmaSettings();
+                    NativeScene.ParallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;
                     NativeScene.ParallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
                     NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
                 }
@@ -219,6 +242,56 @@ namespace KSPRaytracing
                 if (NativePlugin.Initialized)
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
                 Debug.Log("[KSPRaytracing] Ray tracing enabled");
+            }
+        }
+
+        // Soft shadows, live; "Save" writes them to KSPRaytracing.cfg
+        void DrawSoftShadowSettings()
+        {
+            GUILayout.Label($"Soft shadows (sun radius {RaytracedShadows.SunAngularRadius * Mathf.Rad2Deg:F2}°)");
+            RaytracedShadows.SunSizeScale = Stepper("Sun size", RaytracedShadows.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
+            if (!NativePlugin.Sigma) // the denoiser traces one ray per pixel
+                RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
+            else
+                DrawSigmaSettings();
+
+            if (GUILayout.Button("Save soft shadow settings"))
+            {
+                settings.sunSizeScale = RaytracedShadows.SunSizeScale;
+                settings.shadowSamples = RaytracedShadows.ShadowSamples;
+                settings.shadowDenoiser = NativePlugin.Sigma;
+                settings.sigmaPlaneDistanceSensitivity = NativePlugin.SigmaPlaneDistanceSensitivity;
+                settings.sigmaMaxStabilizedFrames = NativePlugin.SigmaMaxStabilizedFrames;
+                settings.sigmaDisocclusionThreshold = NativePlugin.SigmaDisocclusionThreshold;
+                var culture = System.Globalization.CultureInfo.InvariantCulture;
+                settings.Save(new System.Collections.Generic.Dictionary<string, string>
+                {
+                    ["sunSizeScale"] = settings.sunSizeScale.ToString(culture),
+                    ["shadowSamples"] = settings.shadowSamples.ToString(culture),
+                    ["shadowDenoiser"] = settings.shadowDenoiser ? "true" : "false",
+                    ["sigmaPlaneDistanceSensitivity"] = settings.sigmaPlaneDistanceSensitivity.ToString(culture),
+                    ["sigmaMaxStabilizedFrames"] = settings.sigmaMaxStabilizedFrames.ToString(culture),
+                    ["sigmaDisocclusionThreshold"] = settings.sigmaDisocclusionThreshold.ToString(culture),
+                });
+            }
+        }
+
+        // SIGMA tuning, live (sent when changed); the split screen isn't saved, it's only for comparing
+        void DrawSigmaSettings()
+        {
+            float plane = Stepper("SIGMA plane distance", NativePlugin.SigmaPlaneDistanceSensitivity, 0.005f, 0f, 0.2f, "{0:F3}");
+            int frames = (int)Stepper("SIGMA stabilized frames", NativePlugin.SigmaMaxStabilizedFrames, 1f, 0f, 7f, "{0:F0}");
+            float disocclusion = Stepper("SIGMA disocclusion", NativePlugin.SigmaDisocclusionThreshold, 0.0025f, 0.0025f, 0.05f, "{0:F4}");
+            float split = Stepper("Split screen (noisy left)", NativePlugin.SigmaSplitScreen, 0.25f, 0f, 1f, "{0:F2}");
+
+            if (plane != NativePlugin.SigmaPlaneDistanceSensitivity || frames != NativePlugin.SigmaMaxStabilizedFrames ||
+                disocclusion != NativePlugin.SigmaDisocclusionThreshold || split != NativePlugin.SigmaSplitScreen)
+            {
+                NativePlugin.SigmaPlaneDistanceSensitivity = plane;
+                NativePlugin.SigmaMaxStabilizedFrames = frames;
+                NativePlugin.SigmaDisocclusionThreshold = disocclusion;
+                NativePlugin.SigmaSplitScreen = split;
+                NativePlugin.SendSigmaSettings();
             }
         }
 
@@ -319,6 +392,10 @@ namespace KSPRaytracing
             Camera internalCamera = Utils.FindCamera("InternalCamera");
             if (internalCamera != null && internalCamera.GetComponent<RTWorldDebugOverlay>() == null)
                 internalCamera.gameObject.AddComponent<RTWorldDebugOverlay>();
+
+            // Its own shadow view, traced in the world (RaytracedShadows.internalSpace)
+            if (settings.ivaShadows && settings.includeIVA && RaytracedShadows.NativeMode)
+                AddRaytracedShadows(internalCamera);
         }
 
         void OnGUI()
@@ -392,6 +469,16 @@ namespace KSPRaytracing
 
                     if (NativeScene.IncludeSkinned && GUILayout.Button(NativePlugin.SkinnedRefit ? "Skinned BLAS: refit" : "Skinned BLAS: rebuild"))
                         NativePlugin.SkinnedRefit = !NativePlugin.SkinnedRefit;
+
+                    DrawSoftShadowSettings();
+
+                    // Denoiser guides shown in place of the shadow mask
+                    if (GUILayout.Button(NativePlugin.Sigma ? "Denoiser (SIGMA): on" : "Denoiser (SIGMA): off"))
+                        NativePlugin.Sigma = !NativePlugin.Sigma;
+
+                    string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
+                    if (GUILayout.Button("Denoiser guides view: " + guideViews[NativePlugin.GuideDebugMode]))
+                        NativePlugin.GuideDebugMode = (NativePlugin.GuideDebugMode + 1) % guideViews.Length;
 
                     // Logs the valid renderers the event based collection misses (one full scene search)
                     if (GUILayout.Button("Check scene renderers"))

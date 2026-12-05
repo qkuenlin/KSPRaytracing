@@ -37,6 +37,7 @@
     <Reference Include="UnityEngine.AssetBundleModule"><HintPath>$(KSPManaged)\UnityEngine.AssetBundleModule.dll</HintPath><Private>False</Private></Reference>
     <Reference Include="UnityEngine.IMGUIModule"><HintPath>$(KSPManaged)\UnityEngine.IMGUIModule.dll</HintPath><Private>False</Private></Reference>
     <Reference Include="UnityEngine.InputLegacyModule"><HintPath>$(KSPManaged)\UnityEngine.InputLegacyModule.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.ImageConversionModule"><HintPath>$(KSPManaged)\UnityEngine.ImageConversionModule.dll</HintPath><Private>False</Private></Reference>
     <Reference Include="UnityEngine.VRModule"><HintPath>$(KSPManaged)\UnityEngine.VRModule.dll</HintPath><Private>False</Private></Reference>
   </ItemGroup>
   <ItemGroup>

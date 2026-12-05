@@ -12,19 +12,24 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <psapi.h>
 
 #include "Bridge/Bridge.h"
+#include "Denoiser/Denoiser.h"
+#include "BlueNoise.h"
 
 #include <nvrhi/nvrhi.h>
 #include <nvrhi/d3d12.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -37,6 +42,8 @@
 #include "ShadowRays.h"  // g_ShadowRaysCS
 #include "WorldDebugRays.h" // g_WorldDebugRaysCS
 #include "Skinning.h"   // g_SkinningCS
+#include "Guides.h"     // g_GuidesCS
+#include "SigmaResolve.h" // g_SigmaResolveCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -124,19 +131,41 @@ namespace
     // ----------------------------------------------------------------------------------------------------------------
     // Shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
 
+    // Keep in sync with ShadowRays.hlsl
     struct ShadowConstants
     {
         float lightDir[3];
         float maxDistance;
         uint32_t width;
         uint32_t height;
+        float cosSunRadius; // 1 = hard shadows
+        uint32_t samples;
+        uint32_t frame;
+        uint32_t flags; // ShadowRays.hlsl Flag*
         uint32_t padding[2];
     };
 
     struct ShadowView
     {
         SharedTexture input, mask;
+        SharedTexture guide; // denoiser guides (normals), optional
+        nvrhi::TextureHandle penumbra; // SIGMA input written by the shadow rays (R16F), always there for the bindings
         nvrhi::BindingSetHandle bindings;
+
+        // NRD inputs made by Guides.hlsl (with the guide texture): view depth, packed normals, motion
+        nvrhi::TextureHandle viewZ, normalRoughness, motion;
+        nvrhi::BindingSetHandle guideBindings;
+        uint32_t guideBoundVersion = 0;
+
+        // SIGMA: its output (R8, also its history), the camera of the previous denoised frame
+        nvrhi::TextureHandle sigmaOutput;
+        nvrhi::BindingSetHandle resolveBindings;
+        uint32_t sigmaFrame = 0;
+        bool sigmaHistory = false, sigmaFailed = false;
+        int historyResetLogs = 0;
+        float sigmaPrevViewToClip[16] = {}, sigmaPrevWorldToView[16] = {};
+        float prevViewProj[16] = {};
+        bool hasPrev = false;
         uint32_t boundVersion = 0; // g_bindingsVersion of the bindings (TLAS, geometry infos, pools)
     };
 
@@ -145,9 +174,33 @@ namespace
     {
         ID3D11Texture2D* input = nullptr; // referenced until adopted
         ID3D11Texture2D* mask = nullptr;
+        ID3D11Texture2D* guide = nullptr;
         bool pending = false;
         float lightDir[3] = { 0, 1, 0 };
         float maxDistance = 10000.0f;
+        float sunRadius = 0.0f; // apparent angular radius, radians
+        int samples = 1;
+        int stabilizedFrames = -1; // SIGMA's stabilized frames for this view (lower while shadows slide), -1: the setting
+        uint64_t instancesGeneration = 0; // the frame's instance list (KSPRT_CommitShadowFrame), 0: the latest
+
+        // Camera of the frame (main thread, every frame), for the denoiser guides
+        bool hasCamera = false;
+        float projection[4] = {};   // P[0][0], P[1][1], P[0][2], P[1][2]
+        float cameraPos[4] = {};    // xyz + near plane
+        float cameraToWorld[12] = {}; // 3x3 rotation, rows padded to float4
+        float viewProj[16] = {};    // projection * world to camera (GL convention), row major
+    };
+
+    // Keep in sync with Guides.hlsl
+    struct GuideConstants
+    {
+        float projection[4];
+        float cameraPos[4];
+        float cameraToWorld[12];
+        float prevViewProj[16];
+        float lightDir[3];
+        uint32_t debugMode;
+        uint32_t width, height, hasPrev, padding;
     };
 
     // World debug view, per shadow view: primary rays from the camera into the scene, written to Unity's ARGBFloat
@@ -182,10 +235,27 @@ namespace
 
     constexpr int MaxShadowViews = 8;
     ShadowView g_shadowViews[MaxShadowViews];
+    // Camera of the frame per shadow view (render thread copy of ShadowViewRequest's)
+    struct FrameCamera
+    {
+        bool valid = false;
+        float projection[4], cameraPos[4], cameraToWorld[12], viewProj[16];
+        int stabilizedFrames = -1;
+    };
+    FrameCamera g_frameCameras[MaxShadowViews];
     DebugView g_debugViews[MaxShadowViews];
     DebugViewRequest g_debugRequests[MaxShadowViews];
     ShadowViewRequest g_shadowRequests[MaxShadowViews];
     std::mutex g_shadowMutex;
+
+    // Parameters and camera of each frame, snapshot by KSPRT_CommitShadowFrame on the main thread: the render event
+    // names its slot, so the render thread uses the frame it's drawing even when the main thread is already a frame
+    // ahead (Unity's multithreaded rendering; the IVA camera, drawn last, got the next frame's camera: flickering motion)
+    constexpr int ShadowFrameSlots = 8;
+    uint64_t g_frameInstancesWanted = 0; // render thread: the instance generation of the shadow event being run
+
+    ShadowViewRequest g_shadowFrames[MaxShadowViews][ShadowFrameSlots];
+    int g_shadowFrameNext[MaxShadowViews] = {};
 
     nvrhi::ShaderHandle g_shadowShader;
     nvrhi::BindingLayoutHandle g_shadowLayout;
@@ -253,6 +323,7 @@ namespace
         int meshId;
         uint32_t mask;
         int32_t materialSet; // alpha cut materials of the renderer, -1 = opaque
+        int32_t key;         // stable across frames (renderer, scatter group): previous transforms for motion vectors
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -422,6 +493,10 @@ namespace
     std::vector<int> g_meshReleases;
     std::vector<InstanceData> g_instances;
     uint64_t g_instancesGeneration = 0;
+    // The last instance lists by generation: a shadow event builds the list of its own frame (KSPRT_CommitShadowFrame),
+    // not one the main thread already sent for the next frame (IVA camera, drawn last: a frame of motion off)
+    constexpr size_t InstanceHistory = 6;
+    std::deque<std::pair<uint64_t, std::vector<InstanceData>>> g_instanceHistory;
 
     // Render thread only
     std::vector<SkinnedMeshData> g_pendingSkinnedMeshes;
@@ -507,11 +582,14 @@ namespace
     // Terrain is one sided for shadow rays (they cull back faces, every other instance disables culling): Parallax
     // displaces the terrain it draws, rays from below our flat quads would otherwise hit their underside
     constexpr uint32_t TerrainMask = 1u << 0; // RaytracingScene.MaskTerrain
+    // Above the instance mask (8 bits) and the category in InstanceID (24 bits): one sided for shadow rays like
+    // terrain (closed building shells, NativeScene.OneSidedFlag)
+    constexpr uint32_t OneSidedFlag = 1u << 24;
 
     nvrhi::rt::InstanceFlags InstanceFlagsFor(uint32_t mask, bool alphaTested)
     {
         nvrhi::rt::InstanceFlags flags = alphaTested ? nvrhi::rt::InstanceFlags::None : nvrhi::rt::InstanceFlags::ForceOpaque;
-        if (!(mask & TerrainMask))
+        if (!(mask & (TerrainMask | OneSidedFlag)))
             flags = flags | nvrhi::rt::InstanceFlags::TriangleCullDisable;
         return flags;
     }
@@ -628,10 +706,47 @@ namespace
     };
     std::unordered_map<int, NativeMesh> g_meshes;
     std::vector<InstanceData> g_frameInstances;
+
+    // Motion vectors: every TLAS instance's previous object to world transform (3x4 row major, the previous frame's
+    // world), uploaded with each TLAS build; transforms by instance key of the last build
+    std::vector<float> g_prevTransformData;
+    std::unordered_map<int32_t, std::array<float, 12>> g_lastTransforms, g_lastTransformsBuilding;
+    nvrhi::BufferHandle g_prevTransformBuffer;
+    size_t g_prevTransformCapacity = 0;
+    bool g_prevTransformsStill = false; // uploaded as "no motion" since the last build
+
+    nvrhi::ShaderHandle g_guidesShader;
+    nvrhi::BindingLayoutHandle g_guidesLayout;
+    nvrhi::ComputePipelineHandle g_guidesPipeline;
+    nvrhi::BufferHandle g_guidesConstants;
+    std::atomic<int> g_guideDebugMode { 0 };
+    std::atomic<bool> g_sigma { false }; // shadow rays in SIGMA mode (one ray, closest hit, penumbra), see ShadowRays.hlsl
+
+    // SIGMA tuning (debug window), see Denoiser::Frame
+    struct SigmaTuning
+    {
+        float planeDistanceSensitivity = 0.02f;
+        uint32_t maxStabilizedFrameNum = 7;
+        float disocclusionThreshold = 0.01f;
+        float splitScreen = 0.0f;
+    };
+    std::mutex g_sigmaTuningMutex;
+    SigmaTuning g_sigmaTuning;
+
+    // Blue noise tile sampling the sun's disc (ShadowRays.hlsl), uploaded at the first shadow event
+    constexpr int BlueNoiseSize = 64;
+    nvrhi::TextureHandle g_blueNoise;
+    std::vector<float> g_blueNoiseData; // RG, until uploaded
+
+    nvrhi::ShaderHandle g_resolveShader;
+    nvrhi::BindingLayoutHandle g_resolveLayout;
+    nvrhi::ComputePipelineHandle g_resolvePipeline;
+    constexpr int GuideDebugPenumbra = 5;  // the guide debug view shown by the shadow rays themselves
     std::vector<nvrhi::rt::InstanceDesc> g_instanceDescs;
     nvrhi::rt::AccelStructHandle g_tlas;
     size_t g_tlasCapacity = 0;
     uint64_t g_tlasGeneration = ~0ull;
+    uint32_t g_tlasViewsUsed = 0; // shadow views that used the current build: a view using it again had a frame without movement
     uint32_t g_tlasInstances = 0, g_tlasMissingBlas = 0, g_tlasBuilds = 0;
 
     // Pick tool: index in the instance list C# sent of every TLAS instance, for the last TLAS build
@@ -644,7 +759,7 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -653,7 +768,18 @@ namespace
         int32_t staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
         int32_t blasBuilds, refits, rebuilds, posed; // last frame
         int64_t staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
+        int64_t uploadBytes, scratchBytes; // NVRHI's chunk pools (upload: CPU visible, scratch: AS builds)
+        int64_t processCommitBytes;        // the whole process (KSP), committed memory
     };
+
+    int64_t ProcessCommitBytes()
+    {
+        PROCESS_MEMORY_COUNTERS_EX counters = {};
+        counters.cb = sizeof(counters);
+        if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+            return 0;
+        return static_cast<int64_t>(counters.PrivateUsage);
+    }
 
     // One set of timer queries per command list, a few in flight
     struct TimerSet
@@ -740,6 +866,7 @@ namespace
             g_meshFallbacks.clear();
             g_meshReleases.clear();
             g_instances.clear();
+            g_instanceHistory.clear();
             g_skinnedMeshRequests.clear();
             g_skinnedInstanceRequests.clear();
             g_poses.clear();
@@ -775,6 +902,10 @@ namespace
         g_meshes.clear();
         g_frameInstances.clear();
         g_instanceDescs.clear();
+        g_prevTransformData.clear();
+        g_lastTransforms.clear();
+        g_prevTransformBuffer = nullptr;
+        g_prevTransformCapacity = 0;
         g_tlas = nullptr;
         g_tlasCapacity = 0;
         g_tlasGeneration = ~0ull;
@@ -791,6 +922,7 @@ namespace
             g_shadowViews[i] = ShadowView();
             if (g_shadowRequests[i].input) g_shadowRequests[i].input->Release();
             if (g_shadowRequests[i].mask) g_shadowRequests[i].mask->Release();
+            if (g_shadowRequests[i].guide) g_shadowRequests[i].guide->Release();
             g_shadowRequests[i] = ShadowViewRequest();
 
             g_debugViews[i] = DebugView();
@@ -816,6 +948,15 @@ namespace
         g_skinningPipeline = nullptr;
         g_skinningLayout = nullptr;
         g_skinningShader = nullptr;
+        g_blueNoise = nullptr;
+        g_blueNoiseData.clear();
+        g_resolvePipeline = nullptr;
+        g_resolveLayout = nullptr;
+        g_resolveShader = nullptr;
+        g_guidesPipeline = nullptr;
+        g_guidesLayout = nullptr;
+        g_guidesShader = nullptr;
+        g_guidesConstants = nullptr;
         g_textureTable = nullptr;
         g_bindlessLayout = nullptr;
         g_alphaSampler = nullptr;
@@ -824,6 +965,7 @@ namespace
         g_testPipeline = nullptr;
         g_testLayout = nullptr;
         g_testShader = nullptr;
+        Denoiser::Destroy(); // before the device and queue go
         g_commandList = nullptr;
         g_device = nullptr;
         g_d3d12Device = nullptr;
@@ -939,9 +1081,30 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(ShadowConstants))));
+
+        // Two independent channels
+        {
+            auto start = std::chrono::steady_clock::now();
+            std::vector<float> x = BlueNoise::Generate(BlueNoiseSize, 0x1234567u), y = BlueNoise::Generate(BlueNoiseSize, 0x89ABCDEu);
+            g_blueNoiseData.resize(static_cast<size_t>(BlueNoiseSize) * BlueNoiseSize * 2);
+            for (size_t i = 0; i < x.size(); i++)
+            {
+                g_blueNoiseData[i * 2] = x[i];
+                g_blueNoiseData[i * 2 + 1] = y[i];
+            }
+            g_blueNoise = g_device->createTexture(nvrhi::TextureDesc()
+                .setWidth(BlueNoiseSize).setHeight(BlueNoiseSize).setFormat(nvrhi::Format::RG32_FLOAT)
+                .setInitialState(nvrhi::ResourceStates::ShaderResource).setKeepInitialState(true)
+                .setDebugName("blue noise"));
+            if (!g_blueNoise) return false;
+            Log("blue noise " + std::to_string(BlueNoiseSize) + "x" + std::to_string(BlueNoiseSize) + " generated in " +
+                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()) + " ms");
+        }
 
         g_shadowPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
             .setComputeShader(g_shadowShader)
@@ -971,6 +1134,49 @@ namespace
         if (!g_debugShader || !g_debugLayout || !g_debugPipeline)
             return false;
 
+        // Denoiser guides (Guides.hlsl): the ray bindings of the debug view, plus the guide texture, previous
+        // transforms, the NRD input textures and the mask (debug views of the guides)
+        g_guidesShader = LoadShader("Guides", g_GuidesCS, sizeof(g_GuidesCS));
+        g_guidesLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
+            .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5))
+            .addItem(nvrhi::BindingLayoutItem::Sampler(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3))
+            .addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0)));
+        g_guidesPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_guidesShader)
+            .addBindingLayout(g_guidesLayout)
+            .addBindingLayout(g_bindlessLayout));
+        g_guidesConstants = g_device->createBuffer(nvrhi::BufferDesc()
+            .setByteSize(sizeof(GuideConstants))
+            .setIsConstantBuffer(true)
+            .setIsVolatile(true)
+            .setMaxVersions(16)
+            .setDebugName("guide constants"));
+        if (!g_guidesShader || !g_guidesLayout || !g_guidesPipeline || !g_guidesConstants)
+            return false;
+
+        g_resolveShader = LoadShader("SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS));
+        g_resolveLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 8)));
+        g_resolvePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_resolveShader)
+            .addBindingLayout(g_resolveLayout));
+        if (!g_resolveShader || !g_resolveLayout || !g_resolvePipeline)
+            return false;
+
         g_skinningShader = LoadShader("Skinning", g_SkinningCS, sizeof(g_SkinningCS));
 
         g_skinningLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
@@ -996,6 +1202,7 @@ namespace
         case DXGI_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
         case DXGI_FORMAT_R8_UNORM: return nvrhi::Format::R8_UNORM;
         case DXGI_FORMAT_R32G32B32A32_FLOAT: return nvrhi::Format::RGBA32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return nvrhi::Format::RGBA16_FLOAT;
         default: return nvrhi::Format::UNKNOWN;
         }
     }
@@ -1106,10 +1313,11 @@ namespace
     }
 
     // Render thread: picks up new textures and the parameters for a shadow view, returns false when it has no textures
-    bool UpdateShadowView(int index, ShadowConstants& constants)
+    bool UpdateShadowView(int index, int slot, ShadowConstants& constants)
     {
         ID3D11Texture2D* input = nullptr;
         ID3D11Texture2D* mask = nullptr;
+        ID3D11Texture2D* guide = nullptr;
         bool pending;
         {
             std::lock_guard<std::mutex> lock(g_shadowMutex);
@@ -1119,11 +1327,27 @@ namespace
             {
                 input = request.input;
                 mask = request.mask;
-                request.input = request.mask = nullptr;
+                guide = request.guide;
+                request.input = request.mask = request.guide = nullptr;
                 request.pending = false;
             }
-            memcpy(constants.lightDir, request.lightDir, sizeof(constants.lightDir));
-            constants.maxDistance = request.maxDistance;
+            // This frame's snapshot, or the latest parameters (events without a slot)
+            const ShadowViewRequest& params = slot >= 0 && slot < ShadowFrameSlots ? g_shadowFrames[index][slot] : request;
+            memcpy(constants.lightDir, params.lightDir, sizeof(constants.lightDir));
+            constants.maxDistance = params.maxDistance;
+
+            FrameCamera& camera = g_frameCameras[index];
+            camera.valid = params.hasCamera;
+            memcpy(camera.projection, params.projection, sizeof(camera.projection));
+            memcpy(camera.cameraPos, params.cameraPos, sizeof(camera.cameraPos));
+            memcpy(camera.cameraToWorld, params.cameraToWorld, sizeof(camera.cameraToWorld));
+            memcpy(camera.viewProj, params.viewProj, sizeof(camera.viewProj));
+            camera.stabilizedFrames = params.stabilizedFrames;
+            g_frameInstancesWanted = slot >= 0 ? params.instancesGeneration : 0;
+            constants.cosSunRadius = params.sunRadius > 0.0f ? std::cos(std::min(params.sunRadius, 0.5f)) : 1.0f;
+            constants.samples = static_cast<uint32_t>(std::clamp(params.samples, 1, 64));
+            static uint32_t frame = 0;
+            constants.frame = frame++;
         }
 
         ShadowView& view = g_shadowViews[index];
@@ -1133,6 +1357,7 @@ namespace
             if (view.bindings)
                 g_device->waitForIdle(); // the previous shared textures may still be in use
             view = ShadowView();
+            Denoiser::Destroy(index);
 
             std::string name = "shadow view " + std::to_string(index);
             if (input && mask &&
@@ -1141,7 +1366,41 @@ namespace
             {
                 if (view.input.width == view.mask.width && view.input.height == view.mask.height)
                 {
-                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created");
+                    view.penumbra = g_device->createTexture(nvrhi::TextureDesc()
+                        .setWidth(view.mask.width).setHeight(view.mask.height).setFormat(nvrhi::Format::R16_FLOAT)
+                        .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                        .setDebugName(name + " penumbra"));
+
+                    // Denoiser guides: optional, left out when they don't match
+                    if (guide && (!CreateSharedTexture(guide, false, name + " guide", view.guide) ||
+                                  view.guide.width != view.mask.width || view.guide.height != view.mask.height))
+                    {
+                        Log(name + ": guide texture unusable, no denoising guides");
+                        view.guide = SharedTexture();
+                    }
+
+                    if (view.guide)
+                    {
+                        auto target = [&](nvrhi::Format format, const char* label)
+                        {
+                            return g_device->createTexture(nvrhi::TextureDesc()
+                                .setWidth(view.mask.width).setHeight(view.mask.height).setFormat(format)
+                                .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                                .setDebugName(name + " " + label));
+                        };
+                        view.viewZ = target(nvrhi::Format::R32_FLOAT, "viewZ");
+                        view.normalRoughness = target(nvrhi::Format::R10G10B10A2_UNORM, "normal roughness");
+                        view.motion = target(nvrhi::Format::RGBA16_FLOAT, "motion");
+                        view.sigmaOutput = target(nvrhi::Format::R8_UNORM, "SIGMA output");
+                        if (!view.viewZ || !view.normalRoughness || !view.motion || !view.sigmaOutput)
+                        {
+                            Log(name + ": denoiser input textures failed, no denoising guides");
+                            view.guide = SharedTexture();
+                        }
+                    }
+
+                    Log(name + ": shared " + std::to_string(view.mask.width) + "x" + std::to_string(view.mask.height) + " input and mask created" +
+                        (view.guide ? ", with guides" : ""));
                 }
                 else
                 {
@@ -1156,9 +1415,10 @@ namespace
 
             if (input) input->Release(); // references taken in KSPRT_SetShadowView
             if (mask) mask->Release();
+            if (guide) guide->Release();
         }
 
-        if (!view.input || !view.mask)
+        if (!view.input || !view.mask || !view.penumbra)
             return false;
 
         constants.width = view.mask.width;
@@ -2352,7 +2612,32 @@ namespace
     }
 
     // D3D12 side: BLAS builds for the meshes read back, then the TLAS from the latest instance list
-    void BuildScene(const std::vector<MeshGeometry>& ready, const std::vector<TextureData>& readyTextures)
+    // Previous transform of an instance key, or the current one (new instance: no motion)
+    const float* PreviousTransform(int32_t key, const float* current)
+    {
+        auto previous = g_lastTransforms.find(key);
+        return previous != g_lastTransforms.end() ? previous->second.data() : current;
+    }
+
+    void UploadPrevTransforms()
+    {
+        size_t count = std::max<size_t>(g_prevTransformData.size() / 12, 1);
+        if (!g_prevTransformBuffer || count > g_prevTransformCapacity)
+        {
+            size_t capacity = std::max<size_t>(g_prevTransformCapacity, 1024);
+            while (capacity < count) capacity *= 2;
+
+            Retire(g_prevTransformBuffer);
+            g_prevTransformBuffer = CreateStructuredBuffer(capacity * 48, 16, false, false, nvrhi::ResourceStates::ShaderResource, "previous transforms");
+            g_prevTransformCapacity = g_prevTransformBuffer ? capacity : 0;
+            g_bindingsVersion++;
+        }
+
+        if (g_prevTransformBuffer && !g_prevTransformData.empty())
+            g_commandList->writeBuffer(g_prevTransformBuffer, g_prevTransformData.data(), g_prevTransformData.size() * sizeof(float));
+    }
+
+    void BuildScene(const std::vector<MeshGeometry>& ready, const std::vector<TextureData>& readyTextures, int view, uint64_t wantedGeneration)
     {
         EnsurePools();
         UploadTextures(readyTextures);
@@ -2428,8 +2713,22 @@ namespace
         {
             std::lock_guard<std::mutex> lock(g_sceneMutex);
             generation = g_instancesGeneration;
-            if (generation != g_tlasGeneration)
-                g_frameInstances = g_instances;
+            const std::vector<InstanceData>* list = &g_instances;
+            if (wantedGeneration != 0)
+            {
+                for (const auto& entry : g_instanceHistory)
+                    if (entry.first == wantedGeneration)
+                    {
+                        generation = entry.first;
+                        list = &entry.second;
+                        break;
+                    }
+            }
+            // Never back to an older list than the one built (events run in order, this is only a safety)
+            if (g_tlasGeneration != ~0ull && generation < g_tlasGeneration)
+                generation = g_tlasGeneration;
+            else if (generation != g_tlasGeneration)
+                g_frameInstances = *list;
             memcpy(camera, g_cameraPosition, sizeof(camera));
         }
 
@@ -2437,13 +2736,30 @@ namespace
         if (generation == g_tlasGeneration && ready.empty() && g_tlas && !g_forceTlasRebuild)
         {
             UploadGeometryInfos();
+
+            // Same instance list as the last build. Another view of the same frame: keeps the previous transforms of the
+            // build. The same view again: a frame without a new list, nothing moved since.
+            const uint32_t viewBit = view >= 0 && view < 32 ? (1u << view) : 0u;
+            const bool sameView = (g_tlasViewsUsed & viewBit) != 0;
+            g_tlasViewsUsed |= viewBit;
+            if (sameView && !g_prevTransformsStill)
+            {
+                g_prevTransformData.clear();
+                for (const auto& desc : g_instanceDescs)
+                    g_prevTransformData.insert(g_prevTransformData.end(), desc.transform, desc.transform + 12);
+                UploadPrevTransforms();
+                g_prevTransformsStill = true;
+            }
             return;
         }
         g_tlasGeneration = generation;
+        g_tlasViewsUsed = view >= 0 && view < 32 ? (1u << view) : 0u;
         g_forceTlasRebuild = false;
 
         g_instanceDescs.clear();
         g_tlasInputsBuilding.clear();
+        g_prevTransformData.clear();
+        g_lastTransformsBuilding.clear();
         g_tlasMissingBlas = 0;
         g_tlasScatterInstances = 0;
         g_tlasClutterInstances = 0;
@@ -2470,6 +2786,8 @@ namespace
                                    GetGeometryBase(scatter->second.meshId, mesh->second, scatter->second.materialSet, geometryBase);
 
                 const float* g = instance.transform;
+                const float* gPrev = PreviousTransform(instance.key, g);
+                std::copy(g, g + 12, g_lastTransformsBuilding[instance.key].begin());
                 const std::vector<float>& locals = scatter->second.locals;
                 const std::vector<float>& scales = scatter->second.scales;
                 const float diameter = 2.0f * mesh->second.radius;
@@ -2517,6 +2835,15 @@ namespace
                         .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
                         .setBLAS(mesh->second.blas);
                     g_instanceDescs.push_back(desc);
+
+                    float prev[12];
+                    for (int i = 0; i < 3; i++)
+                    {
+                        for (int j = 0; j < 4; j++)
+                            prev[i * 4 + j] = gPrev[i * 4 + 0] * l[0 * 4 + j] + gPrev[i * 4 + 1] * l[1 * 4 + j] + gPrev[i * 4 + 2] * l[2 * 4 + j];
+                        prev[i * 4 + 3] += gPrev[i * 4 + 3];
+                    }
+                    g_prevTransformData.insert(g_prevTransformData.end(), prev, prev + 12);
                     g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
                     g_tlasScatterInstances++;
                 }
@@ -2571,6 +2898,10 @@ namespace
                 .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
                 .setBLAS(blas);
             g_instanceDescs.push_back(desc);
+
+            const float* prev = PreviousTransform(instance.key, instance.transform);
+            g_prevTransformData.insert(g_prevTransformData.end(), prev, prev + 12);
+            std::copy(instance.transform, instance.transform + 12, g_lastTransformsBuilding[instance.key].begin());
             g_tlasInputsBuilding.push_back(static_cast<int32_t>(input));
         }
 
@@ -2581,6 +2912,7 @@ namespace
         }
 
         UploadGeometryInfos();
+        g_lastTransforms.swap(g_lastTransformsBuilding);
 
         // Other instances past the limit (scatters already stopped at it)
         if (g_instanceDescs.size() > MaxTlasInstances)
@@ -2588,7 +2920,11 @@ namespace
             g_tlasDroppedInstances += static_cast<uint32_t>(g_instanceDescs.size() - MaxTlasInstances);
             g_instanceDescs.resize(MaxTlasInstances);
             g_tlasInputsBuilding.resize(MaxTlasInstances);
+            g_prevTransformData.resize(MaxTlasInstances * 12);
         }
+
+        UploadPrevTransforms();
+        g_prevTransformsStill = false;
 
         static int droppedWarnings = 0;
         if (g_tlasDroppedInstances > 0 && droppedWarnings++ % 600 == 0)
@@ -2622,7 +2958,10 @@ namespace
                 std::to_string(g_textures.size()) + " alpha textures, " + std::to_string(g_geometryInfos.size()) + " alpha geometries, " +
                 std::to_string(g_scatterGroups.size()) + " scatter groups (" + std::to_string(g_tlasScatterInstances) + " instances, " +
                 std::to_string(g_tlasClutterInstances) + " ground clutter), " +
-                std::to_string(g_readbacks.size()) + " being read back, " + std::to_string(g_staleReadbacks) + " stale readbacks read again");
+                std::to_string(g_readbacks.size()) + " being read back, " + std::to_string(g_staleReadbacks) + " stale readbacks read again; " +
+                "NVRHI upload " + std::to_string(g_commandList->getInternalMemoryUsage().uploadBytes / (1024 * 1024)) + " MB, scratch " +
+                std::to_string(g_commandList->getInternalMemoryUsage().scratchBytes / (1024 * 1024)) + " MB, process committed " +
+                std::to_string(ProcessCommitBytes() / (1024 * 1024)) + " MB");
     }
 
     uint64_t AccelStructBytes(nvrhi::rt::IAccelStruct* as)
@@ -2709,12 +3048,20 @@ namespace
         for (const auto& instance : g_skinnedInstances)
             stats.skinnedBytes += BufferBytes(instance.second.bones) + BufferBytes(instance.second.posed) + AccelStructBytes(instance.second.blas);
         stats.tlasBytes = AccelStructBytes(g_tlas);
+        if (g_commandList)
+        {
+            nvrhi::CommandListMemoryUsage usage = g_commandList->getInternalMemoryUsage();
+            stats.uploadBytes = static_cast<int64_t>(usage.uploadBytes);
+            stats.scratchBytes = static_cast<int64_t>(usage.scratchBytes);
+        }
+        stats.processCommitBytes = ProcessCommitBytes();
 
         for (int i = 0; i < MaxShadowViews; i++)
         {
             const ShadowView& view = g_shadowViews[i];
             if (view.input) stats.textureBytes += static_cast<int64_t>(view.input.width) * view.input.height * 16;
             if (view.mask) stats.textureBytes += static_cast<int64_t>(view.mask.width) * view.mask.height;
+            if (view.guide) stats.textureBytes += static_cast<int64_t>(view.guide.width) * view.guide.height * 8;
             if (g_debugViews[i].output) stats.textureBytes += static_cast<int64_t>(g_debugViews[i].output.width) * g_debugViews[i].output.height * 16;
         }
 
@@ -2808,10 +3155,49 @@ namespace
         return true;
     }
 
+    // NRD's matrices (column vectors, column-major) for a frame camera: view space z forward (positive depth), and clip
+    // y flipped, as our textures store the bottom row first (NRD's uv from clip has y down)
+    void NrdMatrices(const FrameCamera& camera, float viewToClip[16], float worldToView[16])
+    {
+        const float p00 = camera.projection[0], p11 = camera.projection[1], p02 = camera.projection[2], p12 = camera.projection[3];
+        const float rows[4][4] = {
+            { p00, 0.0f, -p02, 0.0f },
+            { 0.0f, -p11, p12, 0.0f },
+            { 0.0f, 0.0f, 0.0f, std::max(camera.cameraPos[3], 0.01f) }, // infinite far plane, depth = near / z
+            { 0.0f, 0.0f, 1.0f, 0.0f },
+        };
+
+        // Camera space (Unity: z backward) = R^T (p - c), then z flipped
+        float view[4][4] = {};
+        for (int i = 0; i < 3; i++)
+        {
+            const float sign = i == 2 ? -1.0f : 1.0f;
+            for (int j = 0; j < 3; j++)
+                view[i][j] = sign * camera.cameraToWorld[j * 4 + i];
+            view[i][3] = -(view[i][0] * camera.cameraPos[0] + view[i][1] * camera.cameraPos[1] + view[i][2] * camera.cameraPos[2]);
+        }
+        view[3][3] = 1.0f;
+
+        for (int column = 0; column < 4; column++)
+            for (int row = 0; row < 4; row++)
+            {
+                viewToClip[column * 4 + row] = rows[row][column];
+                worldToView[column * 4 + row] = view[row][column];
+            }
+    }
+
+    ID3D12Resource* NativeResource(nvrhi::ITexture* texture)
+    {
+        return static_cast<ID3D12Resource*>(static_cast<void*>(texture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)));
+    }
+
     // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
     // mask, D3D11 copies it back into Unity's mask texture. The shared fence orders both directions on the GPU.
-    void RenderShadows(int index)
+    // data: the view index, + (frame slot + 1) << 8 (KSPRT_CommitShadowFrame)
+    void RenderShadows(intptr_t data)
     {
+        const int index = static_cast<int>(data & 0xFF);
+        const int slot = static_cast<int>((data >> 8) & 0xFF) - 1;
         if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
             return;
 
@@ -2819,10 +3205,16 @@ namespace
         CollectRetired();
 
         ShadowConstants constants = {};
-        if (!UpdateShadowView(index, constants))
+        if (!UpdateShadowView(index, slot, constants))
             return;
 
         ShadowView& view = g_shadowViews[index];
+
+        if (g_sigma.load())
+        {
+            constants.flags |= 1u; // FlagSigma
+            if (g_guideDebugMode.load() == GuideDebugPenumbra) constants.flags |= 2u; // FlagShowPenumbra
+        }
 
         DebugConstants debugConstants = {};
         bool debug = UpdateDebugView(index, debugConstants);
@@ -2833,12 +3225,13 @@ namespace
         UpdateSceneReadbacks(ready, readyTextures);
 
         KSPD3D12_CopyToShared(view.input.shared.get());
+        if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
         KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
         BeginTimers();
 
-        BuildScene(ready, readyTextures);
+        BuildScene(ready, readyTextures, index, g_frameInstancesWanted);
         if (!g_tlas || !g_geometryBuffer || !g_uvPool.buffer)
         {
             EndTimers();
@@ -2850,7 +3243,15 @@ namespace
         // Everything the rays read has to be ready (TLAS build, uploads of geometry infos, pools and textures), issued now
         // since automatic barriers are off for the dispatches
         g_commandList->setAccelStructState(g_tlas, nvrhi::ResourceStates::AccelStructRead);
+        if (!g_blueNoiseData.empty())
+        {
+            g_commandList->writeTexture(g_blueNoise, 0, 0, g_blueNoiseData.data(), static_cast<size_t>(BlueNoiseSize) * 2 * sizeof(float));
+            g_blueNoiseData.clear();
+        }
+        g_commandList->setTextureState(g_blueNoise, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
         g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
+        if (g_prevTransformBuffer)
+            g_commandList->setBufferState(g_prevTransformBuffer, nvrhi::ResourceStates::ShaderResource);
         g_commandList->setBufferState(g_uvPool.buffer, nvrhi::ResourceStates::ShaderResource);
         for (nvrhi::ITexture* texture : g_newTextures)
             g_commandList->setTextureState(texture, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
@@ -2865,7 +3266,9 @@ namespace
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(4, g_blueNoise))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.penumbra))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
                 g_shadowLayout);
             view.boundVersion = g_bindingsVersion;
@@ -2887,11 +3290,70 @@ namespace
         debug = debug && debugView.bindings;
 
         g_commandList->setEnableAutomaticBarriers(false); // shared textures, see CreateSharedTexture
-        BeginSection(GpuShadows);
-        g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(view.bindings).addBindingSet(g_textureTable));
-        g_commandList->setPushConstants(&constants, sizeof(constants));
-        g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
-        EndSection(GpuShadows);
+
+        // Denoiser guides, before the shadow rays: a guide debug view replaces the mask (the shared mask can't take a
+        // UAV barrier between two dispatches writing it)
+        const FrameCamera& camera = g_frameCameras[index];
+        const int guideDebugMode = g_guideDebugMode.load();
+        bool guidesDebug = false, guidesRan = false;
+        if (view.guide && camera.valid && g_guidesPipeline && g_prevTransformBuffer)
+        {
+            if (!view.guideBindings || view.guideBoundVersion != g_bindingsVersion)
+            {
+                view.guideBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                    .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
+                    .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_uvPool.buffer, g_uvPool.format))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(4, view.guide.texture))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, g_prevTransformBuffer))
+                    .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.viewZ))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.normalRoughness))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(2, view.motion))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(3, view.mask.texture))
+                    .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, g_guidesConstants)),
+                    g_guidesLayout);
+                view.guideBoundVersion = g_bindingsVersion;
+            }
+
+            if (view.guideBindings)
+            {
+                GuideConstants guide = {};
+                memcpy(guide.projection, camera.projection, sizeof(guide.projection));
+                memcpy(guide.cameraPos, camera.cameraPos, sizeof(guide.cameraPos));
+                memcpy(guide.cameraToWorld, camera.cameraToWorld, sizeof(guide.cameraToWorld));
+                memcpy(guide.prevViewProj, view.prevViewProj, sizeof(guide.prevViewProj));
+                memcpy(guide.lightDir, constants.lightDir, sizeof(guide.lightDir));
+                guide.debugMode = guideDebugMode < GuideDebugPenumbra ? static_cast<uint32_t>(std::max(0, guideDebugMode)) : 0u;
+                guide.width = constants.width;
+                guide.height = constants.height;
+                guide.hasPrev = view.hasPrev ? 1u : 0u;
+                g_commandList->writeBuffer(g_guidesConstants, &guide, sizeof(guide));
+
+                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_guidesPipeline).addBindingSet(view.guideBindings).addBindingSet(g_textureTable));
+                g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+
+                memcpy(view.prevViewProj, camera.viewProj, sizeof(view.prevViewProj));
+                view.hasPrev = true;
+                guidesRan = true;
+                guidesDebug = guideDebugMode > 0 && guideDebugMode < GuideDebugPenumbra;
+            }
+        }
+
+        // SIGMA denoises the single ray: the shadow rays leave the mask to SigmaResolve.hlsl
+        const bool denoise = (constants.flags & 1u) && !(constants.flags & 2u) && guidesRan && view.sigmaOutput &&
+                             g_resolvePipeline && !view.sigmaFailed;
+        if (denoise) constants.flags |= 4u; // FlagNoMask
+
+        if (!guidesDebug)
+        {
+            BeginSection(GpuShadows);
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(view.bindings).addBindingSet(g_textureTable));
+            g_commandList->setPushConstants(&constants, sizeof(constants));
+            g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+            EndSection(GpuShadows);
+        }
 
         if (debug)
         {
@@ -2900,6 +3362,97 @@ namespace
             g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
             g_commandList->dispatch((debugConstants.width + 7) / 8, (debugConstants.height + 7) / 8);
             EndSection(GpuDebug);
+        }
+
+        if (denoise && !guidesDebug)
+        {
+            Denoiser::Frame frame;
+            frame.width = static_cast<uint16_t>(constants.width);
+            frame.height = static_cast<uint16_t>(constants.height);
+            NrdMatrices(camera, frame.viewToClip, frame.worldToView);
+            if (view.sigmaHistory)
+            {
+                memcpy(frame.viewToClipPrev, view.sigmaPrevViewToClip, sizeof(frame.viewToClipPrev));
+                memcpy(frame.worldToViewPrev, view.sigmaPrevWorldToView, sizeof(frame.worldToViewPrev));
+            }
+            else
+            {
+                memcpy(frame.viewToClipPrev, frame.viewToClip, sizeof(frame.viewToClipPrev));
+                memcpy(frame.worldToViewPrev, frame.worldToView, sizeof(frame.worldToViewPrev));
+            }
+            memcpy(frame.lightDirection, constants.lightDir, sizeof(frame.lightDirection));
+            frame.frameIndex = view.sigmaFrame++;
+            {
+                std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
+                frame.planeDistanceSensitivity = g_sigmaTuning.planeDistanceSensitivity;
+                frame.maxStabilizedFrameNum = camera.stabilizedFrames >= 0
+                    ? std::min(g_sigmaTuning.maxStabilizedFrameNum, static_cast<uint32_t>(camera.stabilizedFrames))
+                    : g_sigmaTuning.maxStabilizedFrameNum;
+                frame.disocclusionThreshold = g_sigmaTuning.disocclusionThreshold;
+                frame.splitScreen = g_sigmaTuning.splitScreen;
+            }
+            frame.restart = !view.sigmaHistory;
+            frame.viewZ = NativeResource(view.viewZ);
+            frame.normalRoughness = NativeResource(view.normalRoughness);
+            frame.motion = NativeResource(view.motion);
+            frame.penumbra = NativeResource(view.penumbra);
+            frame.output = NativeResource(view.sigmaOutput);
+
+            BeginSection(GpuDenoise);
+            g_commandList->commitBarriers();
+            auto* native = static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(
+                g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
+
+            std::string error;
+            bool denoised = Denoiser::Denoise(index, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
+
+            // NRD bound its own descriptor heaps and pipelines
+            g_commandList->clearState();
+
+            if (denoised)
+            {
+                // SIGMA's last pass wrote its output as a UAV, read as a UAV next: no transition to order them
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                native->ResourceBarrier(1, &barrier);
+
+                if (!view.resolveBindings || !view.sigmaHistory)
+                {
+                    view.resolveBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
+                        .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.sigmaOutput))
+                        .addItem(nvrhi::BindingSetItem::PushConstants(0, 8)),
+                        g_resolveLayout);
+                }
+
+                const uint32_t size[2] = { constants.width, constants.height };
+                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_resolvePipeline).addBindingSet(view.resolveBindings));
+                g_commandList->setPushConstants(size, sizeof(size));
+                g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+
+                memcpy(view.sigmaPrevViewToClip, frame.viewToClip, sizeof(view.sigmaPrevViewToClip));
+                memcpy(view.sigmaPrevWorldToView, frame.worldToView, sizeof(view.sigmaPrevWorldToView));
+                view.sigmaHistory = true;
+            }
+            else
+            {
+                // The mask wasn't written this frame: the raw rays again from the next one
+                Log("shadow view " + std::to_string(index) + ": SIGMA failed (" + error + "), raw shadow rays instead");
+                view.sigmaFailed = true;
+            }
+            EndSection(GpuDenoise);
+        }
+        else
+        {
+            // Diagnostics: a frame without denoising (the history restarts afterwards: a visible pop)
+            if (view.sigmaHistory && (constants.flags & 1u) && view.historyResetLogs < 40)
+            {
+                view.historyResetLogs++;
+                Log("shadow view " + std::to_string(index) + ": SIGMA skipped a frame (guides " + (guidesRan ? "ran" : "didn't run") +
+                    ", camera " + (camera.valid ? "valid" : "invalid") + ", guides debug " + (guidesDebug ? "on" : "off") + "), history restarts");
+            }
+            view.sigmaHistory = false; // history restarts when denoising resumes
         }
 
         g_commandList->setEnableAutomaticBarriers(true);
@@ -2939,6 +3492,8 @@ namespace
             { "ShadowRays", g_ShadowRaysCS, sizeof(g_ShadowRaysCS), std::addressof(g_shadowShader), std::addressof(g_shadowPipeline), g_shadowLayout, true },
             { "WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS), std::addressof(g_debugShader), std::addressof(g_debugPipeline), g_debugLayout, true },
             { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
+            { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
+            { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
         };
 
         std::string report;
@@ -2986,7 +3541,7 @@ namespace
 
         switch (eventId)
         {
-        case RenderEvent_Shadows: RenderShadows(static_cast<int>(reinterpret_cast<intptr_t>(data))); break;
+        case RenderEvent_Shadows: RenderShadows(reinterpret_cast<intptr_t>(data)); break;
         default: break;
         }
     }
@@ -3040,6 +3595,9 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
     if (!CreateShadowPipeline())
         return Fail("shadow pipeline creation failed");
 
+    // NRD (SIGMA shadow denoiser): an instance per shadow view, created at its first denoised frame
+    Log(Denoiser::LibraryInfo() + " linked, SIGMA shadow denoiser available");
+
     g_status = "NVRHI on " + deviceInfo;
     return true;
 }
@@ -3083,29 +3641,103 @@ KSPRT_EXPORT void KSPRT_SetTestPatternTarget(void* d3d11Texture)
         g_clearTestTarget.store(true);
 }
 
-// Shadow view (one per camera, 0..7): Unity's ray origin texture (ARGBFloat RenderTexture) and shadow mask
-// (R8 RenderTexture, same size), both GetNativeTexturePtr. Adopted on the render thread at the view's next shadow
+// Shadow view (one per camera, 0..7): Unity's ray origin texture (ARGBFloat RenderTexture, w = linear view depth),
+// shadow mask (R8 RenderTexture, same size) and optional denoiser guides (ARGBHalf, same size: world normal), all
+// GetNativeTexturePtr. Adopted on the render thread at the view's next shadow
 // event. nullptr releases the view.
-KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTexture)
+KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTexture, void* guideTexture)
 {
     if (view < 0 || view >= MaxShadowViews) return;
 
     auto* input = static_cast<ID3D11Texture2D*>(inputTexture);
     auto* mask = static_cast<ID3D11Texture2D*>(maskTexture);
+    auto* guide = static_cast<ID3D11Texture2D*>(guideTexture);
     if (input) input->AddRef();
     if (mask) mask->AddRef();
+    if (guide) guide->AddRef();
 
     std::lock_guard<std::mutex> lock(g_shadowMutex);
     ShadowViewRequest& request = g_shadowRequests[view];
     if (request.input) request.input->Release();
     if (request.mask) request.mask->Release();
+    if (request.guide) request.guide->Release();
     request.input = input;
     request.mask = mask;
+    request.guide = guide;
     request.pending = true;
 }
 
-// Per view shadow parameters: direction towards the light (world space, normalized) and maximum ray length
-KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, float lightZ, float maxDistance)
+// Camera of a shadow view for the denoiser guides (main thread, every frame): projection P[0][0], P[1][1], P[0][2],
+// P[1][2]; position xyz + near plane; camera to world 3x3 rotation, row major; projection * world to camera (GL
+// convention, non jittered), 4x4 row major
+KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const float* cameraPos, const float* cameraToWorld, const float* viewProj)
+{
+    if (view < 0 || view >= MaxShadowViews || !projection || !cameraPos || !cameraToWorld || !viewProj) return;
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    ShadowViewRequest& request = g_shadowRequests[view];
+    request.hasCamera = true;
+    memcpy(request.projection, projection, sizeof(request.projection));
+    memcpy(request.cameraPos, cameraPos, sizeof(request.cameraPos));
+    for (int row = 0; row < 3; row++)
+    {
+        for (int column = 0; column < 3; column++)
+            request.cameraToWorld[row * 4 + column] = cameraToWorld[row * 3 + column];
+        request.cameraToWorld[row * 4 + 3] = 0.0f;
+    }
+    memcpy(request.viewProj, viewProj, sizeof(request.viewProj));
+}
+
+// Snapshots the view's current parameters and camera for this frame's render event, returns the slot to pass with it
+KSPRT_EXPORT int KSPRT_CommitShadowFrame(int view)
+{
+    if (view < 0 || view >= MaxShadowViews) return -1;
+
+    uint64_t instancesGeneration;
+    {
+        std::lock_guard<std::mutex> sceneLock(g_sceneMutex);
+        instancesGeneration = g_instancesGeneration;
+    }
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    const int slot = g_shadowFrameNext[view];
+    g_shadowFrameNext[view] = (slot + 1) % ShadowFrameSlots;
+
+    ShadowViewRequest& frame = g_shadowFrames[view][slot];
+    frame = g_shadowRequests[view];
+    frame.input = frame.mask = frame.guide = nullptr; // textures stay with the request
+    frame.pending = false;
+    frame.instancesGeneration = instancesGeneration;
+    return slot;
+}
+
+// SIGMA tuning: plane distance sensitivity, stabilized frames (0-7), disocclusion threshold, split screen (0-1, noisy
+// input left of it)
+KSPRT_EXPORT void KSPRT_SetSigmaSettings(float planeDistanceSensitivity, int maxStabilizedFrameNum, float disocclusionThreshold, float splitScreen)
+{
+    std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
+    g_sigmaTuning.planeDistanceSensitivity = std::max(planeDistanceSensitivity, 0.0f);
+    g_sigmaTuning.maxStabilizedFrameNum = static_cast<uint32_t>(std::clamp(maxStabilizedFrameNum, 0, 7));
+    g_sigmaTuning.disocclusionThreshold = std::max(disocclusionThreshold, 0.0f);
+    g_sigmaTuning.splitScreen = std::clamp(splitScreen, 0.0f, 1.0f);
+}
+
+// Shadow rays in SIGMA mode: one ray per pixel, closest occluder, penumbra for NRD SIGMA
+KSPRT_EXPORT void KSPRT_SetSigma(bool enabled)
+{
+    g_sigma.store(enabled);
+}
+
+// Denoiser guide debug view, replacing the shadow mask: 0 off, 1 motion, 2 normals, 3 depth, 4 primary ray hit,
+// 5 penumbra (SIGMA mode)
+KSPRT_EXPORT void KSPRT_SetGuideDebugMode(int mode)
+{
+    g_guideDebugMode.store(mode);
+}
+
+// Per view shadow parameters: direction towards the light (world space, normalized), maximum ray length, the sun's
+// apparent angular radius (radians, 0 = hard shadows) and the rays per pixel spread over its disc
+KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples)
 {
     if (view < 0 || view >= MaxShadowViews) return;
 
@@ -3115,6 +3747,18 @@ KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, fl
     request.lightDir[1] = lightY;
     request.lightDir[2] = lightZ;
     request.maxDistance = maxDistance;
+    request.sunRadius = sunRadius;
+    request.samples = samples;
+}
+
+// SIGMA's stabilized frames for a view this frame, at most the setting (-1: the setting). Lowered while the sun turns
+// relative to the vessel: its shadows slide over surfaces the motion vectors follow, the history would lag behind
+KSPRT_EXPORT void KSPRT_SetShadowStabilization(int view, int frames)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    g_shadowRequests[view].stabilizedFrames = frames;
 }
 
 // World debug view of a shadow view: Unity's output texture (ARGBFloat RenderTexture, GetNativeTexturePtr), adopted
@@ -3365,6 +4009,8 @@ KSPRT_EXPORT void KSPRT_SetInstances(const InstanceData* instances, int count)
     std::lock_guard<std::mutex> lock(g_sceneMutex);
     g_instances.assign(instances, instances + (count > 0 && instances ? count : 0));
     g_instancesGeneration++;
+    g_instanceHistory.emplace_back(g_instancesGeneration, g_instances);
+    while (g_instanceHistory.size() > InstanceHistory) g_instanceHistory.pop_front();
 }
 
 // Enables the D3D12 debug layer for the next KSPRT_Initialize (slow, development only)

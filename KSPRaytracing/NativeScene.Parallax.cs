@@ -468,6 +468,7 @@ namespace KSPRaytracing
                     meshId = group.id,
                     mask = RaytracingScene.MaskScenery,
                     materialSet = group.materialSet,
+                    key = ScatterKey(group.id),
                 };
                 frameSources.Add(group.pickSource);
             }

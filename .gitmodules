@@ -1,3 +1,9 @@
 [submodule "native/external/nvrhi"]
 	path = native/external/nvrhi
 	url = https://github.com/NVIDIA-RTX/NVRHI.git
+[submodule "native/external/NRD"]
+	path = native/external/NRD
+	url = https://github.com/NVIDIA-RTX/NRD.git
+[submodule "native/external/NRI"]
+	path = native/external/NRI
+	url = https://github.com/NVIDIA-RTX/NRI.git
