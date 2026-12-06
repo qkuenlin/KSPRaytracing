@@ -24,8 +24,8 @@ Texture2D<float2> BlueNoise : register(t5);     // 64x64 tile, two independent c
 Texture2D<float4> Environment : register(t7);   // lat-long, u = atan2(x, z), v = asin(y) (bottom row first)
 
 RWTexture2D<float4> Output : register(u0);
-RWTexture2D<float4> RelaxIn0 : register(u1);    // IN_DIFF_RADIANCE_HITDIST, or IN_DIFF_SH0 (FlagSh)
-RWTexture2D<float4> RelaxIn1 : register(u2);    // IN_DIFF_SH1 (FlagSh)
+RWTexture2D<float4> RelaxIn0 : register(u1);    // IN_DIFF/SPEC_RADIANCE_HITDIST, or IN_DIFF/SPEC_SH0 (FlagSh)
+RWTexture2D<float4> RelaxIn1 : register(u2);    // IN_DIFF/SPEC_SH1 (FlagSh)
 
 struct Constants
 {
@@ -46,7 +46,7 @@ struct Constants
 };
 
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
-static const uint FlagSh = 2;      // ReLAX diffuse SH inputs (with FlagDenoise)
+static const uint FlagSh = 2;      // ReLAX SH inputs (with FlagDenoise; diffuse or specular, the same packing)
 static const uint FlagSpecular = 4; // specular highlights at the hits (HitBrdf)
 static const uint FlagReflection = 8; // GGX lobe around the view's reflection instead of the cosine lobe
 

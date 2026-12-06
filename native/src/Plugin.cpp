@@ -259,6 +259,16 @@ namespace
         float padding2;
     };
 
+    // GIResolve.hlsl
+    struct GIResolveConstants
+    {
+        uint32_t width, height; // trace resolution
+        uint32_t sh;            // 0 radiance, 1 diffuse SH, 2 specular SH
+        uint32_t scale;
+        float cameraPos[3];     // world space (specular SH's view direction)
+        float padding;
+    };
+
     // GIDownsample.hlsl and GIUpsample.hlsl
     struct GIScaleConstants
     {
@@ -1449,7 +1459,7 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
-            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 16)));
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIResolveConstants))));
         g_giResolvePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
             .setComputeShader(g_giResolveShader)
             .addBindingLayout(g_giResolveLayout));
@@ -4046,7 +4056,7 @@ namespace
 
     // Render thread, inside RenderShadows after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
     // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame. index: GIViewSlot,
-    // settings.mode: Denoiser::GIRelaxSpecular for the reflections.
+    // settings.mode: Denoiser::GIRelaxSpecular or GIRelaxSpecularSh for the reflections.
     void DenoiseGI(int index, GIView& giView, ShadowView& view, const FrameCamera& camera, const GIDenoiserSettings& settings)
     {
         const uint32_t width = giView.traceWidth, height = giView.traceHeight;
@@ -4124,13 +4134,18 @@ namespace
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(0, low ? giView.low.Get() : giView.output.texture.Get()))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxOut0))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxOut1))
-                    .addItem(nvrhi::BindingSetItem::PushConstants(0, 16)),
+                    .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIResolveConstants))),
                     g_giResolveLayout);
             }
 
-            const uint32_t resolve[4] = { width, height, settings.mode == Denoiser::GIRelaxSh ? 1u : 0u, giView.scale };
+            GIResolveConstants resolve = {};
+            resolve.width = width;
+            resolve.height = height;
+            resolve.sh = settings.mode == Denoiser::GIRelaxSh ? 1u : settings.mode == Denoiser::GIRelaxSpecularSh ? 2u : 0u;
+            resolve.scale = giView.scale;
+            memcpy(resolve.cameraPos, camera.cameraPos, sizeof(resolve.cameraPos));
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giResolvePipeline).addBindingSet(giView.resolveBindings));
-            g_commandList->setPushConstants(resolve, sizeof(resolve));
+            g_commandList->setPushConstants(&resolve, sizeof(resolve));
             g_commandList->dispatch((width + 7) / 8, (height + 7) / 8);
 
             memcpy(giView.relaxPrevViewToClip, frame.viewToClip, sizeof(giView.relaxPrevViewToClip));
@@ -4404,7 +4419,7 @@ namespace
             std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
             reflectionDenoiser = g_reflectionDenoiser;
         }
-        if (reflectionDenoiser.mode != 0) reflectionDenoiser.mode = Denoiser::GIRelaxSpecular;
+        // (KSPRT_SetReflectionDenoiser stores the specular modes already)
         const GIDenoiserSettings* denoiserOf[2] = { &giDenoiser, &reflectionDenoiser };
         bool giDenoiseOf[2] = {};
         for (int kind = 0; kind < 2; kind++)
@@ -4415,7 +4430,7 @@ namespace
             const int mode = denoiserOf[kind]->mode;
             giDenoiseOf[kind] = mode != 0 && guidesRan && !guidesDebug && g_giResolvePipeline && !giView.relaxFailed;
             if (giDenoiseOf[kind])
-                giConstants.flags = 1u | (mode == Denoiser::GIRelaxSh ? 2u : 0u); // FlagDenoise, FlagSh
+                giConstants.flags = 1u | (mode == Denoiser::GIRelaxSh || mode == Denoiser::GIRelaxSpecularSh ? 2u : 0u); // FlagDenoise, FlagSh
             if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
             if (kind == 1) giConstants.flags |= 8u;           // FlagReflection
             memcpy(giConstants.cameraPos, camera.cameraPos, sizeof(giConstants.cameraPos));
@@ -4975,11 +4990,12 @@ KSPRT_EXPORT void KSPRT_SetGIDenoiser(int mode, int maxAccumulatedFrames, float 
     g_giDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
 }
 
-// RT reflections' denoiser: mode 0 off (raw rays), else ReLAX specular. Its history length and pre-blur radius.
+// RT reflections' denoiser: mode 0 off (raw rays), 1 ReLAX specular, 2 ReLAX specular SH (spherical gaussian, resolved
+// per pixel with NRD_SG_ResolveSpecular). Its history length and pre-blur radius.
 KSPRT_EXPORT void KSPRT_SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
 {
     std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
-    g_reflectionDenoiser.mode = mode != 0 ? Denoiser::GIRelaxSpecular : 0;
+    g_reflectionDenoiser.mode = mode == 2 ? Denoiser::GIRelaxSpecularSh : mode == 1 ? Denoiser::GIRelaxSpecular : 0;
     g_reflectionDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
     g_reflectionDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
 }

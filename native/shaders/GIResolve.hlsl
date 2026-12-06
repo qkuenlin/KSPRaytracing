@@ -1,7 +1,8 @@
 // Writes NRD ReLAX's denoised diffuse GI into the GI output (the format IndirectRays.hlsl writes when not denoised):
 // rgb = radiance back in gamma space (as KSP renders), w = 1, 0 on sky.
 // ReLAX diffuse: its radiance as is. ReLAX diffuse SH: the denoised spherical gaussian resolved against the pixel's own
-// normal (recovers the normal map's detail the blur lost).
+// normal (recovers the normal map's detail the blur lost). ReLAX specular SH (the reflections): resolved with
+// NRD_SG_ResolveSpecular against the pixel's normal, view direction and roughness (guide w = 1 + smoothness).
 // ReLAX's outputs are read through UAVs: they stay in the UNORDERED_ACCESS state NRD left them in.
 
 #include "NRD.hlsli"
@@ -9,16 +10,21 @@
 Texture2D<float4> Input : register(t0); // ray origins, w = 0 on sky
 Texture2D<float4> Guide : register(t1); // world normals, w = 0 on sky
 RWTexture2D<float4> Output : register(u0);
-RWTexture2D<float4> RelaxOut0 : register(u1); // OUT_DIFF_RADIANCE_HITDIST or OUT_DIFF_SH0
-RWTexture2D<float4> RelaxOut1 : register(u2); // OUT_DIFF_SH1
+RWTexture2D<float4> RelaxOut0 : register(u1); // OUT_DIFF/SPEC_RADIANCE_HITDIST or OUT_DIFF/SPEC_SH0
+RWTexture2D<float4> RelaxOut1 : register(u2); // OUT_DIFF/SPEC_SH1
 
 struct Constants
 {
     uint width;
     uint height;
-    uint sh; // 1: ReLAX diffuse SH
+    uint sh; // 1: ReLAX diffuse SH, 2: ReLAX specular SH
     uint scale; // render pixels per traced pixel (IndirectRays.hlsl): width and height are the trace resolution
+    float3 cameraPos; // world space (specular SH's view direction)
+    float padding;
 };
+
+static const uint ShDiffuse = 1;
+static const uint ShSpecular = 2;
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
@@ -39,7 +45,15 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     float3 radiance;
-    if (g_Constants.sh != 0)
+    if (g_Constants.sh == ShSpecular)
+    {
+        float3 normal = normalize(guide.xyz);
+        float3 view = normalize(g_Constants.cameraPos - Input[source].xyz);
+        float roughness = 1.0 - saturate(guide.w - 1.0); // NRD's linear roughness: Unity's perceptual roughness
+        NRD_SG sg = RELAX_BackEnd_UnpackSh(RelaxOut0[id.xy], RelaxOut1[id.xy].xyz);
+        radiance = NRD_SG_ResolveSpecular(sg, normal, view, roughness);
+    }
+    else if (g_Constants.sh == ShDiffuse)
     {
         float3 normal = normalize(guide.xyz);
         NRD_SG sg = RELAX_BackEnd_UnpackSh(RelaxOut0[id.xy], RelaxOut1[id.xy].xyz);

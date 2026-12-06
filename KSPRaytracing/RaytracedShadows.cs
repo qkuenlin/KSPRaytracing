@@ -41,8 +41,9 @@ namespace KSPRaytracing
         public static bool ReflectionsDebugView = false;
         public static GIDebugMode ReflectionsMode = GIDebugMode.Result;
 
-        // Their own denoiser (ReLAX specular, or Off) and tuning
-        public enum ReflectionsDenoiserMode { Off, ReLAX }
+        // Their own denoiser (ReLAX specular; SH: spherical gaussian resolved per pixel with NRD_SG_ResolveSpecular, keeps
+        // the normal maps' detail) and tuning, keep in sync with KSPRT_SetReflectionDenoiser
+        public enum ReflectionsDenoiserMode { Off, ReLAX, ReLAXSH }
         public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReLAX;
         public static int ReflectionsAccumulatedFrames = 30;
         public static float ReflectionsPrepassBlur = 30f;

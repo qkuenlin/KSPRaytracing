@@ -449,7 +449,7 @@ namespace KSPRaytracing
             if (Initialized && setReflectionParams != null) setReflectionParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
         }
 
-        // RT reflections' denoiser, every view: 0 off, 1 ReLAX specular
+        // RT reflections' denoiser, every view: 0 off, 1 ReLAX specular, 2 ReLAX specular SH
         public static void SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
         {
             if (Initialized && setReflectionDenoiser != null) setReflectionDenoiser(mode, maxAccumulatedFrames, prepassBlurRadius);

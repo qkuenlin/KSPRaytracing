@@ -249,7 +249,8 @@ namespace KSPRaytracing
             {
                 rows.Add(Stat("RT reflections", Ms(reflTotal)));
                 rows.Add(Stat("rays", Ms(reflRays), reflPixels > 0 ? $"{reflRays * 1e6 / reflPixels:F2} ns per pixel" : "", 1));
-                rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracedShadows.ReflectionsDenoiser != RaytracedShadows.ReflectionsDenoiserMode.Off ? "ReLAX specular" : "Off", 1));
+                rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH ? "ReLAX specular SH"
+                              : RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAX ? "ReLAX specular" : "Off", 1));
                 if (reflUpsample > 0f) rows.Add(Stat("upsample", Ms(reflUpsample), "", 1));
             }
             rows.Add(Stat("TLAS build", Ms(s.gpuTlasMs / n)));

@@ -186,8 +186,8 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
 bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
                          const GIFrame& frame, std::string& error)
 {
-    const bool sh = frame.mode == GIRelaxSh;
-    const bool specular = frame.mode == GIRelaxSpecular;
+    const bool sh = frame.mode == GIRelaxSh || frame.mode == GIRelaxSpecularSh;
+    const bool specular = frame.mode == GIRelaxSpecular || frame.mode == GIRelaxSpecularSh;
     if (view < 0 || view >= MaxViews || !frame.viewZ || !frame.normalRoughness || !frame.motion || !frame.in0 || !frame.out0 ||
         (sh && (!frame.in1 || !frame.out1)))
     {
@@ -201,9 +201,11 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
     {
         if (instance.integration) instance.integration->Destroy();
         instance = ViewInstance();
-        const nrd::DenoiserDesc denoiser = { RelaxIdentifier, specular ? nrd::Denoiser::RELAX_SPECULAR
-                                                                       : sh ? nrd::Denoiser::RELAX_DIFFUSE_SH : nrd::Denoiser::RELAX_DIFFUSE };
-        const char* name = specular ? "KSPRaytracing ReLAX specular" : sh ? "KSPRaytracing ReLAX SH" : "KSPRaytracing ReLAX";
+        const nrd::Denoiser kind = specular ? (sh ? nrd::Denoiser::RELAX_SPECULAR_SH : nrd::Denoiser::RELAX_SPECULAR)
+                                            : (sh ? nrd::Denoiser::RELAX_DIFFUSE_SH : nrd::Denoiser::RELAX_DIFFUSE);
+        const nrd::DenoiserDesc denoiser = { RelaxIdentifier, kind };
+        const char* name = specular ? (sh ? "KSPRaytracing ReLAX specular SH" : "KSPRaytracing ReLAX specular")
+                                    : (sh ? "KSPRaytracing ReLAX SH" : "KSPRaytracing ReLAX");
         if (!CreateInstance(instance, device, queue, frame.width, frame.height, denoiser, name, error))
             return false;
         instance.kind = frame.mode;
@@ -241,7 +243,14 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
     SetResource(snapshot, nrd::ResourceType::IN_VIEWZ, frame.viewZ);
     SetResource(snapshot, nrd::ResourceType::IN_NORMAL_ROUGHNESS, frame.normalRoughness);
     SetResource(snapshot, nrd::ResourceType::IN_MV, frame.motion);
-    if (specular)
+    if (specular && sh)
+    {
+        SetResource(snapshot, nrd::ResourceType::IN_SPEC_SH0, frame.in0);
+        SetResource(snapshot, nrd::ResourceType::IN_SPEC_SH1, frame.in1);
+        SetResource(snapshot, nrd::ResourceType::OUT_SPEC_SH0, frame.out0);
+        SetResource(snapshot, nrd::ResourceType::OUT_SPEC_SH1, frame.out1);
+    }
+    else if (specular)
     {
         SetResource(snapshot, nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, frame.in0);
         SetResource(snapshot, nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, frame.out0);
