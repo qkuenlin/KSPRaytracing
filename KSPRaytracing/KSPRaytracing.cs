@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using UnityEngine;
@@ -29,7 +30,11 @@ namespace KSPRaytracing
         long statsGIPixels;
         int statsGIViews, statsGIFrames;
         NativePlugin.Stats statsSum;
-        string statsText = "", statsDetails = "";
+        string statsText = "";
+        // The stats tab: sections of rows (name, value, details), rebuilt every StatsInterval
+        struct StatRow { public bool section; public string label, value, note; public int indent; }
+        List<StatRow> statRows = new List<StatRow>();
+        GUIStyle statValueStyle, statNoteStyle, statSectionValueStyle;
         GUIStyle crosshairStyle;
 
         void Start()
@@ -123,6 +128,7 @@ namespace KSPRaytracing
             SceneManager.sceneLoaded -= OnSceneLoaded;
             SceneManager.sceneLoaded -= OnSceneLoadedNative;
             GameEvents.OnCameraChange.Remove(OnCameraChange);
+            IVALightmap.Restore();
         }
 
         void Update()
@@ -141,6 +147,7 @@ namespace KSPRaytracing
 
             // Our deferred reflections pass (the ray traced GI in the render) while the GI is applied
             DeferredLighting.Update(RaytracedShadows.Enabled && RaytracedShadows.NativeMode && RaytracedShadows.ApplyGI);
+            IVALightmap.Update();
         }
 
         void UpdateStats()
@@ -172,6 +179,7 @@ namespace KSPRaytracing
                 statsSum.gpuDenoiseMs += stats.gpuDenoiseMs;
                 statsSum.gpuGIMs += stats.gpuGIMs;
                 statsSum.gpuGIDenoiseMs += stats.gpuGIDenoiseMs;
+                statsSum.gpuGIUpsampleMs += stats.gpuGIUpsampleMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -184,8 +192,7 @@ namespace KSPRaytracing
 
             float average = statsFrameSum / statsFrames;
             statsText = $"{1000f / average:F0} FPS, {average:F1} ms (worst {statsWorst:F1} ms)";
-            statsDetails = statsNativeFrames > 0 ? FormatNativeStats(stats, statsNativeFrames) : "";
-            if (statsGIFrames > 0) statsDetails += "\n" + FormatGIStats(statsNativeFrames > 0 ? statsNativeFrames : statsFrames, statsTime);
+            statRows = BuildStatRows(stats, statsNativeFrames, statsTime);
             statsGISkyMs = statsGIEnvironmentMs = statsGILightsMs = 0;
             statsGIPixels = 0;
             statsGIViews = statsGIFrames = 0;
@@ -196,50 +203,84 @@ namespace KSPRaytracing
             statsSum = default(NativePlugin.Stats);
         }
 
-        string FormatNativeStats(NativePlugin.Stats latest, int frames)
+        static StatRow StatSection(string title, string total = "") => new StatRow { section = true, label = title, value = total };
+        static StatRow Stat(string label, string value, string note = "", int indent = 0) => new StatRow { label = label, value = value, note = note, indent = indent };
+        static string Ms(double ms) => $"{ms:F2} ms";
+
+        // Averages over the interval (frames: with native stats), sizes and counts the latest
+        List<StatRow> BuildStatRows(NativePlugin.Stats latest, int frames, float seconds)
         {
+            var rows = new List<StatRow>();
+            if (frames <= 0) return rows;
             float n = frames;
             var s = statsSum;
+            bool gi = statsGIFrames > 0;
+            float giRays = s.gpuGIMs / n, giDenoise = s.gpuGIDenoiseMs / n, giUpsample = s.gpuGIUpsampleMs / n;
+            float giTotal = giRays + giDenoise + giUpsample;
+            double giPixels = gi ? statsGIPixels / (double)statsGIFrames : 0.0;
 
-            return
-                $"Native GPU: {s.gpuTotalMs / n:F2} ms\n" +
-                $"  shadow rays {s.gpuShadowsMs / n:F2}, TLAS {s.gpuTlasMs / n:F2}\n" +
-                $"  skinning + refit {s.gpuSkinningMs / n:F2} ({s.posed / n:F0} posed: {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds)\n" +
-                $"  mesh BLAS builds {s.gpuMeshBuildsMs / n:F2} ({s.blasBuilds / n:F1} per frame)" +
-                (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") +
-                (s.gpuDenoiseMs > 0f ? $"\n  SIGMA denoiser {s.gpuDenoiseMs / n:F2}" : "") +
-                (s.gpuGIMs + s.gpuGIDenoiseMs > 0f ? $"\n  RTGI {(s.gpuGIMs + s.gpuGIDenoiseMs) / n:F2} (see below)" : "") + "\n" +
-                $"Scene: {latest.tlasInstances} instances in the TLAS" + (latest.missingInstances > 0 ? $" ({latest.missingInstances} waiting)" : "") + "\n" +
-                $"  {latest.staticMeshes} meshes, {latest.skinnedMeshes} skinned meshes for {latest.skinnedInstances} skinned renderers" +
-                (latest.pendingReadbacks > 0 ? $"\n  {latest.pendingReadbacks} meshes being read back" : "") + "\n" +
-                $"CPU: update {statsUpdateMsSum / n:F2} ms per frame ({NativeScene.SourceCount} renderers, {NativeScene.SkinnedSourceCount} skinned)\n" +
-                $"  scan {NativeScene.LastScanMs:F1} ms over {NativeScene.LastScanFrames} frames (collect {NativeScene.LastScanFindMs:F1} ms, {NativeScene.LastScanRenderers} candidates)\n" +
-                $"  candidates: {SceneRenderers.GroupCount} groups, {SceneRenderers.SnapshotCount} scene snapshot, {SceneRenderers.TerrainCount} terrain quads\n" +
-                $"GPU memory: {Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)}\n" +
-                $"  BLAS {Megabytes(latest.staticBlasBytes)}, geometry {Megabytes(latest.staticGeometryBytes)}, skinned {Megabytes(latest.skinnedBytes)}\n" +
-                $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}\n" +
-                $"  NVRHI upload {Megabytes(latest.uploadBytes)}, scratch {Megabytes(latest.scratchBytes)}\n" +
-                $"KSP committed memory: {Megabytes(latest.processCommitBytes)}";
-        }
+            // GPU: the plugin's passes, per frame
+            rows.Add(StatSection("GPU", Ms(s.gpuTotalMs / n)));
+            rows.Add(Stat("Shadow rays", Ms(s.gpuShadowsMs / n)));
+            if (s.gpuDenoiseMs > 0f) rows.Add(Stat("SIGMA denoiser", Ms(s.gpuDenoiseMs / n)));
+            if (giTotal > 0f)
+            {
+                rows.Add(Stat("RTGI", Ms(giTotal)));
+                rows.Add(Stat("rays", Ms(giRays), giPixels > 0 ? $"{giRays * 1e6 / giPixels:F2} ns per pixel" : "", 1));
+                rows.Add(Stat("denoiser", Ms(giDenoise), RaytracedShadows.GIDenoiser.ToString(), 1));
+                if (giUpsample > 0f) rows.Add(Stat("upsample", Ms(giUpsample), "", 1));
+            }
+            else
+            {
+                rows.Add(Stat("RTGI", "off", "not applied, no GI debug view"));
+            }
+            rows.Add(Stat("TLAS build", Ms(s.gpuTlasMs / n)));
+            rows.Add(Stat("Skinning", Ms(s.gpuSkinningMs / n), $"{s.posed / n:F0} posed, {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds"));
+            rows.Add(Stat("Mesh BLAS builds", Ms(s.gpuMeshBuildsMs / n), $"{s.blasBuilds / n:F1} per frame"));
+            if (s.gpuDebugMs > 0f) rows.Add(Stat("World debug view", Ms(s.gpuDebugMs / n)));
 
-        // RTGI: GPU per stage (native timers), what is traced, and the main thread's share
-        string FormatGIStats(int frames, float seconds)
-        {
-            float n = frames;
-            var s = statsSum;
-            float rays = s.gpuGIMs / n, denoise = s.gpuGIDenoiseMs / n;
-            double pixels = statsGIPixels / (double)statsGIFrames;
-            double mraysPerSecond = statsGIPixels / Mathf.Max(seconds, 1e-3f) / 1e6;
-            string denoiser = RaytracedShadows.GIDenoiser.ToString();
+            // RTGI: what is traced
+            if (gi)
+            {
+                rows.Add(StatSection("RTGI"));
+                rows.Add(Stat("Resolution", RaytracedShadows.GIResolution.ToString(), $"{statsGIViews / (float)statsGIFrames:F1} views"));
+                rows.Add(Stat("Traced pixels", $"{giPixels / 1e6:F2} M", "per frame"));
+                rows.Add(Stat("Bounce rays", $"{statsGIPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s"));
+                rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
+                rows.Add(Stat("Sky", RaytracedShadows.GISky.ToString()));
+            }
 
-            return
-                $"RTGI GPU: {rays + denoise:F2} ms per frame\n" +
-                $"  rays {rays:F2}" + (pixels > 0 ? $" ({rays * 1e6 / pixels:F2} ns per pixel: bounce, sun and light shadows)" : "") + "\n" +
-                $"  denoiser {denoiser} {denoise:F2} (with the resolve)\n" +
-                $"  {statsGIViews / (float)statsGIFrames:F1} views, {pixels / 1e6:F2} Mpixels per frame, {mraysPerSecond:F0} M bounce rays/s\n" +
-                $"  {GILights.Count} point/spot lights{(GILights.Enabled ? "" : " (off)")}, sky {RaytracedShadows.GISky}\n" +
-                $"RTGI CPU: {(statsGIEnvironmentMs + statsGILightsMs) / statsGIFrames:F2} ms per frame\n" +
-                $"  environment {statsGIEnvironmentMs / statsGIFrames:F2} (sky capture {statsGISkyMs / statsGIFrames:F2}), lights {statsGILightsMs / statsGIFrames:F2}";
+            // CPU: the main thread's work, per frame
+            double update = statsUpdateMsSum / n;
+            double giCpu = gi ? (statsGIEnvironmentMs + statsGILightsMs) / statsGIFrames : 0.0;
+            rows.Add(StatSection("CPU", Ms(update + giCpu)));
+            rows.Add(Stat("Scene update", Ms(update), $"{NativeScene.SourceCount} renderers, {NativeScene.SkinnedSourceCount} skinned"));
+            if (gi)
+            {
+                rows.Add(Stat("RTGI environment", Ms(statsGIEnvironmentMs / statsGIFrames), $"sky capture {statsGISkyMs / statsGIFrames:F2} ms"));
+                rows.Add(Stat("RTGI lights", Ms(statsGILightsMs / statsGIFrames)));
+            }
+            rows.Add(Stat("Last scan", $"{NativeScene.LastScanMs:F1} ms", $"over {NativeScene.LastScanFrames} frames, collect {NativeScene.LastScanFindMs:F1} ms"));
+
+            // Scene
+            rows.Add(StatSection("Scene"));
+            rows.Add(Stat("TLAS instances", $"{latest.tlasInstances}", latest.missingInstances > 0 ? $"{latest.missingInstances} waiting" : ""));
+            rows.Add(Stat("Meshes", $"{latest.staticMeshes}", latest.pendingReadbacks > 0 ? $"{latest.pendingReadbacks} being read back" : ""));
+            rows.Add(Stat("Skinned meshes", $"{latest.skinnedMeshes}", $"{latest.skinnedInstances} renderers"));
+            rows.Add(Stat("Candidates", $"{NativeScene.LastScanRenderers}",
+                          $"{SceneRenderers.GroupCount} groups, {SceneRenderers.SnapshotCount} snapshot, {SceneRenderers.TerrainCount} terrain"));
+
+            // Memory
+            rows.Add(StatSection("GPU memory", Megabytes(latest.staticGeometryBytes + latest.staticBlasBytes + latest.skinnedBytes + latest.tlasBytes + latest.textureBytes)));
+            rows.Add(Stat("Textures", Megabytes(latest.textureBytes), "shared, GI and denoisers"));
+            rows.Add(Stat("BLAS", Megabytes(latest.staticBlasBytes)));
+            rows.Add(Stat("Geometry", Megabytes(latest.staticGeometryBytes)));
+            rows.Add(Stat("Skinned", Megabytes(latest.skinnedBytes)));
+            rows.Add(Stat("TLAS", Megabytes(latest.tlasBytes)));
+            rows.Add(Stat("NVRHI pools", Megabytes(latest.uploadBytes + latest.scratchBytes),
+                          $"upload {Megabytes(latest.uploadBytes)}, scratch {Megabytes(latest.scratchBytes)}"));
+            rows.Add(Stat("KSP committed", Megabytes(latest.processCommitBytes), "whole process"));
+            return rows;
         }
 
         // Master switch: off stops everything (no scene updates, no plugin events, no waits on D3D12) and, on D3D11,
@@ -606,6 +647,7 @@ namespace KSPRaytracing
             RaytracedShadows.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracedShadows.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
             GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
             RaytracedShadows.GISpecular = Toggle("Specular highlights at hits", RaytracedShadows.GISpecular);
+            RaytracedShadows.GIResolution = Cycle("Resolution (traced, denoised)", RaytracedShadows.GIResolution);
 
             Section("Denoiser");
             RaytracedShadows.GIDenoiser = Cycle("Denoiser", RaytracedShadows.GIDenoiser);
@@ -720,7 +762,42 @@ namespace KSPRaytracing
 
         void DrawStatsTab()
         {
-            GUILayout.Label(statsDetails.Length > 0 ? statsDetails : "No native stats yet");
+            if (statRows.Count == 0)
+            {
+                GUILayout.Label("No native stats yet");
+                return;
+            }
+
+            if (statValueStyle == null)
+            {
+                statValueStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleRight, wordWrap = false };
+                statSectionValueStyle = new GUIStyle(statValueStyle) { richText = true };
+                statNoteStyle = new GUIStyle(GUI.skin.label) { richText = true, wordWrap = false, clipping = TextClipping.Clip };
+            }
+            if (sectionStyle == null)
+                sectionStyle = new GUIStyle(GUI.skin.label) { richText = true };
+
+            const float labelWidth = 150f, valueWidth = 75f, indentWidth = 14f;
+            foreach (StatRow row in statRows)
+            {
+                GUILayout.BeginHorizontal();
+                if (row.section)
+                {
+                    GUILayout.Label("<b>" + row.label + "</b>", sectionStyle, GUILayout.Width(labelWidth + 8f));
+                    GUILayout.Label(row.value.Length > 0 ? "<b>" + row.value + "</b>" : "", statSectionValueStyle, GUILayout.Width(valueWidth));
+                }
+                else
+                {
+                    float indent = 8f + row.indent * indentWidth;
+                    GUILayout.Space(indent);
+                    GUILayout.Label(row.label, GUILayout.Width(labelWidth - indent + 8f));
+                    GUILayout.Label(row.value, statValueStyle, GUILayout.Width(valueWidth));
+                    GUILayout.Space(8f);
+                    if (row.note.Length > 0) GUILayout.Label("<color=#9a9a9a>" + row.note + "</color>", statNoteStyle);
+                }
+                GUILayout.FlexibleSpace();
+                GUILayout.EndHorizontal();
+            }
         }
     }
 }

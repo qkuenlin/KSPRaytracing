@@ -5,6 +5,8 @@
 // pixel's diffuse indirect light is its albedo times this), w = 1, 0 on sky. A new random pattern every frame.
 // Denoised (FlagDenoise): Output is left alone, the radiance goes to NRD ReLAX's inputs instead, in linear (KSP's values
 // are gamma space: averaging them there would darken the sparse bright hits), GIResolve.hlsl writes Output afterwards.
+// Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
+// (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
 
 #include "AlphaTest.hlsli"
 #include "Surface.hlsli"
@@ -33,7 +35,8 @@ struct Constants
     uint mode;          // RaytracedShadows.GIDebugMode
     uint flags;         // Flag*
     uint lightCount;
-    uint2 padding;
+    uint scale;         // render pixels per traced pixel, per axis (1: full resolution)
+    uint padding;
 };
 
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
@@ -101,8 +104,12 @@ void main(uint3 id : SV_DispatchThreadID)
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
-    float4 input = Input[id.xy];
-    float4 guide = Guide[id.xy];
+    // The traced pixel's source in the render resolution inputs: its block's center (GIUpsample.hlsl's convention)
+    uint2 inputSize;
+    Input.GetDimensions(inputSize.x, inputSize.y);
+    uint2 source = min(id.xy * g_Constants.scale + g_Constants.scale / 2, inputSize - 1);
+    float4 input = Input[source];
+    float4 guide = Guide[source];
     if (input.w <= 0.0 || guide.w <= 0.0 || dot(guide.xyz, guide.xyz) < 1e-6)
     {
         Write(id.xy, 0.0, 0.0, float3(0.0, 0.0, 1.0), false);

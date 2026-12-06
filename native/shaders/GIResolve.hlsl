@@ -17,7 +17,7 @@ struct Constants
     uint width;
     uint height;
     uint sh; // 1: ReLAX diffuse SH
-    uint padding;
+    uint scale; // render pixels per traced pixel (IndirectRays.hlsl): width and height are the trace resolution
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
@@ -28,8 +28,11 @@ void main(uint3 id : SV_DispatchThreadID)
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
-    float4 guide = Guide[id.xy];
-    if (Input[id.xy].w <= 0.0 || guide.w <= 0.0 || dot(guide.xyz, guide.xyz) < 1e-6)
+    uint2 inputSize;
+    Input.GetDimensions(inputSize.x, inputSize.y);
+    uint2 source = min(id.xy * g_Constants.scale + g_Constants.scale / 2, inputSize - 1);
+    float4 guide = Guide[source];
+    if (Input[source].w <= 0.0 || guide.w <= 0.0 || dot(guide.xyz, guide.xyz) < 1e-6)
     {
         Output[id.xy] = 0.0;
         return;

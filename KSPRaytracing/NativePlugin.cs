@@ -54,7 +54,7 @@ namespace KSPRaytracing
         public struct Stats
         {
             // GPU time per stage, last frame
-            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs;
+            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs, gpuGIUpsampleMs;
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -151,6 +151,7 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+        delegate void SetGIScaleFn(int scale);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGILightsFn([In] float[] lights, int count);
@@ -207,6 +208,7 @@ namespace KSPRaytracing
         static SetGIParamsFn setGIParams;
         static SetGIDenoiserFn setGIDenoiser;
         static SetGISpecularFn setGISpecular;
+        static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
         static readonly float[] debugProjection = new float[4], debugCameraPos = new float[4], debugCameraToWorld = new float[9];
 
@@ -295,6 +297,7 @@ namespace KSPRaytracing
             setGIParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetGIParams");
             setGIDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetGIDenoiser");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
@@ -437,6 +440,12 @@ namespace KSPRaytracing
         public static void SetGISpecular(bool enabled)
         {
             if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);
+        }
+
+        // RTGI resolution: render pixels per traced pixel, per axis (1 full resolution)
+        public static void SetGIScale(int scale)
+        {
+            if (Initialized && setGIScale != null) setGIScale(scale);
         }
 
         // Point and spot lights for the GI hits, 12 floats each (see GILights)

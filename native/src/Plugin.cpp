@@ -46,6 +46,8 @@
 #include "Guides.h"     // g_GuidesCS
 #include "SigmaResolve.h" // g_SigmaResolveCS
 #include "GIResolve.h"   // g_GIResolveCS
+#include "GIDownsample.h" // g_GIDownsampleCS
+#include "GIUpsample.h"   // g_GIUpsampleCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -251,7 +253,17 @@ namespace
         uint32_t mode; // RaytracedShadows.GIDebugMode
         uint32_t flags; // IndirectRays.hlsl Flag*
         uint32_t lightCount; // point and spot lights in the light buffer (KSPRT_SetGILights)
-        uint32_t padding[2];
+        uint32_t scale;      // render pixels per traced pixel, per axis (KSPRT_SetGIScale)
+        uint32_t padding;
+    };
+
+    // GIDownsample.hlsl and GIUpsample.hlsl
+    struct GIScaleConstants
+    {
+        uint32_t width, height;       // render resolution
+        uint32_t lowWidth, lowHeight; // trace resolution
+        uint32_t scale;
+        uint32_t padding[3];
     };
 
     struct GIView
@@ -261,7 +273,15 @@ namespace
         uint32_t boundVersion = 0;
         bool loggedNoGuide = false;
 
-        // ReLAX (RGBA16F, the output's size): inputs written by IndirectRays.hlsl, outputs (also its history) read by
+        // Trace resolution (EnsureGITargets): the render resolution divided by scale, rounded up. Below the render
+        // resolution the rays and ReLAX write low (the GI at the trace resolution), GIUpsample.hlsl the output, and
+        // ReLAX gets its guides at the trace resolution (GIDownsample.hlsl).
+        uint32_t scale = 0; // of the targets below, 0: not made yet
+        uint32_t traceWidth = 0, traceHeight = 0;
+        nvrhi::TextureHandle low, lowViewZ, lowNormalRoughness, lowMotion;
+        nvrhi::BindingSetHandle downsampleBindings, upsampleBindings;
+
+        // ReLAX (RGBA16F, the trace resolution): inputs written by IndirectRays.hlsl, outputs (also its history) read by
         // GIResolve.hlsl. Always there for the bindings.
         nvrhi::TextureHandle relaxIn0, relaxIn1, relaxOut0, relaxOut1;
         nvrhi::BindingSetHandle resolveBindings;
@@ -319,6 +339,13 @@ namespace
     nvrhi::ShaderHandle g_giResolveShader;
     nvrhi::BindingLayoutHandle g_giResolveLayout;
     nvrhi::ComputePipelineHandle g_giResolvePipeline;
+
+    // RTGI below the render resolution: render pixels per traced pixel, per axis (1 full, 2 a quarter of the rays, ...)
+    std::atomic<int> g_giScale { 2 };
+    constexpr int MaxGIScale = 8;
+    nvrhi::ShaderHandle g_giDownsampleShader, g_giUpsampleShader;
+    nvrhi::BindingLayoutHandle g_giDownsampleLayout, g_giUpsampleLayout;
+    nvrhi::ComputePipelineHandle g_giDownsamplePipeline, g_giUpsamplePipeline;
 
     // GI denoiser (debug window): 0 off, Denoiser::GIRelax, Denoiser::GIRelaxSh, and its tuning
     struct GIDenoiserSettings
@@ -918,7 +945,7 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -1115,6 +1142,12 @@ namespace
         g_giLayout = nullptr;
         g_giShader = nullptr;
         g_giResolvePipeline = nullptr;
+        g_giDownsamplePipeline = nullptr;
+        g_giDownsampleLayout = nullptr;
+        g_giDownsampleShader = nullptr;
+        g_giUpsamplePipeline = nullptr;
+        g_giUpsampleLayout = nullptr;
+        g_giUpsampleShader = nullptr;
         g_giResolveLayout = nullptr;
         g_giResolveShader = nullptr;
         g_giLightBuffer = nullptr;
@@ -1406,6 +1439,35 @@ namespace
             .setComputeShader(g_giResolveShader)
             .addBindingLayout(g_giResolveLayout));
         if (!g_giResolveShader || !g_giResolveLayout || !g_giResolvePipeline)
+            return false;
+
+        // RTGI below the render resolution: ReLAX's guides down (GIDownsample.hlsl), the GI up (GIUpsample.hlsl)
+        g_giDownsampleShader = LoadShader("GIDownsample", g_GIDownsampleCS, sizeof(g_GIDownsampleCS));
+        g_giDownsampleLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(4))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(5))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIScaleConstants))));
+        g_giDownsamplePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_giDownsampleShader)
+            .addBindingLayout(g_giDownsampleLayout));
+        g_giUpsampleShader = LoadShader("GIUpsample", g_GIUpsampleCS, sizeof(g_GIUpsampleCS));
+        g_giUpsampleLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIScaleConstants))));
+        g_giUpsamplePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_giUpsampleShader)
+            .addBindingLayout(g_giUpsampleLayout));
+        if (!g_giDownsampleShader || !g_giDownsampleLayout || !g_giDownsamplePipeline ||
+            !g_giUpsampleShader || !g_giUpsampleLayout || !g_giUpsamplePipeline)
             return false;
 
         g_skinningShader = LoadShader("Skinning", g_SkinningCS, sizeof(g_SkinningCS));
@@ -3675,7 +3737,13 @@ namespace
             if (g_debugViews[i].output) stats.textureBytes += static_cast<int64_t>(g_debugViews[i].output.width) * g_debugViews[i].output.height * 16;
             if (g_giViews[i].output) stats.textureBytes += static_cast<int64_t>(g_giViews[i].output.width) * g_giViews[i].output.height * 8;
             if (g_giViews[i].environment) stats.textureBytes += static_cast<int64_t>(g_giViews[i].environment.width) * g_giViews[i].environment.height * 8;
-            if (g_giViews[i].relaxIn0) stats.textureBytes += static_cast<int64_t>(g_giViews[i].output.width) * g_giViews[i].output.height * 8 * 4;
+            if (g_giViews[i].relaxIn0)
+            {
+                // ReLAX's 4 and the low GI (RGBA16F), the low guides (4 + 4 + 8 bytes)
+                const int64_t pixels = static_cast<int64_t>(g_giViews[i].traceWidth) * g_giViews[i].traceHeight;
+                stats.textureBytes += pixels * 8 * 4;
+                if (g_giViews[i].low) stats.textureBytes += pixels * (8 + 16);
+            }
         }
 
         std::lock_guard<std::mutex> lock(g_statsMutex);
@@ -3803,25 +3871,8 @@ namespace
                 CreateSharedTexture(output, true, name + " output", view.output) &&
                 CreateSharedTexture(environment, false, name + " environment", view.environment))
             {
-                auto target = [&](const char* label)
-                {
-                    return g_device->createTexture(nvrhi::TextureDesc()
-                        .setWidth(view.output.width).setHeight(view.output.height).setFormat(nvrhi::Format::RGBA16_FLOAT)
-                        .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
-                        .setDebugName(name + " " + label));
-                };
-                view.relaxIn0 = target("ReLAX in 0");
-                view.relaxIn1 = target("ReLAX in 1");
-                view.relaxOut0 = target("ReLAX out 0");
-                view.relaxOut1 = target("ReLAX out 1");
-                if (view.relaxIn0 && view.relaxIn1 && view.relaxOut0 && view.relaxOut1)
-                    Log(name + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " output and " +
-                        std::to_string(view.environment.width) + "x" + std::to_string(view.environment.height) + " environment created");
-                else
-                {
-                    Log(name + ": ReLAX textures failed");
-                    view = GIView();
-                }
+                Log(name + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " output and " +
+                    std::to_string(view.environment.width) + "x" + std::to_string(view.environment.height) + " environment created");
             }
             else
             {
@@ -3834,8 +3885,6 @@ namespace
         if (!enabled || !view.output || !view.environment)
             return false;
 
-        constants.width = view.output.width;
-        constants.height = view.output.height;
         static uint32_t frame = 0;
         constants.frame = frame++;
         return true;
@@ -3877,12 +3926,131 @@ namespace
         return static_cast<ID3D12Resource*>(static_cast<void*>(texture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)));
     }
 
+    // Orders every UAV access before it with every one after it (automatic barriers are off around the shadow and GI
+    // passes, their textures stay in UNORDERED_ACCESS)
+    void GlobalUavBarrier()
+    {
+        g_commandList->commitBarriers();
+        auto* native = static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(
+            g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        native->ResourceBarrier(1, &barrier);
+    }
+
+    // The GI view's targets at the trace resolution (g_giScale), made again when the scale or the output changes (the
+    // denoiser's history restarts), and the trace resolution in the constants. False if they can't be made.
+    bool EnsureGITargets(int index, GIView& view, GIConstants& constants)
+    {
+        const uint32_t scale = static_cast<uint32_t>(std::clamp(g_giScale.load(), 1, MaxGIScale));
+        const uint32_t width = (view.output.width + scale - 1) / scale, height = (view.output.height + scale - 1) / scale;
+        if (view.scale != scale || view.traceWidth != width || view.traceHeight != height)
+        {
+            if (view.relaxIn0)
+                g_device->waitForIdle(); // the previous ones may still be in use
+            view.relaxIn0 = view.relaxIn1 = view.relaxOut0 = view.relaxOut1 = nullptr;
+            view.low = view.lowViewZ = view.lowNormalRoughness = view.lowMotion = nullptr;
+            view.bindings = view.resolveBindings = view.downsampleBindings = view.upsampleBindings = nullptr;
+            view.relaxMode = 0;
+            view.relaxFailed = false;
+            view.scale = 0;
+
+            const std::string name = "GI view " + std::to_string(index);
+            auto target = [&](nvrhi::Format format, const char* label)
+            {
+                return g_device->createTexture(nvrhi::TextureDesc()
+                    .setWidth(width).setHeight(height).setFormat(format)
+                    .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                    .setDebugName(name + " " + label));
+            };
+            view.relaxIn0 = target(nvrhi::Format::RGBA16_FLOAT, "ReLAX in 0");
+            view.relaxIn1 = target(nvrhi::Format::RGBA16_FLOAT, "ReLAX in 1");
+            view.relaxOut0 = target(nvrhi::Format::RGBA16_FLOAT, "ReLAX out 0");
+            view.relaxOut1 = target(nvrhi::Format::RGBA16_FLOAT, "ReLAX out 1");
+            bool ok = view.relaxIn0 && view.relaxIn1 && view.relaxOut0 && view.relaxOut1;
+            if (scale > 1)
+            {
+                // Same formats as the render resolution guides (Guides.hlsl)
+                view.low = target(nvrhi::Format::RGBA16_FLOAT, "low GI");
+                view.lowViewZ = target(nvrhi::Format::R32_FLOAT, "low viewZ");
+                view.lowNormalRoughness = target(nvrhi::Format::R10G10B10A2_UNORM, "low normal roughness");
+                view.lowMotion = target(nvrhi::Format::RGBA16_FLOAT, "low motion");
+                ok = ok && view.low && view.lowViewZ && view.lowNormalRoughness && view.lowMotion;
+            }
+            if (!ok)
+            {
+                Log(name + ": trace resolution textures failed");
+                view.relaxIn0 = view.relaxIn1 = view.relaxOut0 = view.relaxOut1 = nullptr;
+                view.low = view.lowViewZ = view.lowNormalRoughness = view.lowMotion = nullptr;
+                view.traceWidth = view.traceHeight = 0;
+                return false;
+            }
+            view.scale = scale;
+            view.traceWidth = width;
+            view.traceHeight = height;
+            Log(name + ": traced at " + std::to_string(width) + "x" + std::to_string(height) + " (1/" + std::to_string(scale) +
+                " of " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " per axis)");
+        }
+
+        constants.width = view.traceWidth;
+        constants.height = view.traceHeight;
+        constants.scale = view.scale;
+        return true;
+    }
+
+    // Below the render resolution: the low resolution GI (raw rays or ReLAX's) into the GI output (GIUpsample.hlsl)
+    void UpsampleGI(GIView& giView, ShadowView& view)
+    {
+        if (!giView.upsampleBindings)
+        {
+            giView.upsampleBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(1, view.guide.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.low))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIScaleConstants))),
+                g_giUpsampleLayout);
+            if (!giView.upsampleBindings) return;
+        }
+
+        BeginSection(GpuGIUpsample);
+        GlobalUavBarrier();
+        const GIScaleConstants constants = { giView.output.width, giView.output.height, giView.traceWidth, giView.traceHeight, giView.scale, { 0, 0, 0 } };
+        g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giUpsamplePipeline).addBindingSet(giView.upsampleBindings));
+        g_commandList->setPushConstants(&constants, sizeof(constants));
+        g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
+        EndSection(GpuGIUpsample);
+    }
+
     // Render thread, inside RenderShadows after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
     // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame.
-    void DenoiseGI(int index, GIView& giView, const FrameCamera& camera, const GIDenoiserSettings& settings)
+    void DenoiseGI(int index, GIView& giView, ShadowView& view, const FrameCamera& camera, const GIDenoiserSettings& settings)
     {
-        ShadowView& view = g_shadowViews[index];
-        const uint32_t width = giView.output.width, height = giView.output.height;
+        const uint32_t width = giView.traceWidth, height = giView.traceHeight;
+        BeginSection(GpuGIDenoise);
+        const bool low = giView.scale > 1;
+        if (low)
+        {
+            // ReLAX's guides at the trace resolution, after Guides.hlsl wrote them
+            if (!giView.downsampleBindings)
+            {
+                giView.downsampleBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.viewZ))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.normalRoughness))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(2, view.motion))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(3, giView.lowViewZ))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(4, giView.lowNormalRoughness))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(5, giView.lowMotion))
+                    .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIScaleConstants))),
+                    g_giDownsampleLayout);
+            }
+            GlobalUavBarrier();
+            const GIScaleConstants scaleConstants = { view.input.width, view.input.height, width, height, giView.scale, { 0, 0, 0 } };
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giDownsamplePipeline).addBindingSet(giView.downsampleBindings));
+            g_commandList->setPushConstants(&scaleConstants, sizeof(scaleConstants));
+            g_commandList->dispatch((width + 7) / 8, (height + 7) / 8);
+            GlobalUavBarrier();
+        }
 
         Denoiser::GIFrame frame;
         frame.width = static_cast<uint16_t>(width);
@@ -3901,15 +4069,14 @@ namespace
             std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
             frame.disocclusionThreshold = g_sigmaTuning.disocclusionThreshold;
         }
-        frame.viewZ = NativeResource(view.viewZ);
-        frame.normalRoughness = NativeResource(view.normalRoughness);
-        frame.motion = NativeResource(view.motion);
+        frame.viewZ = NativeResource(low ? giView.lowViewZ.Get() : view.viewZ.Get());
+        frame.normalRoughness = NativeResource(low ? giView.lowNormalRoughness.Get() : view.normalRoughness.Get());
+        frame.motion = NativeResource(low ? giView.lowMotion.Get() : view.motion.Get());
         frame.in0 = NativeResource(giView.relaxIn0);
         frame.in1 = NativeResource(giView.relaxIn1);
         frame.out0 = NativeResource(giView.relaxOut0);
         frame.out1 = NativeResource(giView.relaxOut1);
 
-        BeginSection(GpuGIDenoise);
         g_commandList->commitBarriers();
         auto* native = static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(
             g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
@@ -3930,14 +4097,14 @@ namespace
                 giView.resolveBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
                     .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                     .addItem(nvrhi::BindingSetItem::Texture_SRV(1, view.guide.texture))
-                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, low ? giView.low.Get() : giView.output.texture.Get()))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxOut0))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxOut1))
                     .addItem(nvrhi::BindingSetItem::PushConstants(0, 16)),
                     g_giResolveLayout);
             }
 
-            const uint32_t resolve[4] = { width, height, settings.mode == Denoiser::GIRelaxSh ? 1u : 0u, 0u };
+            const uint32_t resolve[4] = { width, height, settings.mode == Denoiser::GIRelaxSh ? 1u : 0u, giView.scale };
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giResolvePipeline).addBindingSet(giView.resolveBindings));
             g_commandList->setPushConstants(resolve, sizeof(resolve));
             g_commandList->dispatch((width + 7) / 8, (height + 7) / 8);
@@ -3994,6 +4161,8 @@ namespace
             giView.loggedNoGuide = true;
             gi = false;
         }
+        if (gi && !EnsureGITargets(index, giView, giConstants))
+            gi = false;
 
         std::vector<MeshGeometry> ready;
         std::vector<TextureData> readyTextures;
@@ -4084,7 +4253,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(7, giView.environment.texture))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, g_giLightBuffer))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
-                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.scale > 1 ? giView.low.Get() : giView.output.texture.Get()))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxIn0))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxIn1))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIConstants))),
@@ -4297,9 +4466,11 @@ namespace
         }
 
         if (giDenoise)
-            DenoiseGI(index, giView, camera, giDenoiser);
+            DenoiseGI(index, giView, view, camera, giDenoiser);
         else if (gi)
             giView.relaxMode = 0; // history restarts when denoising resumes
+        if (gi && giView.scale > 1 && !(giDenoise && giView.relaxFailed))
+            UpsampleGI(giView, view);
 
         g_commandList->setEnableAutomaticBarriers(true);
         EndTimers();
@@ -4344,6 +4515,8 @@ namespace
             { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
             { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
             { "GIResolve", g_GIResolveCS, sizeof(g_GIResolveCS), std::addressof(g_giResolveShader), std::addressof(g_giResolvePipeline), g_giResolveLayout, false },
+            { "GIDownsample", g_GIDownsampleCS, sizeof(g_GIDownsampleCS), std::addressof(g_giDownsampleShader), std::addressof(g_giDownsamplePipeline), g_giDownsampleLayout, false },
+            { "GIUpsample", g_GIUpsampleCS, sizeof(g_GIUpsampleCS), std::addressof(g_giUpsampleShader), std::addressof(g_giUpsamplePipeline), g_giUpsampleLayout, false },
         };
 
         std::string report;
@@ -4714,6 +4887,12 @@ KSPRT_EXPORT void KSPRT_SetGIDenoiser(int mode, int maxAccumulatedFrames, float 
     g_giDenoiser.mode = mode == Denoiser::GIRelaxSh ? Denoiser::GIRelaxSh : mode == Denoiser::GIRelax ? Denoiser::GIRelax : 0;
     g_giDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
     g_giDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
+}
+
+// RTGI resolution: render pixels per traced pixel, per axis (1 full resolution, 2 a quarter of the rays, 4 a sixteenth)
+KSPRT_EXPORT void KSPRT_SetGIScale(int scale)
+{
+    g_giScale.store(std::clamp(scale, 1, MaxGIScale));
 }
 
 // Specular highlights (sun and lights) at the GI rays' hits, on by default

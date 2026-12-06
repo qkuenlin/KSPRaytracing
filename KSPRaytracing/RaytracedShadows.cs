@@ -29,7 +29,7 @@ namespace KSPRaytracing
 
         // RTGI in the final render (native mode, deferred cameras): the GI replaces Deferred's diffuse ambient in its
         // reflections pass (Internal-DeferredReflections reads _RTGITexture where useRTGIOnCurrentCamera is set)
-        public static bool ApplyGI = false;
+        public static bool ApplyGI = true;
         public static float GIExposure = 1f;
 
         // Keep in sync with IndirectRays.hlsl Mode*
@@ -49,6 +49,9 @@ namespace KSPRaytracing
         // GI denoiser (NRD ReLAX; SH: spherical gaussian resolved per pixel, keeps normal map detail), keep in sync with
         // Denoiser::GIMode
         public enum GIDenoiserMode { Off, ReLAX, ReLAXSH }
+        // RTGI resolution: the value is render pixels per traced pixel, per axis (KSPRT_SetGIScale, any integer up to 8)
+        public enum GIResolutionMode { Full = 1, Quarter = 2, Sixteenth = 4 }
+        public static GIResolutionMode GIResolution = GIResolutionMode.Quarter;
         public static GIDenoiserMode GIDenoiser = GIDenoiserMode.ReLAX;
         public static int GIAccumulatedFrames = 30;
         public static float GIPrepassBlur = 30f;
@@ -148,7 +151,6 @@ namespace KSPRaytracing
 
         static readonly int RTGITextureProperty = Shader.PropertyToID("_RTGITexture");
         static readonly int RTGIExposureProperty = Shader.PropertyToID("_RTGIExposure");
-        static readonly int RTGILightmapDimProperty = Shader.PropertyToID("_RTGILightmapDim"); // Deferred's KSP/InternalSpace
         static readonly int RTGIEnvironmentProperty = Shader.PropertyToID("_RTGIEnvironment");
         static readonly int RTDebugHasEnvironmentProperty = Shader.PropertyToID("_RTDebugHasEnvironment");
         static readonly int UseRTGIProperty = Shader.PropertyToID("useRTGIOnCurrentCamera");
@@ -416,8 +418,6 @@ namespace KSPRaytracing
 
         void OnPreRender()
         {
-            // The IVA lightmap as baked unless RTGI lights this IVA frame (RecordGI), set before the G-buffer pass
-            if (internalSpace) Shader.SetGlobalFloat(RTGILightmapDimProperty, 0f);
             if (shadowCommandBuffer == null) return;
 
             shadowCommandBuffer.Clear();
@@ -554,7 +554,8 @@ namespace KSPRaytracing
                 giTexture = Utils.CreateRenderTexture(inputTexture.width, inputTexture.height, RenderTextureFormat.ARGBHalf, true);
             }
             UpdateEnvironment();
-            GIStats.Pixels += (long)giTexture.width * giTexture.height;
+            int scale = Mathf.Max((int)GIResolution, 1);
+            GIStats.Pixels += (long)((giTexture.width + scale - 1) / scale) * ((giTexture.height + scale - 1) / scale); // traced
             GIStats.Views++;
             if (nativeGI != giTexture)
             {
@@ -565,11 +566,12 @@ namespace KSPRaytracing
             NativePlugin.SetGIParams(nativeView, true, GIDebugView ? (int)GIMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
             NativePlugin.SetGIDenoiser((int)GIDenoiser, GIAccumulatedFrames, GIPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
+            NativePlugin.SetGIScale(scale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             GILights.Update(SpaceToWorld.MultiplyPoint3x4(targetCamera.transform.position), light);
             GIStats.LightsMs += GIStats.Elapsed(lightsStart);
 
-            if (apply && internalSpace) Shader.SetGlobalFloat(RTGILightmapDimProperty, 1f - Mathf.Clamp01(GIIVALightmap));
+            if (apply && internalSpace) IVALightmap.Apply(GIIVALightmap); // before the IVA's G-buffer pass
             if (!GIDebugView) return apply;
 
             giMaterial.SetTexture(RTGITextureProperty, giTexture);

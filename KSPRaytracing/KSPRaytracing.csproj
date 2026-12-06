@@ -39,11 +39,13 @@
     <Reference Include="UnityEngine.InputLegacyModule"><HintPath>$(KSPManaged)\UnityEngine.InputLegacyModule.dll</HintPath><Private>False</Private></Reference>
     <Reference Include="UnityEngine.ImageConversionModule"><HintPath>$(KSPManaged)\UnityEngine.ImageConversionModule.dll</HintPath><Private>False</Private></Reference>
     <Reference Include="UnityEngine.VRModule"><HintPath>$(KSPManaged)\UnityEngine.VRModule.dll</HintPath><Private>False</Private></Reference>
+    <Reference Include="UnityEngine.TextRenderingModule"><HintPath>$(KSPManaged)\UnityEngine.TextRenderingModule.dll</HintPath><Private>False</Private></Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="DeferredLighting.cs" />
     <Compile Include="GILights.cs" />
     <Compile Include="GIStats.cs" />
+    <Compile Include="IVALightmap.cs" />
     <Compile Include="KSPRaytracing.cs" />
     <Compile Include="Settings.cs" />
     <Compile Include="ShaderLoader.cs" />
