@@ -1,6 +1,7 @@
 // Pass 0, ray origins for the shadow rays: world position reconstructed from the camera depth, pushed along the
 // surface normal and towards the light to avoid self-intersection, w = linear view depth (0 on sky).
-// Pass 1, guides for the native denoiser (NRD SIGMA): world space normal, w = 1 (0 on sky).
+// Pass 1, guides for the native passes (NRD, RTGI, RT reflections): world space normal, w = 1 + smoothness (0 on sky;
+// smoothness from the gbuffer in deferred rendering, 0 in forward).
 // Normals come from the gbuffer in deferred rendering (rotated from the camera's space: internal space for the IVA
 // camera), and are reconstructed from neighbouring depths in forward.
 Shader "KSPRaytracing/ShadowInputs"
@@ -10,6 +11,7 @@ Shader "KSPRaytracing/ShadowInputs"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             float4 _CameraDepthTexture_TexelSize;
+            sampler2D _CameraGBufferTexture1;
             sampler2D _CameraGBufferTexture2;
 
             float4x4 _RTShadowProjection;     // camera.projectionMatrix (non-GPU convention)
@@ -96,7 +98,8 @@ Shader "KSPRaytracing/ShadowInputs"
                 float3 viewPos = ViewPos(i.uv, eyeDepth, sky);
                 if (sky) return 0.0;
 
-                return float4(SurfaceNormal(i.uv, viewPos), 1.0);
+                float smoothness = _RTShadowUseGBufferNormals > 0.5 ? saturate(tex2D(_CameraGBufferTexture1, i.uv).a) : 0.0;
+                return float4(SurfaceNormal(i.uv, viewPos), 1.0 + smoothness);
             }
     ENDCG
 

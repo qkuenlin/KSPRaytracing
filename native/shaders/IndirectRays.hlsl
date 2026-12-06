@@ -5,12 +5,16 @@
 // pixel's diffuse indirect light is its albedo times this), w = 1, 0 on sky. A new random pattern every frame.
 // Denoised (FlagDenoise): Output is left alone, the radiance goes to NRD ReLAX's inputs instead, in linear (KSP's values
 // are gamma space: averaging them there would darken the sparse bright hits), GIResolve.hlsl writes Output afterwards.
+// Reflections (FlagReflection): the same, with the ray sampled from the GGX lobe of the pixel's view direction and
+// roughness (Guide w = 1 + smoothness) instead of the cosine lobe: rgb = the radiance averaged over the lobe (the
+// reflection probe's convention, the composite applies the environment BRDF), denoised by ReLAX specular.
 // Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
 // (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
 
 #include "AlphaTest.hlsli"
 #include "Surface.hlsli"
 #include "NRD.hlsli"
+#include "Sampling.hlsli"
 
 Texture2D<float4> Input : register(t0);         // the shadow pass's ray origins (ShadowInputs pass 0), w = 0 on sky
 RaytracingAccelerationStructure Scene : register(t1);
@@ -37,11 +41,14 @@ struct Constants
     uint lightCount;
     uint scale;         // render pixels per traced pixel, per axis (1: full resolution)
     uint padding;
+    float3 cameraPos;   // world space (FlagReflection's view direction)
+    float padding2;
 };
 
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
 static const uint FlagSh = 2;      // ReLAX diffuse SH inputs (with FlagDenoise)
 static const uint FlagSpecular = 4; // specular highlights at the hits (HitBrdf)
+static const uint FlagReflection = 8; // GGX lobe around the view's reflection instead of the cosine lobe
 
 // Diagnostics (RaytracedShadows.GIDebugMode): what the result is made of
 static const uint ModeResult = 0;
@@ -51,20 +58,11 @@ static const uint ModeHitSun = 3;      // the sun and lights on the surface hit,
 static const uint ModeHitEmission = 4; // emission of the surface hit, black on miss
 static const uint ModeEnvironment = 5; // the environment along the ray on miss, black on hit
 static const uint ModeNormal = 6;      // the G-buffer normal (guide) the rays are sampled around
+static const uint ModeSmoothness = 7;  // the G-buffer smoothness (guide w - 1) the reflection rays' lobe comes from
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
 static const float Pi = 3.14159265;
-
-// Orthonormal basis around n (Duff et al. 2017)
-void Basis(float3 n, out float3 t, out float3 b)
-{
-    float s = n.z >= 0.0 ? 1.0 : -1.0;
-    float a = -1.0 / (s + n.z);
-    float c = n.x * n.y * a;
-    t = float3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
-    b = float3(c, s + n.y * n.y * a, -n.y);
-}
 
 // Keep in sync with WorldDebug.shader pass 1
 float3 SampleEnvironment(float3 direction)
@@ -122,13 +120,32 @@ void main(uint3 id : SV_DispatchThreadID)
         Write(id.xy, normal * 0.5 + 0.5, g_Constants.maxDistance, normal, true);
         return;
     }
+    if (mode == ModeSmoothness)
+    {
+        Write(id.xy, saturate(guide.w - 1.0).xxx, g_Constants.maxDistance, normal, true);
+        return;
+    }
 
-    // Cosine distributed direction: the pixel's blue noise shifted along the R2 sequence by frame
-    float2 u = frac(BlueNoise[id.xy & 63] + float2(0.7548776662, 0.5698402910) * (float)(g_Constants.frame & 1023));
-    float r = sqrt(u.x), phi = 2.0 * Pi * u.y;
-    float3 tangent, bitangent;
-    Basis(normal, tangent, bitangent);
-    float3 direction = normalize(r * cos(phi) * tangent + r * sin(phi) * bitangent + sqrt(saturate(1.0 - u.x)) * normal);
+    // The pixel's blue noise shifted along the R2 sequence by frame (reflections: another part of the tile, so they
+    // don't follow the GI's pattern)
+    const bool reflection = (g_Constants.flags & FlagReflection) != 0;
+    uint2 noisePixel = reflection ? id.xy + uint2(32, 17) : id.xy;
+    float2 u = frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 1023));
+    float3 direction;
+    float coneAngle = 0.035; // the texture level of a wide ray: diffuse bounces don't need detail (about a 2 degree cone)
+    if (reflection)
+    {
+        // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
+        float smoothness = saturate(guide.w - 1.0);
+        float perceptualRoughness = 1.0 - smoothness;
+        float alpha = max(perceptualRoughness * perceptualRoughness, 0.002);
+        direction = SampleGGXReflection(normalize(g_Constants.cameraPos - input.xyz), normal, alpha, u);
+        coneAngle = clamp(alpha, 0.002, 0.035);
+    }
+    else
+    {
+        direction = SampleCosine(normal, u);
+    }
 
     RayDesc ray;
     ray.Origin = input.xyz;
@@ -153,12 +170,11 @@ void main(uint3 id : SV_DispatchThreadID)
     else
     {
         float t = query.CommittedRayT();
-        // The texture level of a wide ray: diffuse bounces don't need detail (about a 2 degree cone)
         Surface surface = GetSurface(query.CommittedInstanceIndex(), query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
                                      query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
                                      (float3x3)query.CommittedWorldToObject3x4(), direction,
                                      query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
-                                     t * 0.035);
+                                     t * coneAngle);
 
         float3 sun = 0.0;
         float nDotL = dot(surface.normal, g_Constants.lightDir);

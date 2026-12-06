@@ -55,6 +55,7 @@ namespace KSPRaytracing
         {
             // GPU time per stage, last frame
             public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs, gpuGIUpsampleMs;
+            public float gpuReflectionsMs, gpuReflectionsDenoiseMs, gpuReflectionsUpsampleMs;
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -204,9 +205,9 @@ namespace KSPRaytracing
         static SetSkinnedPoseFn setSkinnedPose;
         static SetDebugViewFn setDebugView;
         static SetDebugParamsFn setDebugParams;
-        static SetGIViewFn setGIView;
-        static SetGIParamsFn setGIParams;
-        static SetGIDenoiserFn setGIDenoiser;
+        static SetGIViewFn setGIView, setReflectionView;
+        static SetGIParamsFn setGIParams, setReflectionParams;
+        static SetGIDenoiserFn setGIDenoiser, setReflectionDenoiser;
         static SetGISpecularFn setGISpecular;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
@@ -295,7 +296,10 @@ namespace KSPRaytracing
             setDebugParams = GetExport<SetDebugParamsFn>(module, "KSPRT_SetDebugParams");
             setGIView = GetExport<SetGIViewFn>(module, "KSPRT_SetGIView");
             setGIParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetGIParams");
+            setReflectionView = GetExport<SetGIViewFn>(module, "KSPRT_SetReflectionView");
+            setReflectionParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetReflectionParams");
             setGIDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetGIDenoiser");
+            setReflectionDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetReflectionDenoiser");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
@@ -397,6 +401,7 @@ namespace KSPRaytracing
             SetShadowView(view, null, null, null);
             SetDebugView(view, null);
             SetGIView(view, null, null);
+            SetReflectionView(view, null, null);
             shadowViewsUsed[view] = false;
         }
 
@@ -428,6 +433,26 @@ namespace KSPRaytracing
         public static void SetGIParams(int view, bool enabled, int mode, Color sun, float maxDistance, float shadowMaxDistance)
         {
             if (Initialized) setGIParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
+        }
+
+        // RT reflections of a shadow view, as its GI view (same sizes and formats): rgb = the radiance averaged over the
+        // pixel's GGX lobe, w = 1, 0 on sky
+        public static void SetReflectionView(int view, RenderTexture output, RenderTexture environment)
+        {
+            if (Initialized && setReflectionView != null)
+                setReflectionView(view, output != null ? output.GetNativeTexturePtr() : IntPtr.Zero,
+                                  environment != null ? environment.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        public static void SetReflectionParams(int view, bool enabled, int mode, Color sun, float maxDistance, float shadowMaxDistance)
+        {
+            if (Initialized && setReflectionParams != null) setReflectionParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
+        }
+
+        // RT reflections' denoiser, every view: 0 off, 1 ReLAX specular
+        public static void SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
+        {
+            if (Initialized && setReflectionDenoiser != null) setReflectionDenoiser(mode, maxAccumulatedFrames, prepassBlurRadius);
         }
 
         // GI denoiser (NRD ReLAX), every view: 0 off, 1 ReLAX diffuse, 2 ReLAX diffuse SH

@@ -47,8 +47,9 @@ namespace Denoiser
     bool Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
                  const Frame& frame, std::string& error);
 
-    // One frame of ReLAX for a view's diffuse GI (IndirectRays.hlsl): same camera conventions and texture states as Frame.
-    enum GIMode { GIRelax = 1, GIRelaxSh = 2 };
+    // One frame of ReLAX for a view's diffuse GI or its reflections (IndirectRays.hlsl): same camera conventions and
+    // texture states as Frame. Diffuse (GIRelax, GIRelaxSh) and specular (GIRelaxSpecular) have their own instances.
+    enum GIMode { GIRelax = 1, GIRelaxSh = 2, GIRelaxSpecular = 3 };
     struct GIFrame
     {
         uint16_t width = 0, height = 0;
@@ -68,9 +69,9 @@ namespace Denoiser
         ID3D12Resource* viewZ = nullptr;
         ID3D12Resource* normalRoughness = nullptr;
         ID3D12Resource* motion = nullptr;
-        ID3D12Resource* in0 = nullptr;  // RGBA16F, IN_DIFF_RADIANCE_HITDIST or IN_DIFF_SH0
+        ID3D12Resource* in0 = nullptr;  // RGBA16F, IN_DIFF_RADIANCE_HITDIST, IN_DIFF_SH0 or IN_SPEC_RADIANCE_HITDIST
         ID3D12Resource* in1 = nullptr;  // RGBA16F, IN_DIFF_SH1 (SH mode)
-        ID3D12Resource* out0 = nullptr; // RGBA16F, OUT_DIFF_RADIANCE_HITDIST or OUT_DIFF_SH0
+        ID3D12Resource* out0 = nullptr; // RGBA16F, OUT_DIFF_RADIANCE_HITDIST, OUT_DIFF_SH0 or OUT_SPEC_RADIANCE_HITDIST
         ID3D12Resource* out1 = nullptr; // RGBA16F, OUT_DIFF_SH1 (SH mode)
     };
 

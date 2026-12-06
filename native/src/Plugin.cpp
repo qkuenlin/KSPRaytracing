@@ -255,6 +255,8 @@ namespace
         uint32_t lightCount; // point and spot lights in the light buffer (KSPRT_SetGILights)
         uint32_t scale;      // render pixels per traced pixel, per axis (KSPRT_SetGIScale)
         uint32_t padding;
+        float cameraPos[3];  // world space, set at the event (reflections' view direction)
+        float padding2;
     };
 
     // GIDownsample.hlsl and GIUpsample.hlsl
@@ -268,6 +270,7 @@ namespace
 
     struct GIView
     {
+        bool reflection = false; // the reflections' view (GIViewSlot), else the diffuse GI's
         SharedTexture output, environment;
         nvrhi::BindingSetHandle bindings;
         uint32_t boundVersion = 0;
@@ -312,8 +315,16 @@ namespace
     FrameCamera g_frameCameras[MaxShadowViews];
     DebugView g_debugViews[MaxShadowViews];
     DebugViewRequest g_debugRequests[MaxShadowViews];
-    GIView g_giViews[MaxShadowViews];
-    GIViewRequest g_giRequests[MaxShadowViews];
+    // RTGI and RT reflections, the same rays (IndirectRays.hlsl) from the same pixels: the diffuse GI of shadow view i
+    // at i, its reflections at MaxShadowViews + i (GIViewSlot)
+    constexpr int GIViewSlots = 2 * MaxShadowViews;
+    GIView g_giViews[GIViewSlots];
+    GIViewRequest g_giRequests[GIViewSlots];
+    int GIViewSlot(int view, bool reflection) { return view + (reflection ? MaxShadowViews : 0); }
+    std::string GIViewName(int slot)
+    {
+        return (slot >= MaxShadowViews ? "Reflection view " : "GI view ") + std::to_string(slot % MaxShadowViews);
+    }
     ShadowViewRequest g_shadowRequests[MaxShadowViews];
     std::mutex g_shadowMutex;
 
@@ -355,6 +366,7 @@ namespace
         float prepassBlurRadius = 30.0f;
     };
     GIDenoiserSettings g_giDenoiser;
+    GIDenoiserSettings g_reflectionDenoiser; // RT reflections: mode 0 off, else ReLAX specular (KSPRT_SetReflectionDenoiser)
     std::atomic<bool> g_giSpecular { true }; // specular highlights at the GI hits (KSPRT_SetGISpecular)
     std::mutex g_giDenoiserMutex;
 
@@ -945,7 +957,7 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuReflections, GpuReflectionsDenoise, GpuReflectionsUpsample, GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -1119,10 +1131,13 @@ namespace
             if (g_debugRequests[i].output) g_debugRequests[i].output->Release();
             g_debugRequests[i] = DebugViewRequest();
 
-            g_giViews[i] = GIView();
-            if (g_giRequests[i].output) g_giRequests[i].output->Release();
-            if (g_giRequests[i].environment) g_giRequests[i].environment->Release();
-            g_giRequests[i] = GIViewRequest();
+            for (int slot : { GIViewSlot(i, false), GIViewSlot(i, true) })
+            {
+                g_giViews[slot] = GIView();
+                if (g_giRequests[slot].output) g_giRequests[slot].output->Release();
+                if (g_giRequests[slot].environment) g_giRequests[slot].environment->Release();
+                g_giRequests[slot] = GIViewRequest();
+            }
         }
     }
 
@@ -3735,14 +3750,18 @@ namespace
             if (view.mask) stats.textureBytes += static_cast<int64_t>(view.mask.width) * view.mask.height;
             if (view.guide) stats.textureBytes += static_cast<int64_t>(view.guide.width) * view.guide.height * 8;
             if (g_debugViews[i].output) stats.textureBytes += static_cast<int64_t>(g_debugViews[i].output.width) * g_debugViews[i].output.height * 16;
-            if (g_giViews[i].output) stats.textureBytes += static_cast<int64_t>(g_giViews[i].output.width) * g_giViews[i].output.height * 8;
-            if (g_giViews[i].environment) stats.textureBytes += static_cast<int64_t>(g_giViews[i].environment.width) * g_giViews[i].environment.height * 8;
-            if (g_giViews[i].relaxIn0)
+            for (int slot : { GIViewSlot(i, false), GIViewSlot(i, true) })
             {
-                // ReLAX's 4 and the low GI (RGBA16F), the low guides (4 + 4 + 8 bytes)
-                const int64_t pixels = static_cast<int64_t>(g_giViews[i].traceWidth) * g_giViews[i].traceHeight;
-                stats.textureBytes += pixels * 8 * 4;
-                if (g_giViews[i].low) stats.textureBytes += pixels * (8 + 16);
+                const GIView& gi = g_giViews[slot];
+                if (gi.output) stats.textureBytes += static_cast<int64_t>(gi.output.width) * gi.output.height * 8;
+                if (gi.environment) stats.textureBytes += static_cast<int64_t>(gi.environment.width) * gi.environment.height * 8;
+                if (gi.relaxIn0)
+                {
+                    // ReLAX's 4 and the low GI (RGBA16F), the low guides (4 + 4 + 8 bytes)
+                    const int64_t pixels = static_cast<int64_t>(gi.traceWidth) * gi.traceHeight;
+                    stats.textureBytes += pixels * 8 * 4;
+                    if (gi.low) stats.textureBytes += pixels * (8 + 16);
+                }
             }
         }
 
@@ -3836,8 +3855,8 @@ namespace
         return true;
     }
 
-    // Render thread: picks up new textures and the parameters of a view's GI debug view, returns false when it isn't
-    // traced this frame
+    // Render thread: picks up new textures and the parameters of a GI or reflection view (slot: GIViewSlot), returns
+    // false when it isn't traced this frame
     bool UpdateGIView(int index, GIConstants& constants)
     {
         ID3D11Texture2D* output = nullptr;
@@ -3865,8 +3884,9 @@ namespace
             if (view.bindings)
                 g_device->waitForIdle(); // the previous shared textures may still be in use
             view = GIView();
+            view.reflection = index >= MaxShadowViews;
 
-            std::string name = "GI view " + std::to_string(index);
+            std::string name = GIViewName(index);
             if (output && environment &&
                 CreateSharedTexture(output, true, name + " output", view.output) &&
                 CreateSharedTexture(environment, false, name + " environment", view.environment))
@@ -3877,6 +3897,7 @@ namespace
             else
             {
                 view = GIView();
+                view.reflection = index >= MaxShadowViews;
             }
             if (output) output->Release();           // references taken in KSPRT_SetGIView
             if (environment) environment->Release();
@@ -3885,8 +3906,8 @@ namespace
         if (!enabled || !view.output || !view.environment)
             return false;
 
-        static uint32_t frame = 0;
-        constants.frame = frame++;
+        static uint32_t frames[GIViewSlots] = {};
+        constants.frame = frames[index]++;
         return true;
     }
 
@@ -3955,7 +3976,7 @@ namespace
             view.relaxFailed = false;
             view.scale = 0;
 
-            const std::string name = "GI view " + std::to_string(index);
+            const std::string name = GIViewName(index);
             auto target = [&](nvrhi::Format format, const char* label)
             {
                 return g_device->createTexture(nvrhi::TextureDesc()
@@ -4013,21 +4034,24 @@ namespace
             if (!giView.upsampleBindings) return;
         }
 
-        BeginSection(GpuGIUpsample);
+        const GpuSection section = giView.reflection ? GpuReflectionsUpsample : GpuGIUpsample;
+        BeginSection(section);
         GlobalUavBarrier();
         const GIScaleConstants constants = { giView.output.width, giView.output.height, giView.traceWidth, giView.traceHeight, giView.scale, { 0, 0, 0 } };
         g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giUpsamplePipeline).addBindingSet(giView.upsampleBindings));
         g_commandList->setPushConstants(&constants, sizeof(constants));
         g_commandList->dispatch((constants.width + 7) / 8, (constants.height + 7) / 8);
-        EndSection(GpuGIUpsample);
+        EndSection(section);
     }
 
     // Render thread, inside RenderShadows after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
-    // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame.
+    // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame. index: GIViewSlot,
+    // settings.mode: Denoiser::GIRelaxSpecular for the reflections.
     void DenoiseGI(int index, GIView& giView, ShadowView& view, const FrameCamera& camera, const GIDenoiserSettings& settings)
     {
         const uint32_t width = giView.traceWidth, height = giView.traceHeight;
-        BeginSection(GpuGIDenoise);
+        const GpuSection section = giView.reflection ? GpuReflectionsDenoise : GpuGIDenoise;
+        BeginSection(section);
         const bool low = giView.scale > 1;
         if (low)
         {
@@ -4082,7 +4106,7 @@ namespace
             g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
 
         std::string error;
-        bool denoised = Denoiser::DenoiseGI(index, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
+        bool denoised = Denoiser::DenoiseGI(index % MaxShadowViews, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
         g_commandList->clearState(); // NRD bound its own descriptor heaps and pipelines
 
         if (denoised)
@@ -4115,11 +4139,11 @@ namespace
         }
         else
         {
-            Log("GI view " + std::to_string(index) + ": ReLAX failed (" + error + "), raw GI rays instead");
+            Log(GIViewName(index) + ": ReLAX failed (" + error + "), raw rays instead");
             giView.relaxFailed = true;
             giView.relaxMode = 0;
         }
-        EndSection(GpuGIDenoise);
+        EndSection(section);
     }
 
     // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
@@ -4151,18 +4175,27 @@ namespace
         bool debug = UpdateDebugView(index, debugConstants);
         DebugView& debugView = g_debugViews[index];
 
-        GIConstants giConstants = {};
-        bool gi = UpdateGIView(index, giConstants);
-        GIView& giView = g_giViews[index];
-        if (gi && (!view.guide || giView.output.width != view.input.width || giView.output.height != view.input.height))
+        // The diffuse GI (kind 0) and the reflections (kind 1): the same passes on their own views
+        GIConstants giConstantsOf[2] = {};
+        bool giOf[2] = {};
+        GIView* giViewOf[2] = {};
+        for (int kind = 0; kind < 2; kind++)
         {
-            if (!giView.loggedNoGuide)
-                Log("GI view " + std::to_string(index) + ": needs the guide (normals) and the input's size, not traced");
-            giView.loggedNoGuide = true;
-            gi = false;
+            const int giSlot = GIViewSlot(index, kind == 1);
+            GIView& giView = g_giViews[giSlot];
+            giViewOf[kind] = &giView;
+            bool gi = UpdateGIView(giSlot, giConstantsOf[kind]);
+            if (gi && (!view.guide || giView.output.width != view.input.width || giView.output.height != view.input.height))
+            {
+                if (!giView.loggedNoGuide)
+                    Log(GIViewName(giSlot) + ": needs the guide (normals) and the input's size, not traced");
+                giView.loggedNoGuide = true;
+                gi = false;
+            }
+            if (gi && !EnsureGITargets(giSlot, giView, giConstantsOf[kind]))
+                gi = false;
+            giOf[kind] = gi;
         }
-        if (gi && !EnsureGITargets(index, giView, giConstants))
-            gi = false;
 
         std::vector<MeshGeometry> ready;
         std::vector<TextureData> readyTextures;
@@ -4170,7 +4203,8 @@ namespace
 
         KSPD3D12_CopyToShared(view.input.shared.get());
         if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
-        if (gi) KSPD3D12_CopyToShared(giView.environment.shared.get());
+        for (int kind = 0; kind < 2; kind++)
+            if (giOf[kind]) KSPD3D12_CopyToShared(giViewOf[kind]->environment.shared.get());
         KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
@@ -4239,8 +4273,11 @@ namespace
         }
         debug = debug && debugView.bindings;
 
-        if (gi && !g_instanceEmissiveBuffer) UploadInstanceEmissive();
-        if (gi && (!giView.bindings || giView.boundVersion != g_bindingsVersion))
+        if ((giOf[0] || giOf[1]) && !g_instanceEmissiveBuffer) UploadInstanceEmissive();
+        for (int kind = 0; kind < 2; kind++)
+        {
+        GIView& giView = *giViewOf[kind];
+        if (giOf[kind] && (!giView.bindings || giView.boundVersion != g_bindingsVersion))
         {
             giView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
@@ -4260,9 +4297,11 @@ namespace
                 g_giLayout);
             giView.boundVersion = g_bindingsVersion;
         }
-        gi = gi && giView.bindings;
+        giOf[kind] = giOf[kind] && giView.bindings;
+        }
+        const bool anyGI = giOf[0] || giOf[1];
 
-        if (gi || debug)
+        if (anyGI || debug)
         {
             std::lock_guard<std::mutex> lock(g_giLightMutex);
             if (g_giLightsChanged)
@@ -4274,7 +4313,7 @@ namespace
             }
             g_commandList->setBufferState(g_giLightBuffer, nvrhi::ResourceStates::ShaderResource);
             g_commandList->commitBarriers();
-            giConstants.lightCount = g_giLightCount;
+            giConstantsOf[0].lightCount = giConstantsOf[1].lightCount = g_giLightCount;
             debugConstants.lightCount = g_giLightCount;
         }
 
@@ -4359,19 +4398,35 @@ namespace
             std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
             giDenoiser = g_giDenoiser;
         }
-        const bool giDenoise = gi && giDenoiser.mode != 0 && guidesRan && !guidesDebug && g_giResolvePipeline && !giView.relaxFailed;
-        if (giDenoise)
-            giConstants.flags = 1u | (giDenoiser.mode == Denoiser::GIRelaxSh ? 2u : 0u); // FlagDenoise, FlagSh
-        if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
-
-        if (gi)
+        // The reflections: ReLAX specular, their own settings
+        GIDenoiserSettings reflectionDenoiser;
         {
+            std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
+            reflectionDenoiser = g_reflectionDenoiser;
+        }
+        if (reflectionDenoiser.mode != 0) reflectionDenoiser.mode = Denoiser::GIRelaxSpecular;
+        const GIDenoiserSettings* denoiserOf[2] = { &giDenoiser, &reflectionDenoiser };
+        bool giDenoiseOf[2] = {};
+        for (int kind = 0; kind < 2; kind++)
+        {
+            if (!giOf[kind]) continue;
+            GIView& giView = *giViewOf[kind];
+            GIConstants& giConstants = giConstantsOf[kind];
+            const int mode = denoiserOf[kind]->mode;
+            giDenoiseOf[kind] = mode != 0 && guidesRan && !guidesDebug && g_giResolvePipeline && !giView.relaxFailed;
+            if (giDenoiseOf[kind])
+                giConstants.flags = 1u | (mode == Denoiser::GIRelaxSh ? 2u : 0u); // FlagDenoise, FlagSh
+            if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
+            if (kind == 1) giConstants.flags |= 8u;           // FlagReflection
+            memcpy(giConstants.cameraPos, camera.cameraPos, sizeof(giConstants.cameraPos));
             memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
-            BeginSection(GpuGI);
+
+            const GpuSection section = kind == 1 ? GpuReflections : GpuGI;
+            BeginSection(section);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
             g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
             g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
-            EndSection(GpuGI);
+            EndSection(section);
         }
 
         if (denoise && !guidesDebug)
@@ -4465,12 +4520,17 @@ namespace
             view.sigmaHistory = false; // history restarts when denoising resumes
         }
 
-        if (giDenoise)
-            DenoiseGI(index, giView, view, camera, giDenoiser);
-        else if (gi)
-            giView.relaxMode = 0; // history restarts when denoising resumes
-        if (gi && giView.scale > 1 && !(giDenoise && giView.relaxFailed))
-            UpsampleGI(giView, view);
+        for (int kind = 0; kind < 2; kind++)
+        {
+            if (!giOf[kind]) continue;
+            GIView& giView = *giViewOf[kind];
+            if (giDenoiseOf[kind])
+                DenoiseGI(GIViewSlot(index, kind == 1), giView, view, camera, *denoiserOf[kind]);
+            else
+                giView.relaxMode = 0; // history restarts when denoising resumes
+            if (giView.scale > 1 && !(giDenoiseOf[kind] && giView.relaxFailed))
+                UpsampleGI(giView, view);
+        }
 
         g_commandList->setEnableAutomaticBarriers(true);
         EndTimers();
@@ -4481,8 +4541,8 @@ namespace
         KSPD3D12_CopyFromShared(view.mask.shared.get());
         if (debug)
             KSPD3D12_CopyFromShared(debugView.output.shared.get());
-        if (gi)
-            KSPD3D12_CopyFromShared(giView.output.shared.get());
+        for (int kind = 0; kind < 2; kind++)
+            if (giOf[kind]) KSPD3D12_CopyFromShared(giViewOf[kind]->output.shared.get());
 
         if (CheckDeviceLost())
             return;
@@ -4832,22 +4892,51 @@ KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const fl
 // GI debug view of a shadow view: Unity's output (ARGBHalf RenderTexture, the size of the shadow view's input) and
 // environment (lat-long ARGBHalf, copied to D3D12 at every traced event), adopted at the view's next shadow event.
 // nullptr releases them.
-KSPRT_EXPORT void KSPRT_SetGIView(int view, void* outputTexture, void* environmentTexture)
+namespace
 {
-    if (view < 0 || view >= MaxShadowViews) return;
-
+    void SetGIView(int slot, void* outputTexture, void* environmentTexture)
+    {
     auto* output = static_cast<ID3D11Texture2D*>(outputTexture);
     auto* environment = static_cast<ID3D11Texture2D*>(environmentTexture);
     if (output) output->AddRef();
     if (environment) environment->AddRef();
 
     std::lock_guard<std::mutex> lock(g_shadowMutex);
-    GIViewRequest& request = g_giRequests[view];
+    GIViewRequest& request = g_giRequests[slot];
     if (request.output) request.output->Release();
     if (request.environment) request.environment->Release();
     request.output = output;
     request.environment = environment;
     request.pending = true;
+    }
+
+    void SetGIParams(int slot, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
+    {
+        std::lock_guard<std::mutex> lock(g_shadowMutex);
+        GIViewRequest& request = g_giRequests[slot];
+        request.enabled = enabled != 0;
+        GIConstants& c = request.constants;
+        c.sunColor[0] = sunR;
+        c.sunColor[1] = sunG;
+        c.sunColor[2] = sunB;
+        c.maxDistance = maxDistance;
+        c.shadowMaxDistance = shadowMaxDistance;
+        c.mode = static_cast<uint32_t>(std::max(mode, 0));
+    }
+}
+
+KSPRT_EXPORT void KSPRT_SetGIView(int view, void* outputTexture, void* environmentTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    SetGIView(GIViewSlot(view, false), outputTexture, environmentTexture);
+}
+
+// RT reflections of a shadow view, as its GI view: Unity's output (ARGBHalf, the input's size: rgb = the radiance
+// averaged over the GGX lobe, w = 1, 0 on sky) and the environment the rays miss into
+KSPRT_EXPORT void KSPRT_SetReflectionView(int view, void* outputTexture, void* environmentTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    SetGIView(GIViewSlot(view, true), outputTexture, environmentTexture);
 }
 
 // Per frame GI debug view parameters (main thread). enabled = 0 stops tracing it. sun: the sun light's color *
@@ -4855,17 +4944,14 @@ KSPRT_EXPORT void KSPRT_SetGIView(int view, void* outputTexture, void* environme
 KSPRT_EXPORT void KSPRT_SetGIParams(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
 {
     if (view < 0 || view >= MaxShadowViews) return;
+    SetGIParams(GIViewSlot(view, false), enabled, mode, sunR, sunG, sunB, maxDistance, shadowMaxDistance);
+}
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    GIViewRequest& request = g_giRequests[view];
-    request.enabled = enabled != 0;
-    GIConstants& c = request.constants;
-    c.sunColor[0] = sunR;
-    c.sunColor[1] = sunG;
-    c.sunColor[2] = sunB;
-    c.maxDistance = maxDistance;
-    c.shadowMaxDistance = shadowMaxDistance;
-    c.mode = static_cast<uint32_t>(std::max(mode, 0));
+// Per frame reflection parameters (main thread), as KSPRT_SetGIParams
+KSPRT_EXPORT void KSPRT_SetReflectionParams(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    SetGIParams(GIViewSlot(view, true), enabled, mode, sunR, sunG, sunB, maxDistance, shadowMaxDistance);
 }
 
 // Point and spot lights for the GI hits (main thread, when they change): count lights of 12 floats, world space:
@@ -4887,6 +4973,15 @@ KSPRT_EXPORT void KSPRT_SetGIDenoiser(int mode, int maxAccumulatedFrames, float 
     g_giDenoiser.mode = mode == Denoiser::GIRelaxSh ? Denoiser::GIRelaxSh : mode == Denoiser::GIRelax ? Denoiser::GIRelax : 0;
     g_giDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
     g_giDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
+}
+
+// RT reflections' denoiser: mode 0 off (raw rays), else ReLAX specular. Its history length and pre-blur radius.
+KSPRT_EXPORT void KSPRT_SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
+{
+    std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
+    g_reflectionDenoiser.mode = mode != 0 ? Denoiser::GIRelaxSpecular : 0;
+    g_reflectionDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
+    g_reflectionDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
 }
 
 // RTGI resolution: render pixels per traced pixel, per axis (1 full resolution, 2 a quarter of the rays, 4 a sixteenth)

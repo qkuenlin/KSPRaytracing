@@ -6,12 +6,13 @@ namespace KSPRaytracing
     // The sky as a cubemap, for the GI rays that miss: KSP has no sky texture (its blue is Kerbin's atmosphere mesh drawn
     // by the scaled space camera, the "skybox" is the galaxy's stars), and its reflection probes don't see scaled
     // space. A hidden copy of the scaled space camera renders the atmospheres and the bodies (layers 9 and 10) into a
-    // small cubemap, one face per frame. Scaled space has the local world's axes: directions match. The sun's own mesh
+    // cubemap, one face per frame. Scaled space has the local world's axes: directions match. The sun's own mesh
     // is hidden during the capture (its light is traced directly). LDR, as the game's camera renders it (the atmosphere
     // shader's HDR output has huge values around the sun: fireflies in the one ray per pixel GI).
     public static class SkyCapture
     {
-        const int Size = 128;
+        // Per face: the RT reflections see it sharp (the GI a blurred level). One face rendered per frame.
+        public const int Size = 512;
         const int CullingMask = (1 << 9) | (1 << 10); // atmospheres, scaled bodies
 
         static Camera camera;

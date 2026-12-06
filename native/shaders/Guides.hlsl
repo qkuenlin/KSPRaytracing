@@ -128,7 +128,9 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 normal = guide.w > 0.0 ? normalize(guide.xyz) : -ray.Direction;
 
     OutViewZ[pixel] = eyeDepth;
-    OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, 1.0, 0.0);
+    // ShadowInputs' guide w = 1 + smoothness: NRD's linear roughness is Unity's perceptual roughness (1 - smoothness)
+    float roughness = guide.w > 0.0 ? saturate(2.0 - guide.w) : 1.0;
+    OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, roughness, 0.0);
     OutMotion[pixel] = float4(motion, 0.0);
 
     if (g_Constants.debugMode == 1) Mask[pixel] = saturate(length(motion.xy * float2(g_Constants.width, g_Constants.height)) / 32.0);

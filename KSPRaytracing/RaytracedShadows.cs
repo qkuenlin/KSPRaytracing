@@ -30,10 +30,26 @@ namespace KSPRaytracing
         // RTGI in the final render (native mode, deferred cameras): the GI replaces Deferred's diffuse ambient in its
         // reflections pass (Internal-DeferredReflections reads _RTGITexture where useRTGIOnCurrentCamera is set)
         public static bool ApplyGI = true;
+
+        // RT reflections in the final render (native mode, deferred cameras): the RTGI's rays sampled from the GGX lobe of
+        // each pixel's view and smoothness, denoised by ReLAX specular, replace the reflection probe's specular in the
+        // reflections pass (_RTReflectionTexture where useRTReflectionsOnCurrentCamera is set). Deferred's SSR is turned
+        // off meanwhile (DeferredSSR).
+        public static bool ApplyReflections = true;
+
+        // Replaces the screen with the RT reflections alone (traced for it even when not applied), as the GI debug view
+        public static bool ReflectionsDebugView = false;
+        public static GIDebugMode ReflectionsMode = GIDebugMode.Result;
+
+        // Their own denoiser (ReLAX specular, or Off) and tuning
+        public enum ReflectionsDenoiserMode { Off, ReLAX }
+        public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReLAX;
+        public static int ReflectionsAccumulatedFrames = 30;
+        public static float ReflectionsPrepassBlur = 30f;
         public static float GIExposure = 1f;
 
         // Keep in sync with IndirectRays.hlsl Mode*
-        public enum GIDebugMode { Result, Hits, HitAlbedo, HitSun, HitEmission, Environment, Normal }
+        public enum GIDebugMode { Result, Hits, HitAlbedo, HitSun, HitEmission, Environment, Normal, Smoothness }
         public static GIDebugMode GIMode = GIDebugMode.Result;
 
         // What the rays that miss see: the sky captured from scaled space (SkyCapture, Unity's ambient where there is no
@@ -61,6 +77,9 @@ namespace KSPRaytracing
         // noise from a high contrast sky with one ray per pixel)
         public static int GIEnvironmentFaceSize = 32;
         const int GIEnvironmentWidth = 256;  // lat-long environment for the GI misses
+        // Lat-long environment for the reflections' misses: sharp (the sky's full resolution, SkyCapture.Size per face),
+        // the rays' GGX lobe and ReLAX blur it on rough surfaces
+        const int ReflectionEnvironmentWidth = 2048;
         const float GIMaxDistance = 10000f;
 
         // Shows this camera's ray traced shadow mask as is (before it goes into the sun's screen-space shadow mask)
@@ -154,7 +173,10 @@ namespace KSPRaytracing
         static readonly int RTGIEnvironmentProperty = Shader.PropertyToID("_RTGIEnvironment");
         static readonly int RTDebugHasEnvironmentProperty = Shader.PropertyToID("_RTDebugHasEnvironment");
         static readonly int UseRTGIProperty = Shader.PropertyToID("useRTGIOnCurrentCamera");
+        static readonly int RTReflectionTextureProperty = Shader.PropertyToID("_RTReflectionTexture");
+        static readonly int UseRTReflectionsProperty = Shader.PropertyToID("useRTReflectionsOnCurrentCamera");
         static readonly int CameraGBufferTexture2Property = Shader.PropertyToID("_CameraGBufferTexture2");
+        static readonly int CameraGBufferTexture1Property = Shader.PropertyToID("_CameraGBufferTexture1");
         const CameraEvent GIResetCameraEvent = CameraEvent.AfterReflections;
         static readonly int RTGIEnvironmentCubeProperty = Shader.PropertyToID("_RTGIEnvironmentCube");
         static readonly int RTGIEnvironmentMipProperty = Shader.PropertyToID("_RTGIEnvironmentMip");
@@ -170,17 +192,22 @@ namespace KSPRaytracing
 
         static int activeComponents = 0;
 
+        // Time.frameCount at which the flight (0) and IVA (1) cameras last applied RT reflections, -1: not
+        public static readonly int[] ReflectionsAppliedFrame = { -1, -1 };
+
         Camera targetCamera;
         RayTracingShader rayTracingShader;
         Material inputsMaterial, debugMaterial, giMaterial;
         RenderTexture giTexture, giEnvironment, nativeGI;
+        RenderTexture reflectionTexture, nativeReflection; // RT reflections, the GI's size and format
+        RenderTexture reflectionEnvironment;
         RenderTexture inputTexture, shadowMask, debugTexture;
         RenderTexture guideTexture; // denoiser guides (native mode): world normals
 
         // Shadow rays: before lighting in deferred, after the depth texture in forward (both before the sun's
         // screen-space shadow mask is computed). The event follows the camera's rendering path.
         CommandBuffer shadowCommandBuffer, debugCommandBuffer, forwardFadeCommandBuffer;
-        CommandBuffer giResetCommandBuffer; // the RTGI flag off again after this camera's reflections pass
+        CommandBuffer giResetCommandBuffer; // the RTGI and RT reflection flags off again after this camera's reflections pass
         CameraEvent shadowCameraEvent;
         bool shadowBufferAttached, forwardFadeAttached;
 
@@ -292,6 +319,7 @@ namespace KSPRaytracing
             targetCamera.AddCommandBuffer(DebugCameraEvent, debugCommandBuffer);
             giResetCommandBuffer = new CommandBuffer { name = "KSPRaytracing RTGI off" };
             giResetCommandBuffer.SetGlobalInt(UseRTGIProperty, 0);
+            giResetCommandBuffer.SetGlobalInt(UseRTReflectionsProperty, 0);
             targetCamera.AddCommandBuffer(GIResetCameraEvent, giResetCommandBuffer);
 
             // Forward shaders fade the sun's shadows out at the shadow distance, ray traced shadows go beyond it
@@ -434,7 +462,7 @@ namespace KSPRaytracing
             if (NativeMode && nativeGeneration != NativePlugin.DeviceGeneration)
             {
                 nativeGeneration = NativePlugin.DeviceGeneration;
-                nativeInput = nativeMask = nativeDebug = nativeGI = null;
+                nativeInput = nativeMask = nativeDebug = nativeGI = nativeReflection = null;
             }
 
             // Shared between cameras (near + far camera when KSP doesn't merge them): updated and built once per frame
@@ -473,7 +501,13 @@ namespace KSPRaytracing
             // The gbuffer's normals are in the camera's space (internal space for the IVA camera): rotated to the world
             shadowCommandBuffer.SetGlobalFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
             shadowCommandBuffer.SetGlobalMatrix(RTShadowNormalToWorldProperty, spaceToWorld);
-            if (deferred) shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture2Property, BuiltinRenderTextureType.GBuffer2);
+            // The gbuffer isn't bound as globals yet at this event: normals (GBuffer2) and smoothness (GBuffer1 alpha, the
+            // reflections' roughness) set explicitly
+            if (deferred)
+            {
+                shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture2Property, BuiltinRenderTextureType.GBuffer2);
+                shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture1Property, BuiltinRenderTextureType.GBuffer1);
+            }
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
@@ -495,13 +529,19 @@ namespace KSPRaytracing
                 NativePlugin.SetShadowCamera(nativeView, targetCamera, spaceToWorld);
                 NativePlugin.SetShadowStabilization(nativeView, StabilizedFrames(lightDir));
                 if (WorldDebugView && !internalSpace) GILights.Update(cameraPosition, light); // its Lit mode shows them too
-                bool giApplied = RecordGI(internalSpace ? sunLight : light, deferred);
+                bool giApplied = RecordGI(internalSpace ? sunLight : light, deferred, out bool reflectionsApplied);
                 shadowCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventShadows, NativePlugin.CommitShadowFrame(nativeView));
                 if (giApplied)
                 {
                     shadowCommandBuffer.SetGlobalTexture(RTGITextureProperty, giTexture);
                     shadowCommandBuffer.SetGlobalInt(UseRTGIProperty, 1);
                 }
+                if (reflectionsApplied)
+                {
+                    shadowCommandBuffer.SetGlobalTexture(RTReflectionTextureProperty, reflectionTexture);
+                    shadowCommandBuffer.SetGlobalInt(UseRTReflectionsProperty, 1);
+                }
+                ReflectionsAppliedFrame[internalSpace ? 1 : 0] = reflectionsApplied ? Time.frameCount : -1;
             }
             else
             {
@@ -536,26 +576,31 @@ namespace KSPRaytracing
 
         // RTGI (native mode), for the GI debug view and the final render: the environment for the misses rendered before
         // the shadow event (issued right after), the debug view displayed after the image effects (on the IVA camera only
-        // over the cockpit, the flight camera's view around it). Returns whether the final render gets it this frame.
-        bool RecordGI(Light light, bool deferred)
+        // over the cockpit, the flight camera's view around it). Returns whether the final render gets it this frame, and
+        // the RT reflections (the same rays from the GGX lobe, their own view in the plugin).
+        bool RecordGI(Light light, bool deferred, out bool reflections)
         {
             bool apply = ApplyGI && deferred;
-            bool enabled = (GIDebugView || apply) && giMaterial != null && guideTexture != null && SurfaceModesAvailable &&
-                           inputsMaterial.passCount > 1;
-            if (!enabled)
-            {
-                NativePlugin.SetGIParams(nativeView, false, 0, Color.black, 0f, 0f);
-                return false;
-            }
+            bool available = giMaterial != null && guideTexture != null && SurfaceModesAvailable && inputsMaterial.passCount > 1;
+            bool debugReflections = ReflectionsDebugView;
+            reflections = ApplyReflections && deferred && available;
+            bool traceReflections = (reflections || debugReflections) && available;
+            bool enabled = ((GIDebugView && !debugReflections) || apply) && available;
+            if (!traceReflections) NativePlugin.SetReflectionParams(nativeView, false, 0, Color.black, 0f, 0f);
+            if (!enabled) NativePlugin.SetGIParams(nativeView, false, 0, Color.black, 0f, 0f);
+            if (!enabled && !traceReflections) return false;
+            bool debug = GIDebugView || ReflectionsDebugView;
 
             if (giTexture == null || giTexture.width != inputTexture.width || giTexture.height != inputTexture.height)
             {
                 Utils.ReleaseRenderTexture(ref giTexture);
                 giTexture = Utils.CreateRenderTexture(inputTexture.width, inputTexture.height, RenderTextureFormat.ARGBHalf, true);
             }
-            UpdateEnvironment();
+            UpdateEnvironment(traceReflections);
             int scale = Mathf.Max((int)GIResolution, 1);
-            GIStats.Pixels += (long)((giTexture.width + scale - 1) / scale) * ((giTexture.height + scale - 1) / scale); // traced
+            long traced = (long)((giTexture.width + scale - 1) / scale) * ((giTexture.height + scale - 1) / scale);
+            if (enabled) GIStats.Pixels += traced;
+            if (traceReflections) GIStats.ReflectionPixels += traced;
             GIStats.Views++;
             if (nativeGI != giTexture)
             {
@@ -563,8 +608,25 @@ namespace KSPRaytracing
                 nativeGI = giTexture;
             }
 
-            NativePlugin.SetGIParams(nativeView, true, GIDebugView ? (int)GIMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
+            if (traceReflections)
+            {
+                if (reflectionTexture == null || reflectionTexture.width != giTexture.width || reflectionTexture.height != giTexture.height)
+                {
+                    Utils.ReleaseRenderTexture(ref reflectionTexture);
+                    reflectionTexture = Utils.CreateRenderTexture(giTexture.width, giTexture.height, RenderTextureFormat.ARGBHalf, true);
+                }
+                if (nativeReflection != reflectionTexture)
+                {
+                    NativePlugin.SetReflectionView(nativeView, reflectionTexture, reflectionEnvironment);
+                    nativeReflection = reflectionTexture;
+                }
+                NativePlugin.SetReflectionParams(nativeView, true, debugReflections ? (int)ReflectionsMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
+            }
+
+            if (enabled)
+                NativePlugin.SetGIParams(nativeView, true, GIDebugView ? (int)GIMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
             NativePlugin.SetGIDenoiser((int)GIDenoiser, GIAccumulatedFrames, GIPrepassBlur);
+            NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
             NativePlugin.SetGIScale(scale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -572,9 +634,9 @@ namespace KSPRaytracing
             GIStats.LightsMs += GIStats.Elapsed(lightsStart);
 
             if (apply && internalSpace) IVALightmap.Apply(GIIVALightmap); // before the IVA's G-buffer pass
-            if (!GIDebugView) return apply;
+            if (!debug) return apply;
 
-            giMaterial.SetTexture(RTGITextureProperty, giTexture);
+            giMaterial.SetTexture(RTGITextureProperty, debugReflections ? reflectionTexture : giTexture);
             giMaterial.SetFloat(RTGIExposureProperty, GIExposure);
             giMaterial.SetFloat(RTGIOverlayProperty, internalSpace ? 1f : 0f);
             debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, giMaterial, 0);
@@ -592,17 +654,29 @@ namespace KSPRaytracing
         // The GI environment (lat-long, for the rays that miss, also shown by the world debug view on its misses), once
         // per frame in the shadow command buffer
         int environmentFrame = -1;
-        void UpdateEnvironment()
+        void UpdateEnvironment(bool reflections)
         {
-            if (environmentFrame == Time.frameCount && giEnvironment != null) return;
+            if (environmentFrame == Time.frameCount && giEnvironment != null && (!reflections || reflectionEnvironment != null)) return;
             environmentFrame = Time.frameCount;
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            try { UpdateEnvironmentTimed(); }
+            try { UpdateEnvironmentTimed(reflections); }
             finally { GIStats.EnvironmentMs += GIStats.Elapsed(start); }
         }
 
-        void UpdateEnvironmentTimed()
+        void UpdateEnvironmentTimed(bool reflections)
         {
+            if (reflections && reflectionEnvironment == null)
+            {
+                reflectionEnvironment = Utils.CreateRenderTexture(ReflectionEnvironmentWidth, ReflectionEnvironmentWidth / 2, RenderTextureFormat.ARGBHalf, false);
+                reflectionEnvironment.wrapMode = TextureWrapMode.Repeat;
+                reflectionEnvironment.filterMode = FilterMode.Bilinear;
+            }
+            if (!reflections) nativeReflection = null; // its environment may be released below: given again when back
+            if (!reflections && reflectionEnvironment != null)
+            {
+                NativePlugin.SetReflectionView(nativeView, null, null);
+                Utils.ReleaseRenderTexture(ref reflectionEnvironment);
+            }
 
             if (giEnvironment == null)
             {
@@ -625,20 +699,32 @@ namespace KSPRaytracing
                     Debug.Log("[KSPRaytracing] GI sky: Unity ambient " + $"{RenderSettings.ambientMode}, light {RenderSettings.ambientLight}, sky {RenderSettings.ambientSkyColor}, intensity {RenderSettings.ambientIntensity}, SH L0 ({RenderSettings.ambientProbe[0, 0]:F3}, {RenderSettings.ambientProbe[1, 0]:F3}, {RenderSettings.ambientProbe[2, 0]:F3})");
                 }
                 shadowCommandBuffer.Blit(null, giEnvironment, giMaterial, 2);
+                if (reflections) shadowCommandBuffer.Blit(null, reflectionEnvironment, giMaterial, 2);
             }
             else if (cube != null)
             {
                 // A blurred level, about GIEnvironmentFaceSize px per face: one ray per pixel of a diffuse bounce, less noise
                 float mip = Mathf.Max(0f, Mathf.Log(Mathf.Max(cube.width, 1) / (float)Mathf.Max(GIEnvironmentFaceSize, 1), 2f));
                 shadowCommandBuffer.SetGlobalTexture(RTGIEnvironmentCubeProperty, cube);
-                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, Mathf.Min(mip, cube.mipmapCount - 1));
                 shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentScaleProperty, scale);
+                if (reflections)
+                {
+                    // The reflections: the sharpest level
+                    shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, 0f);
+                    shadowCommandBuffer.Blit(null, reflectionEnvironment, giMaterial, 1);
+                }
+                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, Mathf.Min(mip, cube.mipmapCount - 1));
                 shadowCommandBuffer.Blit(null, giEnvironment, giMaterial, 1);
             }
             else
             {
                 shadowCommandBuffer.SetRenderTarget(giEnvironment);
                 shadowCommandBuffer.ClearRenderTarget(false, true, Color.black);
+                if (reflections)
+                {
+                    shadowCommandBuffer.SetRenderTarget(reflectionEnvironment);
+                    shadowCommandBuffer.ClearRenderTarget(false, true, Color.black);
+                }
             }
 
         }
@@ -813,7 +899,7 @@ namespace KSPRaytracing
             debugMaterial.SetVector(RTDebugCameraPosProperty, camPosParam);
             debugMaterial.SetInt(RTDebugModeProperty, (int)EffectiveDebugMode);
             bool environment = NativeMode && giMaterial != null;
-            if (environment) UpdateEnvironment();
+            if (environment) UpdateEnvironment(reflectionEnvironment != null); // keeps the reflections' as they are
             debugMaterial.SetTexture(RTGIEnvironmentProperty, environment ? (Texture)giEnvironment : Texture2D.blackTexture);
             debugMaterial.SetFloat(RTDebugHasEnvironmentProperty, environment ? 1f : 0f);
             debugMaterial.SetVector(RTShadowLightDirProperty, lightDir);
@@ -873,11 +959,14 @@ namespace KSPRaytracing
             Utils.ReleaseRenderTexture(ref guideTexture);
             Utils.ReleaseRenderTexture(ref debugTexture);
             Utils.ReleaseRenderTexture(ref giTexture);
+            Utils.ReleaseRenderTexture(ref reflectionTexture);
+            Utils.ReleaseRenderTexture(ref reflectionEnvironment);
             Utils.ReleaseRenderTexture(ref giEnvironment);
 
             if (debugMaterial != null) Destroy(debugMaterial);
             if (giMaterial != null) Destroy(giMaterial);
             Shader.SetGlobalInt(UseRTGIProperty, 0);
+            Shader.SetGlobalInt(UseRTReflectionsProperty, 0);
             if (inputsMaterial != null) Destroy(inputsMaterial);
         }
     }

@@ -27,7 +27,7 @@ namespace KSPRaytracing
         int statsFrames, statsNativeFrames;
         double statsUpdateMsSum;
         double statsGISkyMs, statsGIEnvironmentMs, statsGILightsMs;
-        long statsGIPixels;
+        long statsGIPixels, statsReflectionPixels;
         int statsGIViews, statsGIFrames;
         NativePlugin.Stats statsSum;
         string statsText = "";
@@ -129,6 +129,7 @@ namespace KSPRaytracing
             SceneManager.sceneLoaded -= OnSceneLoadedNative;
             GameEvents.OnCameraChange.Remove(OnCameraChange);
             IVALightmap.Restore();
+            DeferredSSR.Restore();
         }
 
         void Update()
@@ -145,8 +146,11 @@ namespace KSPRaytracing
 
             UpdateStats();
 
-            // Our deferred reflections pass (the ray traced GI in the render) while the GI is applied
-            DeferredLighting.Update(RaytracedShadows.Enabled && RaytracedShadows.NativeMode && RaytracedShadows.ApplyGI);
+            // Our deferred reflections pass (the ray traced GI and reflections in the render) while they're applied, and
+            // Deferred's SSR off while the flight camera's reflections are traced
+            DeferredLighting.Update(RaytracedShadows.Enabled && RaytracedShadows.NativeMode &&
+                                    (RaytracedShadows.ApplyGI || RaytracedShadows.ApplyReflections));
+            DeferredSSR.Update(DeferredLighting.Installed && RaytracedShadows.ReflectionsAppliedFrame[0] >= Time.frameCount - 2);
             IVALightmap.Update();
         }
 
@@ -164,6 +168,7 @@ namespace KSPRaytracing
             statsGIEnvironmentMs += GIStats.EnvironmentMs;
             statsGILightsMs += GIStats.LightsMs;
             statsGIPixels += GIStats.Pixels;
+            statsReflectionPixels += GIStats.ReflectionPixels;
             statsGIViews += GIStats.Views;
             GIStats.Reset();
 
@@ -180,6 +185,9 @@ namespace KSPRaytracing
                 statsSum.gpuGIMs += stats.gpuGIMs;
                 statsSum.gpuGIDenoiseMs += stats.gpuGIDenoiseMs;
                 statsSum.gpuGIUpsampleMs += stats.gpuGIUpsampleMs;
+                statsSum.gpuReflectionsMs += stats.gpuReflectionsMs;
+                statsSum.gpuReflectionsDenoiseMs += stats.gpuReflectionsDenoiseMs;
+                statsSum.gpuReflectionsUpsampleMs += stats.gpuReflectionsUpsampleMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -194,7 +202,7 @@ namespace KSPRaytracing
             statsText = $"{1000f / average:F0} FPS, {average:F1} ms (worst {statsWorst:F1} ms)";
             statRows = BuildStatRows(stats, statsNativeFrames, statsTime);
             statsGISkyMs = statsGIEnvironmentMs = statsGILightsMs = 0;
-            statsGIPixels = 0;
+            statsGIPixels = statsReflectionPixels = 0;
             statsGIViews = statsGIFrames = 0;
 
             statsTime = statsFrameSum = statsWorst = 0f;
@@ -218,6 +226,9 @@ namespace KSPRaytracing
             float giRays = s.gpuGIMs / n, giDenoise = s.gpuGIDenoiseMs / n, giUpsample = s.gpuGIUpsampleMs / n;
             float giTotal = giRays + giDenoise + giUpsample;
             double giPixels = gi ? statsGIPixels / (double)statsGIFrames : 0.0;
+            float reflRays = s.gpuReflectionsMs / n, reflDenoise = s.gpuReflectionsDenoiseMs / n, reflUpsample = s.gpuReflectionsUpsampleMs / n;
+            float reflTotal = reflRays + reflDenoise + reflUpsample;
+            double reflPixels = gi ? statsReflectionPixels / (double)statsGIFrames : 0.0;
 
             // GPU: the plugin's passes, per frame
             rows.Add(StatSection("GPU", Ms(s.gpuTotalMs / n)));
@@ -234,6 +245,13 @@ namespace KSPRaytracing
             {
                 rows.Add(Stat("RTGI", "off", "not applied, no GI debug view"));
             }
+            if (reflTotal > 0f)
+            {
+                rows.Add(Stat("RT reflections", Ms(reflTotal)));
+                rows.Add(Stat("rays", Ms(reflRays), reflPixels > 0 ? $"{reflRays * 1e6 / reflPixels:F2} ns per pixel" : "", 1));
+                rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracedShadows.ReflectionsDenoiser != RaytracedShadows.ReflectionsDenoiserMode.Off ? "ReLAX specular" : "Off", 1));
+                if (reflUpsample > 0f) rows.Add(Stat("upsample", Ms(reflUpsample), "", 1));
+            }
             rows.Add(Stat("TLAS build", Ms(s.gpuTlasMs / n)));
             rows.Add(Stat("Skinning", Ms(s.gpuSkinningMs / n), $"{s.posed / n:F0} posed, {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds"));
             rows.Add(Stat("Mesh BLAS builds", Ms(s.gpuMeshBuildsMs / n), $"{s.blasBuilds / n:F1} per frame"));
@@ -246,6 +264,9 @@ namespace KSPRaytracing
                 rows.Add(Stat("Resolution", RaytracedShadows.GIResolution.ToString(), $"{statsGIViews / (float)statsGIFrames:F1} views"));
                 rows.Add(Stat("Traced pixels", $"{giPixels / 1e6:F2} M", "per frame"));
                 rows.Add(Stat("Bounce rays", $"{statsGIPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s"));
+                if (statsReflectionPixels > 0)
+                    rows.Add(Stat("Reflection rays", $"{statsReflectionPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s",
+                                  DeferredSSR.Off ? "Deferred's SSR off" : ""));
                 rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
                 rows.Add(Stat("Sky", RaytracedShadows.GISky.ToString()));
             }
@@ -499,8 +520,8 @@ namespace KSPRaytracing
         }
 
         // Debug window: a header (master switch, frame rate), one tab at a time, the shader reloads and Close at the bottom
-        enum Tab { Shadows, RTGI, DebugViews, Scene, Stats }
-        static readonly string[] TabNames = { "Shadows", "RTGI", "Debug views", "Scene", "Stats" };
+        enum Tab { Shadows, RTGI, Reflections, DebugViews, Scene, Stats }
+        static readonly string[] TabNames = { "Shadows", "RTGI", "Reflections", "Debug views", "Scene", "Stats" };
         Tab tab = Tab.Shadows;
         GUIStyle sectionStyle;
         const float WindowWidth = 430f;
@@ -542,6 +563,7 @@ namespace KSPRaytracing
                 {
                     case Tab.Shadows: DrawShadowsTab(); break;
                     case Tab.RTGI: DrawRTGITab(); break;
+                    case Tab.Reflections: DrawReflectionsTab(); break;
                     case Tab.DebugViews: DrawDebugViewsTab(); break;
                     case Tab.Scene: DrawSceneTab(); break;
                     case Tab.Stats: DrawStatsTab(); break;
@@ -642,7 +664,7 @@ namespace KSPRaytracing
                 GUILayout.Label("Needs Deferred (its reflections pass)");
             RaytracedShadows.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracedShadows.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
 
-            Section("Rays");
+            Section("Rays (also the reflections')");
             RaytracedShadows.GISky = Cycle("Sky (rays that miss)", RaytracedShadows.GISky);
             RaytracedShadows.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracedShadows.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
             GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
@@ -658,10 +680,49 @@ namespace KSPRaytracing
             }
 
             Section("GI debug view");
-            RaytracedShadows.GIDebugView = Toggle("Show the GI alone", RaytracedShadows.GIDebugView);
+            bool giDebug = Toggle("Show the GI alone", RaytracedShadows.GIDebugView);
+            if (giDebug && !RaytracedShadows.GIDebugView) RaytracedShadows.ReflectionsDebugView = false; // one at a time
+            RaytracedShadows.GIDebugView = giDebug;
             if (RaytracedShadows.GIDebugView)
             {
                 RaytracedShadows.GIMode = Cycle("Shows", RaytracedShadows.GIMode);
+                RaytracedShadows.GIExposure = Doubler("Exposure", RaytracedShadows.GIExposure, 1f / 64f, 64f, "{0:F2}");
+            }
+        }
+
+        void DrawReflectionsTab()
+        {
+            if (!RaytracedShadows.NativeMode)
+            {
+                GUILayout.Label("RT reflections need the native D3D12 mode");
+                return;
+            }
+            if (!RaytracedShadows.SurfaceModesAvailable)
+                GUILayout.Label("Needs rtgi (vertex data and materials)");
+
+            Section("Render");
+            RaytracedShadows.ApplyReflections = Toggle("RT reflections in the render", RaytracedShadows.ApplyReflections);
+            if (RaytracedShadows.ApplyReflections && !DeferredLighting.Installed)
+                GUILayout.Label("Needs Deferred (its reflections pass)");
+            if (DeferredSSR.Off)
+                GUILayout.Label("Deferred's SSR is off meanwhile");
+            GUILayout.Label("Sky, lights, highlights at hits and resolution: the RTGI tab's Rays");
+
+            Section("Denoiser");
+            RaytracedShadows.ReflectionsDenoiser = Cycle("Denoiser", RaytracedShadows.ReflectionsDenoiser);
+            if (RaytracedShadows.ReflectionsDenoiser != RaytracedShadows.ReflectionsDenoiserMode.Off)
+            {
+                RaytracedShadows.ReflectionsAccumulatedFrames = (int)Doubler("ReLAX history", RaytracedShadows.ReflectionsAccumulatedFrames, 2f, 240f, "{0:F0} frames");
+                RaytracedShadows.ReflectionsPrepassBlur = Stepper("ReLAX pre-blur", RaytracedShadows.ReflectionsPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
+            }
+
+            Section("Reflections debug view");
+            bool reflectionsDebug = Toggle("Show the reflections alone", RaytracedShadows.ReflectionsDebugView);
+            if (reflectionsDebug && !RaytracedShadows.ReflectionsDebugView) RaytracedShadows.GIDebugView = false; // one at a time
+            RaytracedShadows.ReflectionsDebugView = reflectionsDebug;
+            if (RaytracedShadows.ReflectionsDebugView)
+            {
+                RaytracedShadows.ReflectionsMode = Cycle("Shows", RaytracedShadows.ReflectionsMode);
                 RaytracedShadows.GIExposure = Doubler("Exposure", RaytracedShadows.GIExposure, 1f / 64f, 64f, "{0:F2}");
             }
         }
