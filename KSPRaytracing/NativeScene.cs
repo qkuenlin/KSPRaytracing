@@ -19,8 +19,8 @@ namespace KSPRaytracing
     {
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
-        // Test: the oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
-        public static bool IncludeWater = false;
+        // The oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
+        public static bool IncludeWater = true;
 
         // Stats for the debug window: CPU cost of the per-frame update (instances, poses) and of the last full scan
         public static double LastUpdateMs { get; private set; }

@@ -216,6 +216,7 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
     integration.NewFrame();
 
     nrd::CommonSettings common = CommonSettingsOf(frame, created);
+    common.enableValidation = frame.validation != nullptr;
     nrd::Result result = integration.SetCommonSettings(common);
     if (result != nrd::Result::SUCCESS)
     {
@@ -231,6 +232,11 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
     relax.specularMaxFastAccumulatedFrameNum = relax.diffuseMaxFastAccumulatedFrameNum;
     relax.specularPrepassBlurRadius = frame.prepassBlurRadius;
     relax.enableAntiFirefly = frame.antiFirefly;
+    if (!frame.antilag)
+    {
+        relax.antilagSettings.accelerationAmount = 0.0f;
+        relax.antilagSettings.resetAmount = 0.0f;
+    }
     result = integration.SetDenoiserSettings(RelaxIdentifier, &relax);
     if (result != nrd::Result::SUCCESS)
     {
@@ -267,6 +273,8 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
         SetResource(snapshot, nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, frame.in0);
         SetResource(snapshot, nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, frame.out0);
     }
+
+    if (frame.validation) SetResource(snapshot, nrd::ResourceType::OUT_VALIDATION, frame.validation);
 
     nri::CommandBufferD3D12Desc commandBuffer = {};
     commandBuffer.d3d12CommandList = reinterpret_cast<ID3D12CommandList*>(commandList);

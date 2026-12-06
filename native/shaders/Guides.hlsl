@@ -85,9 +85,10 @@ void main(uint3 id : SV_DispatchThreadID)
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
-    PROCEED_WITH_ALPHA_TEST(query)
+    PROCEED_WITH_ALPHA_TEST_SOLID_WATER(query) // the water Unity drew, not what the semi transparent RT water lets through
 
     bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    bool water = hit && (query.CommittedInstanceID() & CategoryWater) != 0;
     float3 prevWorld = surface; // nothing traced there: assumed static in the world
     if (hit)
     {
@@ -129,7 +130,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
     OutViewZ[pixel] = eyeDepth;
     // ShadowInputs' guide w = 1 + smoothness: NRD's linear roughness is Unity's perceptual roughness (1 - smoothness)
-    float roughness = guide.w > 0.0 ? saturate(2.0 - guide.w) : 1.0;
+    // Water: fully smooth (WaterSurfaceAt, AlphaTest.hlsli: its G-buffer smoothness is the one below it)
+    float roughness = water ? 0.0 : guide.w > 0.0 ? saturate(2.0 - guide.w) : 1.0;
     OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, roughness, 0.0);
     OutMotion[pixel] = float4(motion, 0.0);
 

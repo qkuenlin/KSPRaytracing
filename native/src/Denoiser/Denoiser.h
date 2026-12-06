@@ -64,6 +64,7 @@ namespace Denoiser
         uint32_t maxFastAccumulatedFrameNum = 6;
         float prepassBlurRadius = 30.0f;
         bool antiFirefly = true;
+        bool antilag = false; // NRD: start with it off (history resets where the input jumps), tune it carefully
         float disocclusionThreshold = 0.01f;
 
         ID3D12Resource* viewZ = nullptr;
@@ -73,6 +74,7 @@ namespace Denoiser
         ID3D12Resource* in1 = nullptr;  // RGBA16F, IN_DIFF_SH1 or IN_SPEC_SH1 (SH modes)
         ID3D12Resource* out0 = nullptr; // RGBA16F, OUT_DIFF_RADIANCE_HITDIST, OUT_DIFF_SH0, OUT_SPEC_RADIANCE_HITDIST or OUT_SPEC_SH0
         ID3D12Resource* out1 = nullptr; // RGBA16F, OUT_DIFF_SH1 or OUT_SPEC_SH1 (SH modes)
+        ID3D12Resource* validation = nullptr; // RGBA8, OUT_VALIDATION: NRD's debug overlay (enableValidation), null: off
     };
 
     bool DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,

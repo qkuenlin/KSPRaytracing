@@ -51,7 +51,7 @@ add_subdirectory(external/NRD EXCLUDE_FROM_ALL)
 set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADER_HEADERS)
 file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsli")
-foreach(SHADER TestPattern ShadowRays WorldDebugRays IndirectRays Skinning Guides SigmaResolve GIResolve GIDownsample GIUpsample)
+foreach(SHADER TestPattern ShadowRays WorldDebugRays IndirectRays Skinning Guides SigmaResolve GIResolve GIDownsample GIUpsample NrdValidation)
     set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"

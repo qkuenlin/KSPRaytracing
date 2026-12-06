@@ -8,6 +8,8 @@
 // Reflections (FlagReflection): the same, with the ray sampled from the GGX lobe of the pixel's view direction and
 // roughness (Guide w = 1 + smoothness) instead of the cosine lobe: rgb = the radiance averaged over the lobe (the
 // reflection probe's convention, the composite applies the environment BRDF), denoised by ReLAX specular.
+// Water (WaterSurfaceAt, AlphaTest.hlsli): fully smooth, whatever the G-buffer says. The smoothness used is passed to
+// GIResolve.hlsl in Output's w when denoised (1 + smoothness, 0 on sky; the resolve overwrites it).
 // Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
 // (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
 
@@ -58,9 +60,11 @@ static const uint ModeHitSun = 3;      // the sun and lights on the surface hit,
 static const uint ModeHitEmission = 4; // emission of the surface hit, black on miss
 static const uint ModeEnvironment = 5; // the environment along the ray on miss, black on hit
 static const uint ModeNormal = 6;      // the G-buffer normal (guide) the rays are sampled around
-static const uint ModeSmoothness = 7;  // the G-buffer smoothness (guide w - 1) the reflection rays' lobe comes from
+static const uint ModeSmoothness = 7;  // the smoothness the reflection rays' lobe comes from (guide w - 1, water 1)
 
 ConstantBuffer<Constants> g_Constants : register(b0);
+
+static float s_smoothness = 0.0; // the pixel's, for Write
 
 static const float Pi = 3.14159265;
 
@@ -81,6 +85,9 @@ void Write(uint2 pixel, float3 radiance, float hitDist, float3 direction, bool v
         Output[pixel] = valid ? float4(radiance, 1.0) : 0.0;
         return;
     }
+
+    // The smoothness for GIResolve.hlsl (the color is left as it was: shown if the denoiser fails)
+    Output[pixel] = float4(Output[pixel].rgb, valid ? 1.0 + s_smoothness : 0.0);
 
     // Sky pixels: ignored by ReLAX (view depth beyond its range)
     float3 linearRadiance = valid ? pow(max(radiance, 0.0), 2.2) : 0.0;
@@ -115,6 +122,15 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float3 normal = normalize(guide.xyz);
     uint mode = g_Constants.mode;
+    const bool reflection = (g_Constants.flags & FlagReflection) != 0;
+    s_smoothness = saturate(guide.w - 1.0);
+    if (reflection || mode == ModeSmoothness)
+    {
+        float3 toSurface = input.xyz - g_Constants.cameraPos;
+        float distance = length(toSurface);
+        if (distance > 1e-4 && WaterSurfaceAt(Scene, g_Constants.cameraPos, toSurface / distance, distance))
+            s_smoothness = 1.0;
+    }
     if (mode == ModeNormal)
     {
         Write(id.xy, normal * 0.5 + 0.5, g_Constants.maxDistance, normal, true);
@@ -122,22 +138,20 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (mode == ModeSmoothness)
     {
-        Write(id.xy, saturate(guide.w - 1.0).xxx, g_Constants.maxDistance, normal, true);
+        Write(id.xy, s_smoothness.xxx, g_Constants.maxDistance, normal, true);
         return;
     }
 
     // The pixel's blue noise shifted along the R2 sequence by frame (reflections: another part of the tile, so they
-    // don't follow the GI's pattern)
-    const bool reflection = (g_Constants.flags & FlagReflection) != 0;
+    // don't follow the GI's pattern). The sequence loops over 32 frames, about ReLAX's history (NRD's recommendation).
     uint2 noisePixel = reflection ? id.xy + uint2(32, 17) : id.xy;
-    float2 u = frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 1023));
+    float2 u = frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 31));
     float3 direction;
     float coneAngle = 0.035; // the texture level of a wide ray: diffuse bounces don't need detail (about a 2 degree cone)
     if (reflection)
     {
         // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
-        float smoothness = saturate(guide.w - 1.0);
-        float perceptualRoughness = 1.0 - smoothness;
+        float perceptualRoughness = 1.0 - s_smoothness;
         float alpha = max(perceptualRoughness * perceptualRoughness, 0.002);
         direction = SampleGGXReflection(normalize(g_Constants.cameraPos - input.xyz), normal, alpha, u);
         coneAngle = clamp(alpha, 0.002, 0.035);

@@ -48,6 +48,7 @@
 #include "GIResolve.h"   // g_GIResolveCS
 #include "GIDownsample.h" // g_GIDownsampleCS
 #include "GIUpsample.h"   // g_GIUpsampleCS
+#include "NrdValidation.h" // g_NrdValidationCS
 
 using Microsoft::WRL::ComPtr;
 
@@ -298,6 +299,8 @@ namespace
         // GIResolve.hlsl. Always there for the bindings.
         nvrhi::TextureHandle relaxIn0, relaxIn1, relaxOut0, relaxOut1;
         nvrhi::BindingSetHandle resolveBindings;
+        nvrhi::TextureHandle validation; // NRD's overlay (RGBA8, the trace resolution), made when first shown
+        nvrhi::BindingSetHandle validationBindings;
         uint32_t relaxFrame = 0;
         int relaxMode = 0;         // of the history, 0: none
         bool relaxFailed = false;
@@ -374,10 +377,17 @@ namespace
         int mode = Denoiser::GIRelax;
         uint32_t maxAccumulatedFrameNum = 30;
         float prepassBlurRadius = 30.0f;
+        bool antilag = false; // KSPRT_SetRelaxAntilag
     };
     GIDenoiserSettings g_giDenoiser;
     GIDenoiserSettings g_reflectionDenoiser; // RT reflections: mode 0 off, else ReLAX specular (KSPRT_SetReflectionDenoiser)
     std::atomic<bool> g_giSpecular { true }; // specular highlights at the GI hits (KSPRT_SetGISpecular)
+
+    // NRD's validation overlay (KSPRT_SetNrdValidation): 0 off, 1 the RTGI's ReLAX, 2 the reflections'
+    std::atomic<int> g_nrdValidation { 0 };
+    nvrhi::ShaderHandle g_validationShader;
+    nvrhi::BindingLayoutHandle g_validationLayout;
+    nvrhi::ComputePipelineHandle g_validationPipeline;
     std::mutex g_giDenoiserMutex;
 
     // Point and spot lights lighting the GI hits (IndirectRays.hlsl GILight, 3 float4 each), the latest set from C#
@@ -1320,6 +1330,7 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(5))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
@@ -1493,6 +1504,19 @@ namespace
             .addBindingLayout(g_giUpsampleLayout));
         if (!g_giDownsampleShader || !g_giDownsampleLayout || !g_giDownsamplePipeline ||
             !g_giUpsampleShader || !g_giUpsampleLayout || !g_giUpsamplePipeline)
+            return false;
+
+        // NRD's validation overlay over a GI output (NrdValidation.hlsl)
+        g_validationShader = LoadShader("NrdValidation", g_NrdValidationCS, sizeof(g_NrdValidationCS));
+        g_validationLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 16)));
+        g_validationPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+            .setComputeShader(g_validationShader)
+            .addBindingLayout(g_validationLayout));
+        if (!g_validationShader || !g_validationLayout || !g_validationPipeline)
             return false;
 
         g_skinningShader = LoadShader("Skinning", g_SkinningCS, sizeof(g_SkinningCS));
@@ -3982,6 +4006,8 @@ namespace
             view.relaxIn0 = view.relaxIn1 = view.relaxOut0 = view.relaxOut1 = nullptr;
             view.low = view.lowViewZ = view.lowNormalRoughness = view.lowMotion = nullptr;
             view.bindings = view.resolveBindings = view.downsampleBindings = view.upsampleBindings = nullptr;
+            view.validation = nullptr;
+            view.validationBindings = nullptr;
             view.relaxMode = 0;
             view.relaxFailed = false;
             view.scale = 0;
@@ -4054,6 +4080,26 @@ namespace
         EndSection(section);
     }
 
+    // NRD's validation overlay (ReLAX wrote it this frame) over the GI view's output, for its debug view to show
+    void OverlayValidation(GIView& giView)
+    {
+        if (!giView.validationBindings)
+        {
+            giView.validationBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.validation))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, 16)),
+                g_validationLayout);
+            if (!giView.validationBindings) return;
+        }
+
+        GlobalUavBarrier();
+        const uint32_t constants[4] = { giView.output.width, giView.output.height, giView.traceWidth, giView.traceHeight };
+        g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_validationPipeline).addBindingSet(giView.validationBindings));
+        g_commandList->setPushConstants(constants, sizeof(constants));
+        g_commandList->dispatch((constants[0] + 7) / 8, (constants[1] + 7) / 8);
+    }
+
     // Render thread, inside RenderShadows after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
     // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame. index: GIViewSlot,
     // settings.mode: Denoiser::GIRelaxSpecular or GIRelaxSpecularSh for the reflections.
@@ -4099,9 +4145,21 @@ namespace
         frame.maxAccumulatedFrameNum = settings.maxAccumulatedFrameNum;
         frame.maxFastAccumulatedFrameNum = std::max(1u, settings.maxAccumulatedFrameNum / 5);
         frame.prepassBlurRadius = settings.prepassBlurRadius;
+        frame.antilag = settings.antilag;
         {
             std::lock_guard<std::mutex> lock(g_sigmaTuningMutex);
             frame.disocclusionThreshold = g_sigmaTuning.disocclusionThreshold;
+        }
+
+        // NRD's validation overlay, on the view it's asked for
+        if (g_nrdValidation.load() == (giView.reflection ? 2 : 1))
+        {
+            if (!giView.validation)
+                giView.validation = g_device->createTexture(nvrhi::TextureDesc()
+                    .setWidth(width).setHeight(height).setFormat(nvrhi::Format::RGBA8_UNORM)
+                    .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                    .setDebugName(GIViewName(index) + " NRD validation"));
+            if (giView.validation) frame.validation = NativeResource(giView.validation);
         }
         frame.viewZ = NativeResource(low ? giView.lowViewZ.Get() : view.viewZ.Get());
         frame.normalRoughness = NativeResource(low ? giView.lowNormalRoughness.Get() : view.normalRoughness.Get());
@@ -4180,6 +4238,7 @@ namespace
 
         ShadowView& view = g_shadowViews[index];
 
+        if (view.guide) constants.flags |= 8u; // FlagGuide
         if (g_sigma.load())
         {
             constants.flags |= 1u; // FlagSigma
@@ -4263,6 +4322,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(4, g_blueNoise))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(5, view.guide ? view.guide.texture : view.input.texture)) // FlagGuide
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, view.mask.texture))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(1, view.penumbra))
                 .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
@@ -4545,6 +4605,8 @@ namespace
                 giView.relaxMode = 0; // history restarts when denoising resumes
             if (giView.scale > 1 && !(giDenoiseOf[kind] && giView.relaxFailed))
                 UpsampleGI(giView, view);
+            if (giDenoiseOf[kind] && !giView.relaxFailed && giView.validation && g_nrdValidation.load() == kind + 1)
+                OverlayValidation(giView);
         }
 
         g_commandList->setEnableAutomaticBarriers(true);
@@ -4592,6 +4654,7 @@ namespace
             { "GIResolve", g_GIResolveCS, sizeof(g_GIResolveCS), std::addressof(g_giResolveShader), std::addressof(g_giResolvePipeline), g_giResolveLayout, false },
             { "GIDownsample", g_GIDownsampleCS, sizeof(g_GIDownsampleCS), std::addressof(g_giDownsampleShader), std::addressof(g_giDownsamplePipeline), g_giDownsampleLayout, false },
             { "GIUpsample", g_GIUpsampleCS, sizeof(g_GIUpsampleCS), std::addressof(g_giUpsampleShader), std::addressof(g_giUpsamplePipeline), g_giUpsampleLayout, false },
+            { "NrdValidation", g_NrdValidationCS, sizeof(g_NrdValidationCS), std::addressof(g_validationShader), std::addressof(g_validationPipeline), g_validationLayout, false },
         };
 
         std::string report;
@@ -4998,6 +5061,22 @@ KSPRT_EXPORT void KSPRT_SetReflectionDenoiser(int mode, int maxAccumulatedFrames
     g_reflectionDenoiser.mode = mode == 2 ? Denoiser::GIRelaxSpecularSh : mode == 1 ? Denoiser::GIRelaxSpecular : 0;
     g_reflectionDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
     g_reflectionDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
+}
+
+// ReLAX's antilag (history reset where the input jumps away from it) for the RTGI and the reflections: NRD recommends
+// starting with it off and tuning it carefully. Off by default.
+KSPRT_EXPORT void KSPRT_SetRelaxAntilag(int gi, int reflections)
+{
+    std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
+    g_giDenoiser.antilag = gi != 0;
+    g_reflectionDenoiser.antilag = reflections != 0;
+}
+
+// NRD's validation overlay (a 4x4 grid of debug views: view depth, motion, normals, roughness, accumulated frames...)
+// drawn over a GI output: 0 off, 1 the RTGI's ReLAX, 2 the reflections'. Shown by their debug views.
+KSPRT_EXPORT void KSPRT_SetNrdValidation(int mode)
+{
+    g_nrdValidation.store(std::clamp(mode, 0, 2));
 }
 
 // RTGI resolution: render pixels per traced pixel, per axis (1 full resolution, 2 a quarter of the rays, 4 a sixteenth)

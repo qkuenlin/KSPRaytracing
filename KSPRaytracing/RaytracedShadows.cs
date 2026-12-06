@@ -46,6 +46,7 @@ namespace KSPRaytracing
         public enum ReflectionsDenoiserMode { Off, ReLAX, ReLAXSH }
         public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReLAX;
         public static int ReflectionsAccumulatedFrames = 30;
+        public static bool ReflectionsAntilag = false;
         public static float ReflectionsPrepassBlur = 30f;
         public static float GIExposure = 1f;
 
@@ -72,6 +73,13 @@ namespace KSPRaytracing
         public static GIDenoiserMode GIDenoiser = GIDenoiserMode.ReLAX;
         public static int GIAccumulatedFrames = 30;
         public static float GIPrepassBlur = 30f;
+        // ReLAX's antilag (history reset where the input jumps away from it): NRD recommends starting with it off
+        public static bool GIAntilag = false;
+
+        // NRD's validation overlay (a 4x4 grid of debug views) on the RTGI's or the reflections' ReLAX, shown by their
+        // debug view (forced on meanwhile)
+        public enum NrdValidationMode { Off, RTGI, Reflections }
+        public static NrdValidationMode NrdValidation = NrdValidationMode.Off;
         public static bool GISpecular = true; // specular highlights at the GI hits
 
         // Blur of the GI environment: the cubemap level with about this many pixels per face (smaller: blurrier, less
@@ -583,14 +591,17 @@ namespace KSPRaytracing
         {
             bool apply = ApplyGI && deferred;
             bool available = giMaterial != null && guideTexture != null && SurfaceModesAvailable && inputsMaterial.passCount > 1;
-            bool debugReflections = ReflectionsDebugView;
+            // The debug view shown: the reflections' or the GI's, NRD's validation forces its own
+            bool debugReflections = NrdValidation == NrdValidationMode.Reflections ||
+                                    (ReflectionsDebugView && NrdValidation != NrdValidationMode.RTGI);
+            bool showGI = !debugReflections && (GIDebugView || NrdValidation == NrdValidationMode.RTGI);
             reflections = ApplyReflections && deferred && available;
             bool traceReflections = (reflections || debugReflections) && available;
-            bool enabled = ((GIDebugView && !debugReflections) || apply) && available;
+            bool enabled = (showGI || apply) && available;
             if (!traceReflections) NativePlugin.SetReflectionParams(nativeView, false, 0, Color.black, 0f, 0f);
             if (!enabled) NativePlugin.SetGIParams(nativeView, false, 0, Color.black, 0f, 0f);
             if (!enabled && !traceReflections) return false;
-            bool debug = GIDebugView || ReflectionsDebugView;
+            bool debug = showGI || debugReflections;
 
             if (giTexture == null || giTexture.width != inputTexture.width || giTexture.height != inputTexture.height)
             {
@@ -627,6 +638,8 @@ namespace KSPRaytracing
             if (enabled)
                 NativePlugin.SetGIParams(nativeView, true, GIDebugView ? (int)GIMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
             NativePlugin.SetGIDenoiser((int)GIDenoiser, GIAccumulatedFrames, GIPrepassBlur);
+            NativePlugin.SetRelaxAntilag(GIAntilag, ReflectionsAntilag);
+            NativePlugin.SetNrdValidation((int)NrdValidation);
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
             NativePlugin.SetGIScale(scale);

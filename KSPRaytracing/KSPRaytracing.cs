@@ -678,6 +678,10 @@ namespace KSPRaytracing
             {
                 RaytracedShadows.GIAccumulatedFrames = (int)Doubler("ReLAX history", RaytracedShadows.GIAccumulatedFrames, 2f, 240f, "{0:F0} frames");
                 RaytracedShadows.GIPrepassBlur = Stepper("ReLAX pre-blur", RaytracedShadows.GIPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
+                RaytracedShadows.GIAntilag = Toggle("ReLAX antilag", RaytracedShadows.GIAntilag);
+                bool validation = Toggle("NRD validation overlay", RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.RTGI);
+                if (validation) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.RTGI;
+                else if (RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.RTGI) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Off;
             }
 
             Section("GI debug view");
@@ -715,6 +719,10 @@ namespace KSPRaytracing
             {
                 RaytracedShadows.ReflectionsAccumulatedFrames = (int)Doubler("ReLAX history", RaytracedShadows.ReflectionsAccumulatedFrames, 2f, 240f, "{0:F0} frames");
                 RaytracedShadows.ReflectionsPrepassBlur = Stepper("ReLAX pre-blur", RaytracedShadows.ReflectionsPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
+                RaytracedShadows.ReflectionsAntilag = Toggle("ReLAX antilag", RaytracedShadows.ReflectionsAntilag);
+                bool validation = Toggle("NRD validation overlay", RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.Reflections);
+                if (validation) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Reflections;
+                else if (RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.Reflections) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Off;
             }
 
             Section("Reflections debug view");
@@ -790,7 +798,7 @@ namespace KSPRaytracing
                 }
 
                 Section("Water");
-                NativeScene.IncludeWater = Toggle("Oceans (test)", NativeScene.IncludeWater);
+                NativeScene.IncludeWater = Toggle("Oceans", NativeScene.IncludeWater);
 
                 if (NativeScene.ParallaxActive)
                 {

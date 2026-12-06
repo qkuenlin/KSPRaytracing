@@ -2,7 +2,8 @@
 // rgb = radiance back in gamma space (as KSP renders), w = 1, 0 on sky.
 // ReLAX diffuse: its radiance as is. ReLAX diffuse SH: the denoised spherical gaussian resolved against the pixel's own
 // normal (recovers the normal map's detail the blur lost). ReLAX specular SH (the reflections): resolved with
-// NRD_SG_ResolveSpecular against the pixel's normal, view direction and roughness (guide w = 1 + smoothness).
+// NRD_SG_ResolveSpecular against the pixel's normal, view direction and roughness (from the smoothness IndirectRays.hlsl
+// used, left in Output's w: 1 + smoothness, the water's corrected).
 // ReLAX's outputs are read through UAVs: they stay in the UNORDERED_ACCESS state NRD left them in.
 
 #include "NRD.hlsli"
@@ -49,7 +50,9 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float3 normal = normalize(guide.xyz);
         float3 view = normalize(g_Constants.cameraPos - Input[source].xyz);
-        float roughness = 1.0 - saturate(guide.w - 1.0); // NRD's linear roughness: Unity's perceptual roughness
+        float traced = Output[id.xy].w;
+        float smoothness = traced > 0.0 ? saturate(traced - 1.0) : saturate(guide.w - 1.0);
+        float roughness = 1.0 - smoothness; // NRD's linear roughness: Unity's perceptual roughness
         NRD_SG sg = RELAX_BackEnd_UnpackSh(RelaxOut0[id.xy], RelaxOut1[id.xy].xyz);
         radiance = NRD_SG_ResolveSpecular(sg, normal, view, roughness);
     }

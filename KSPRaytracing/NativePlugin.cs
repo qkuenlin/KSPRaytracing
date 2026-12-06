@@ -152,6 +152,12 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetRelaxAntilagFn(int gi, int reflections);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetNrdValidationFn(int mode);
         delegate void SetGIScaleFn(int scale);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -208,6 +214,8 @@ namespace KSPRaytracing
         static SetGIViewFn setGIView, setReflectionView;
         static SetGIParamsFn setGIParams, setReflectionParams;
         static SetGIDenoiserFn setGIDenoiser, setReflectionDenoiser;
+        static SetRelaxAntilagFn setRelaxAntilag;
+        static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
@@ -300,6 +308,8 @@ namespace KSPRaytracing
             setReflectionParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetReflectionParams");
             setGIDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetGIDenoiser");
             setReflectionDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetReflectionDenoiser");
+            setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
+            setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
@@ -447,6 +457,18 @@ namespace KSPRaytracing
         public static void SetReflectionParams(int view, bool enabled, int mode, Color sun, float maxDistance, float shadowMaxDistance)
         {
             if (Initialized && setReflectionParams != null) setReflectionParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
+        }
+
+        // ReLAX's antilag for the RTGI and the reflections (off: NRD's recommendation to start with)
+        public static void SetRelaxAntilag(bool gi, bool reflections)
+        {
+            if (Initialized && setRelaxAntilag != null) setRelaxAntilag(gi ? 1 : 0, reflections ? 1 : 0);
+        }
+
+        // NRD's validation overlay over a GI output: 0 off, 1 the RTGI's ReLAX, 2 the reflections'
+        public static void SetNrdValidation(int mode)
+        {
+            if (Initialized && setNrdValidation != null) setNrdValidation(mode);
         }
 
         // RT reflections' denoiser, every view: 0 off, 1 ReLAX specular, 2 ReLAX specular SH

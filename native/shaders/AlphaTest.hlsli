@@ -24,7 +24,7 @@ bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, floa
     return texel.a >= g.cutoff;
 }
 
-// Water (NativeScene.IncludeWater, test): semi transparent, each ray goes through or stops at random. Opacity: the
+// Water (NativeScene.IncludeWater): semi transparent, each ray goes through or stops at random. Opacity: the
 // Fresnel reflectance at the hit's angle over a base opacity, from mostly see through looking down to a mirror at
 // grazing angles. The rays that go through see the sea floor, unattenuated.
 static const uint CategoryWater = 1u << 7; // RaytracingScene.MaskWater, in the instance's InstanceID
@@ -75,3 +75,37 @@ bool PassesWater(uint contribution, uint geometryIndex, uint primitive, float2 b
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && CANDIDATE_PASSES(query)) \
             query.CommitNonOpaqueTriangleHit(); \
     }
+
+// The same with the water solid: the rays finding the surface Unity drew (which includes the oceans, opaque there)
+#define PROCEED_WITH_ALPHA_TEST_SOLID_WATER(query) \
+    while (query.Proceed()) \
+    { \
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && \
+            ((query.CandidateInstanceID() & CategoryWater) != 0 || CANDIDATE_PASSES(query))) \
+            query.CommitNonOpaqueTriangleHit(); \
+    }
+
+// Whether the traced water is the surface at distance along the camera ray (unit direction), within Guides.hlsl's
+// window (2%). Unity draws the oceans in forward rendering, after the G-buffer: their pixels keep the smoothness of what
+// is below the water (a submerged rover's), the water itself is fully smooth.
+bool WaterSurfaceAt(RaytracingAccelerationStructure scene, float3 cameraPos, float3 direction, float distance)
+{
+    RayDesc ray;
+    ray.Origin = cameraPos;
+    ray.Direction = direction;
+    ray.TMin = max(distance * 0.98 - 0.1, 0.0);
+    ray.TMax = distance * 1.02 + 0.1;
+
+    bool water = false;
+    RayQuery<RAY_FLAG_CULL_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    while (query.Proceed())
+    {
+        if ((query.CandidateInstanceID() & CategoryWater) != 0)
+        {
+            water = true;
+            query.Abort();
+        }
+    }
+    return water;
+}
