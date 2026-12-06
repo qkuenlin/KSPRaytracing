@@ -360,6 +360,64 @@ namespace KSPRaytracing
         static int users, lastUpdateFrame = -1, lastScanFrame = -1000, lastLogFrame = -1000, scanCount, nextMeshId = 1;
         static readonly System.Diagnostics.Stopwatch stopwatch = new System.Diagnostics.Stopwatch();
 
+        // Glass (transparent: not traced), drawn into RT glass reflections' own G-buffer (RaytracedShadows), from the
+        // candidates of each finished scan: renderers with at least one material of a glass shader (GlassShaders)
+        public static readonly List<Renderer> GlassRenderers = new List<Renderer>();
+        // (Settings.glassShaders: KSP's translucent ones, Unity's Standard of the kerbals' visors, the legacy transparent ones of
+        // mods' IVA windows), not the flags and decals that share them
+        public static readonly HashSet<string> GlassShaders = new HashSet<string>();
+        static readonly HashSet<string> transparentShadersSeen = new HashSet<string>();
+
+        // Glass: a transparent material of a glass shader, or named as glass (its material or renderer: the IVA windows of
+        // generic shaders, Unity's Unlit/Transparent "Glass" of the Mk1 cockpit), not additive effects
+        public static bool IsGlassMaterial(Material material, Renderer renderer)
+        {
+            if (material == null || material.shader == null || material.renderQueue <= (int)UnityEngine.Rendering.RenderQueue.GeometryLast)
+                return false;
+            if (IsFlagOrDecal(material.name)) return false;
+            string shader = material.shader.name;
+            if (GlassShaders.Contains(shader) || shader == DeferredLighting.GlassShader) return true;
+            if (shader.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0 || shader.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+            return IsGlassName(material.name) || (renderer != null && IsGlassName(renderer.name));
+        }
+
+        static readonly string[] GlassNames = { "glass", "window", "canopy", "visor" };
+
+        static bool IsGlassName(string name)
+        {
+            foreach (string glass in GlassNames)
+                if (name.IndexOf(glass, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        static bool IsFlagOrDecal(string name) =>
+            name.IndexOf("flag", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("decal", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        static void AddGlass(Renderer renderer)
+        {
+            if (renderer == null) return;
+            bool glass = false;
+            foreach (Material material in renderer.sharedMaterials)
+            {
+                if (material == null || material.shader == null) continue;
+                if (IsGlassMaterial(material, renderer)) glass = true;
+                else if (material.renderQueue > (int)UnityEngine.Rendering.RenderQueue.GeometryLast && transparentShadersSeen.Add(material.shader.name))
+                    Debug.Log($"[KSPRaytracing] Transparent shader not taken as glass: {material.shader.name} ({renderer.name}, {material.name})");
+            }
+            if (glass && !IsFlagOrDecal(renderer.name)) GlassRenderers.Add(renderer);
+        }
+
+        static void CollectGlass()
+        {
+            int previous = GlassRenderers.Count;
+            GlassRenderers.Clear();
+            foreach (MeshRenderer renderer in scanCandidates) AddGlass(renderer);
+            foreach (SkinnedMeshRenderer renderer in scanSkinnedCandidates) AddGlass(renderer);
+            if (GlassRenderers.Count != previous)
+                Debug.Log($"[KSPRaytracing] {GlassRenderers.Count} glass renderers");
+        }
+
         // Scan in progress
         static bool scanning;
         static readonly List<MeshRenderer> scanCandidates = new List<MeshRenderer>();
@@ -890,6 +948,7 @@ namespace KSPRaytracing
                     maxScanFrameMs = 0;
                 }
 
+                CollectGlass();
                 scanCandidates.Clear();
                 scanSkinnedCandidates.Clear();
             }

@@ -51,14 +51,35 @@ add_subdirectory(external/NRD EXCLUDE_FROM_ALL)
 set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADER_HEADERS)
 file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsli")
-foreach(SHADER TestPattern ShadowRays WorldDebugRays IndirectRays Skinning Guides SigmaResolve GIResolve GIDownsample GIUpsample NrdValidation)
-    set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
+# Each entry: the compiled shader's name (its .cso and g_<name>CS), its source, its defines (comma separated, none: -)
+set(SHADERS
+    "TestPattern:TestPattern:-" "ShadowRays:ShadowRays:-" "WorldDebugRays:WorldDebugRays:-" "Skinning:Skinning:-"
+    "Guides:Guides:-" "SigmaResolve:SigmaResolve:-" "GIDownsample:GIDownsample:-" "GIUpsample:GIUpsample:-"
+    "NrdValidation:NrdValidation:-"
+    # The RTGI (DIFFUSE) and the RT reflections (SPECULAR), with their GI debug views (DEBUG)
+    "IndirectRaysDiffuse:IndirectRays:DIFFUSE" "IndirectRaysDiffuseDebug:IndirectRays:DIFFUSE,DEBUG=1"
+    "IndirectRaysSpecular:IndirectRays:SPECULAR" "IndirectRaysSpecularDebug:IndirectRays:SPECULAR,DEBUG=1"
+    "IndirectRaysMirror:IndirectRays:MIRROR" # glass mirror reflections
+    "GIResolveDiffuse:GIResolve:DIFFUSE" "GIResolveSpecular:GIResolve:SPECULAR")
+foreach(ENTRY ${SHADERS})
+    string(REPLACE ":" ";" PARTS "${ENTRY}")
+    list(GET PARTS 0 SHADER)
+    list(GET PARTS 1 SOURCE)
+    list(GET PARTS 2 DEFINES)
+    set(DEFINE_ARGS)
+    if(NOT DEFINES STREQUAL "-")
+        string(REPLACE "," ";" DEFINES "${DEFINES}")
+        foreach(DEFINE ${DEFINES})
+            list(APPEND DEFINE_ARGS -D "${DEFINE}")
+        endforeach()
+    endif()
+    set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SOURCE}.hlsl")
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
-        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -I "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders" -Fh "${OUT}" -Vn g_${SHADER}CS -Fo "${SHADER_OUT}/${SHADER}.cso" "${SRC}"
+        COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 ${DEFINE_ARGS} -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -I "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders" -Fh "${OUT}" -Vn g_${SHADER}CS -Fo "${SHADER_OUT}/${SHADER}.cso" "${SRC}"
         DEPENDS "${SRC}" ${SHADER_INCLUDES} "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders/NRD.hlsli"
-        COMMENT "dxc ${SHADER}.hlsl")
+        COMMENT "dxc ${SHADER}.hlsl (${SOURCE}.hlsl)")
     list(APPEND SHADER_HEADERS "${OUT}")
     list(APPEND SHADER_BINARIES "${SHADER_OUT}/${SHADER}.cso")
 endforeach()

@@ -8,9 +8,11 @@ Shader "KSPRaytracing/ShadowInputs"
 {
     CGINCLUDE
             #include "UnityCG.cginc"
+            #include "SmoothnessRemap.cginc"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             float4 _CameraDepthTexture_TexelSize;
+            sampler2D _CameraGBufferTexture0;
             sampler2D _CameraGBufferTexture1;
             sampler2D _CameraGBufferTexture2;
 
@@ -98,7 +100,8 @@ Shader "KSPRaytracing/ShadowInputs"
                 float3 viewPos = ViewPos(i.uv, eyeDepth, sky);
                 if (sky) return 0.0;
 
-                float smoothness = _RTShadowUseGBufferNormals > 0.5 ? saturate(tex2D(_CameraGBufferTexture1, i.uv).a) : 0.0;
+                float smoothness = _RTShadowUseGBufferNormals > 0.5
+                    ? RemapSmoothness(tex2D(_CameraGBufferTexture1, i.uv).a, tex2D(_CameraGBufferTexture0, i.uv).rgb) : 0.0;
                 return float4(SurfaceNormal(i.uv, viewPos), 1.0 + smoothness);
             }
     ENDCG

@@ -37,6 +37,9 @@ namespace KSPRaytracing
         [Persistent] public bool shadowDenoiser = true;
         [Persistent] public string shadowlessMeshes = "";
         [Persistent] public string glassMaterials = "model_sph_interior, model_vab_interior";
+        // RT glass reflections: transparent materials of these shaders are glass (NativeScene.GlassShaders)
+        [Persistent] public string glassShaders = "KSP/Alpha/Translucent Specular, KSP/Alpha/Translucent, Standard (Specular setup), Standard, " +
+                                                  "Legacy Shaders/Transparent/Diffuse, Legacy Shaders/Transparent/Specular";
         [Persistent] public bool rtgi = false; // native: every mesh with its UVs, normals and material (ray traced GI)
         [Persistent] public float sigmaPlaneDistanceSensitivity = 0.02f;
         [Persistent] public int sigmaMaxStabilizedFrames = 7;

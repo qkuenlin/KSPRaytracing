@@ -41,11 +41,16 @@
 #include "TestPattern.h" // g_TestPatternCS
 #include "ShadowRays.h"  // g_ShadowRaysCS
 #include "WorldDebugRays.h" // g_WorldDebugRaysCS
-#include "IndirectRays.h" // g_IndirectRaysCS
+#include "IndirectRaysDiffuse.h"        // g_IndirectRaysDiffuseCS (IndirectRays.hlsl, DIFFUSE)
+#include "IndirectRaysDiffuseDebug.h"   // g_IndirectRaysDiffuseDebugCS (DIFFUSE, DEBUG)
+#include "IndirectRaysSpecular.h"       // g_IndirectRaysSpecularCS (SPECULAR)
+#include "IndirectRaysSpecularDebug.h"  // g_IndirectRaysSpecularDebugCS (SPECULAR, DEBUG)
+#include "IndirectRaysMirror.h"         // g_IndirectRaysMirrorCS (MIRROR: the glass)
 #include "Skinning.h"   // g_SkinningCS
 #include "Guides.h"     // g_GuidesCS
 #include "SigmaResolve.h" // g_SigmaResolveCS
-#include "GIResolve.h"   // g_GIResolveCS
+#include "GIResolveDiffuse.h"   // g_GIResolveDiffuseCS (GIResolve.hlsl, DIFFUSE)
+#include "GIResolveSpecular.h"  // g_GIResolveSpecularCS (SPECULAR)
 #include "GIDownsample.h" // g_GIDownsampleCS
 #include "GIUpsample.h"   // g_GIUpsampleCS
 #include "NrdValidation.h" // g_NrdValidationCS
@@ -194,6 +199,10 @@ namespace
         float cameraPos[4] = {};    // xyz + near plane
         float cameraToWorld[12] = {}; // 3x3 rotation, rows padded to float4
         float viewProj[16] = {};    // projection * world to camera (GL convention), row major
+
+        // Scatterer's ocean of the frame (Ocean.hlsli, KSPRT_SetShadowOcean): center xyz, radius w (0: none); color rgb
+        float ocean[4] = {};
+        float oceanColor[4] = {};
     };
 
     // Keep in sync with Guides.hlsl
@@ -212,6 +221,7 @@ namespace
     // texture in the format KSPRaytracing/WorldDebug.shader displays
     struct DebugConstants
     {
+        // Keep in sync with WorldDebugRays.hlsl (its rows of 16 bytes)
         float projection[4];
         float cameraPos[4];
         float cameraToWorld[12]; // 3 rows, xyz used
@@ -222,6 +232,9 @@ namespace
         uint32_t width;
         uint32_t height;
         uint32_t lightCount; // GI lights (KSPRT_SetGILights), set at the event
+        uint32_t padding[3]; // HLSL's packing: a float4 starts a 16 byte row
+        float ocean[4];      // Ocean.hlsli, set at the event
+        float oceanColor[4];
     };
 
     struct DebugView
@@ -258,16 +271,21 @@ namespace
         uint32_t padding;
         float cameraPos[3];  // world space, set at the event (reflections' view direction)
         float padding2;
+        float ocean[4];      // Ocean.hlsli: the body's center (world), the sea level radius (0: no ocean), set at the event
+        float oceanColor[4];
     };
 
     // GIResolve.hlsl
     struct GIResolveConstants
     {
-        uint32_t width, height; // trace resolution
-        uint32_t sh;            // 0 radiance, 1 diffuse SH, 2 specular SH
+        uint32_t width, height;       // render resolution (the GI output)
+        uint32_t lowWidth, lowHeight; // trace resolution
+        uint32_t sh;                  // 0 radiance, 1 SH (diffuse or specular, as the permutation)
         uint32_t scale;
-        float cameraPos[3];     // world space (specular SH's view direction)
-        float padding;
+        uint32_t reblur;              // 1: ReBLUR's outputs, 0: ReLAX's
+        uint32_t padding;
+        float cameraPos[3];           // world space (specular SH's view direction)
+        float padding2;
     };
 
     // GIDownsample.hlsl and GIUpsample.hlsl
@@ -303,6 +321,7 @@ namespace
         nvrhi::BindingSetHandle validationBindings;
         uint32_t relaxFrame = 0;
         int relaxMode = 0;         // of the history, 0: none
+        uint64_t lastShadowEvent = 0; // the view's shadow event it last ran in: a gap (turned off meanwhile) restarts the history
         bool relaxFailed = false;
         float relaxPrevViewToClip[16] = {}, relaxPrevWorldToView[16] = {};
     };
@@ -323,6 +342,7 @@ namespace
     {
         bool valid = false;
         float projection[4], cameraPos[4], cameraToWorld[12], viewProj[16];
+        float ocean[4] = {}, oceanColor[4] = {};
         int stabilizedFrames = -1;
     };
     FrameCamera g_frameCameras[MaxShadowViews];
@@ -341,6 +361,40 @@ namespace
     ShadowViewRequest g_shadowRequests[MaxShadowViews];
     std::mutex g_shadowMutex;
 
+    // Glass mirror reflections of a shadow view (IndirectRays.hlsl, MIRROR): the glass isn't in the G-buffer (transparent),
+    // Unity draws its own small G-buffer of it (positions: world, w = 1 on glass; normals facing the camera, w > 0), one
+    // exact mirror ray per pixel at the render resolution, no denoiser. Output: Unity's ARGBHalf, the positions' size.
+    struct GlassView
+    {
+        SharedTexture output, environment, positions, normals;
+        nvrhi::BindingSetHandle bindings;
+        uint32_t boundVersion = 0;
+    };
+
+    struct GlassViewRequest
+    {
+        ID3D11Texture2D* output = nullptr; // each referenced until adopted
+        ID3D11Texture2D* environment = nullptr;
+        ID3D11Texture2D* positions = nullptr;
+        ID3D11Texture2D* normals = nullptr;
+        bool pending = false;
+        bool enabled = false;
+        GIConstants constants = {};
+
+        void Release()
+        {
+            for (ID3D11Texture2D** texture : { &output, &environment, &positions, &normals })
+            {
+                if (*texture) (*texture)->Release();
+                *texture = nullptr;
+            }
+        }
+    };
+
+    GlassView g_glassViews[MaxShadowViews];
+    GlassViewRequest g_glassRequests[MaxShadowViews];
+    float g_glassLightDir[MaxShadowViews][3] = {}; // render thread: the view's last shadow event's, for its glass event
+
     // Parameters and camera of each frame, snapshot by KSPRT_CommitShadowFrame on the main thread: the render event
     // names its slot, so the render thread uses the frame it's drawing even when the main thread is already a frame
     // ahead (Unity's multithreaded rendering; the IVA camera, drawn last, got the next frame's camera: flickering motion)
@@ -357,15 +411,22 @@ namespace
     nvrhi::ShaderHandle g_debugShader;
     nvrhi::BindingLayoutHandle g_debugLayout;
     nvrhi::ComputePipelineHandle g_debugPipeline;
-    nvrhi::ShaderHandle g_giShader;
+    // IndirectRays.hlsl's permutations (GIVariant): DIFFUSE (the RTGI) or SPECULAR (the reflections), with or without
+    // DEBUG (the GI debug views), and MIRROR (the glass); one layout for all
+    enum GIVariant { GIDiffuse = 0, GIDiffuseDebug = 1, GISpecular = 2, GISpecularDebug = 3, GIMirror = 4, GIVariants = 5 };
+    GIVariant GIVariantOf(bool reflection, bool debug) { return static_cast<GIVariant>((reflection ? 2 : 0) + (debug ? 1 : 0)); }
+    nvrhi::ShaderHandle g_giShader[GIVariants];
     nvrhi::BindingLayoutHandle g_giLayout;
-    nvrhi::ComputePipelineHandle g_giPipeline;
-    nvrhi::ShaderHandle g_giResolveShader;
+    nvrhi::ComputePipelineHandle g_giPipeline[GIVariants];
+    // GIResolve.hlsl's permutations: [0] DIFFUSE, [1] SPECULAR
+    nvrhi::ShaderHandle g_giResolveShader[2];
     nvrhi::BindingLayoutHandle g_giResolveLayout;
-    nvrhi::ComputePipelineHandle g_giResolvePipeline;
+    nvrhi::ComputePipelineHandle g_giResolvePipeline[2];
 
-    // RTGI below the render resolution: render pixels per traced pixel, per axis (1 full, 2 a quarter of the rays, ...)
+    // RTGI and RT reflections below the render resolution: render pixels per traced pixel, per axis (1 full, 2 a quarter
+    // of the rays, ...), each its own
     std::atomic<int> g_giScale { 2 };
+    std::atomic<int> g_reflectionScale { 1 };
     constexpr int MaxGIScale = 8;
     nvrhi::ShaderHandle g_giDownsampleShader, g_giUpsampleShader;
     nvrhi::BindingLayoutHandle g_giDownsampleLayout, g_giUpsampleLayout;
@@ -558,6 +619,8 @@ namespace
         float specular[4], emissive[4];
     };
     static_assert(sizeof(GeometryInfo) % 16 == 0, "GeometryInfo: 16 byte multiple");
+    static_assert(offsetof(DebugConstants, ocean) % 16 == 0, "DebugConstants: HLSL starts a float4 on a 16 byte row");
+    static_assert(offsetof(GIConstants, ocean) % 16 == 0, "GIConstants: HLSL starts a float4 on a 16 byte row");
 
     // Vertex data layout of a mesh (see StoreVertexData): stride per triangle in uints (low 8 bits), and which
     // attributes it has (VertexHas* << 8). Keep in sync with GeometryData.hlsli.
@@ -924,6 +987,12 @@ namespace
     // world), uploaded with each TLAS build; transforms by instance key of the last build
     std::vector<float> g_prevTransformData;
     std::unordered_map<int32_t, std::array<float, 12>> g_lastTransforms, g_lastTransformsBuilding;
+    // The previous transforms of the instance list built (the list before it): a rebuild of the same list (new BLASes,
+    // alpha data) for another view of the frame keeps them, not the list's own transforms (no motion at all: the
+    // denoisers lost their history on everything moving, the IVA after each scan). g_prevStill: the rebuild is for a
+    // view that already had this list, a later frame where nothing moved.
+    std::unordered_map<int32_t, std::array<float, 12>> g_generationPrevTransforms;
+    bool g_prevStill = false;
     nvrhi::BufferHandle g_prevTransformBuffer;
     size_t g_prevTransformCapacity = 0;
     bool g_prevTransformsStill = false; // uploaded as "no motion" since the last build
@@ -977,7 +1046,7 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuReflections, GpuReflectionsDenoise, GpuReflectionsUpsample, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuReflections, GpuReflectionsDenoise, GpuReflectionsUpsample, GpuGlass, GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -1034,6 +1103,7 @@ namespace
         RenderEvent_Shadows = 2, // IssuePluginEventAndData, data = shadow view index
         RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
         RenderEvent_ReloadShaders = 4, // shaders read again from PluginData/Shaders/*.cso
+        RenderEvent_Glass = 5, // IssuePluginEventAndData, data = shadow view index: its glass mirrors (after its shadows)
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1123,6 +1193,7 @@ namespace
         g_instanceDescs.clear();
         g_prevTransformData.clear();
         g_lastTransforms.clear();
+        g_generationPrevTransforms.clear();
         g_prevTransformBuffer = nullptr;
         g_prevTransformCapacity = 0;
         g_instanceEmissiveData.clear();
@@ -1158,6 +1229,10 @@ namespace
                 if (g_giRequests[slot].environment) g_giRequests[slot].environment->Release();
                 g_giRequests[slot] = GIViewRequest();
             }
+
+            g_glassViews[i] = GlassView();
+            g_glassRequests[i].Release();
+            g_glassRequests[i] = GlassViewRequest();
         }
     }
 
@@ -1173,10 +1248,10 @@ namespace
         for (TimerSet& set : g_timerSets) set = TimerSet();
         g_currentTimers = nullptr;
         g_debugPipeline = nullptr;
-        g_giPipeline = nullptr;
+        for (auto& pipeline : g_giPipeline) pipeline = nullptr;
         g_giLayout = nullptr;
-        g_giShader = nullptr;
-        g_giResolvePipeline = nullptr;
+        for (auto& shader : g_giShader) shader = nullptr;
+        for (auto& pipeline : g_giResolvePipeline) pipeline = nullptr;
         g_giDownsamplePipeline = nullptr;
         g_giDownsampleLayout = nullptr;
         g_giDownsampleShader = nullptr;
@@ -1184,7 +1259,7 @@ namespace
         g_giUpsampleLayout = nullptr;
         g_giUpsampleShader = nullptr;
         g_giResolveLayout = nullptr;
-        g_giResolveShader = nullptr;
+        for (auto& shader : g_giResolveShader) shader = nullptr;
         g_giLightBuffer = nullptr;
         g_giLightCount = 0;
         {
@@ -1387,7 +1462,11 @@ namespace
 
         // GI debug view (IndirectRays.hlsl): the surface bindings of the debug view, plus the guide, blue noise and
         // environment textures
-        g_giShader = LoadShader("IndirectRays", g_IndirectRaysCS, sizeof(g_IndirectRaysCS));
+        g_giShader[GIDiffuse] = LoadShader("IndirectRaysDiffuse", g_IndirectRaysDiffuseCS, sizeof(g_IndirectRaysDiffuseCS));
+        g_giShader[GIDiffuseDebug] = LoadShader("IndirectRaysDiffuseDebug", g_IndirectRaysDiffuseDebugCS, sizeof(g_IndirectRaysDiffuseDebugCS));
+        g_giShader[GISpecular] = LoadShader("IndirectRaysSpecular", g_IndirectRaysSpecularCS, sizeof(g_IndirectRaysSpecularCS));
+        g_giShader[GISpecularDebug] = LoadShader("IndirectRaysSpecularDebug", g_IndirectRaysSpecularDebugCS, sizeof(g_IndirectRaysSpecularDebugCS));
+        g_giShader[GIMirror] = LoadShader("IndirectRaysMirror", g_IndirectRaysMirrorCS, sizeof(g_IndirectRaysMirrorCS));
         g_giLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
@@ -1404,10 +1483,15 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIConstants))));
-        g_giPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
-            .setComputeShader(g_giShader)
-            .addBindingLayout(g_giLayout)
-            .addBindingLayout(g_bindlessLayout));
+        for (int variant = 0; variant < GIVariants; variant++)
+        {
+            if (!g_giShader[variant] || !g_giLayout) return false;
+            g_giPipeline[variant] = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+                .setComputeShader(g_giShader[variant])
+                .addBindingLayout(g_giLayout)
+                .addBindingLayout(g_bindlessLayout));
+            if (!g_giPipeline[variant]) return false;
+        }
         g_giLightBuffer = g_device->createBuffer(nvrhi::BufferDesc()
             .setByteSize(MaxGILights * GILightFloats * sizeof(float))
             .setStructStride(GILightFloats * sizeof(float))
@@ -1415,7 +1499,7 @@ namespace
             .setKeepInitialState(true)
             .setDebugName("GI lights"));
         g_giLightCount = 0;
-        if (!g_giShader || !g_giLayout || !g_giPipeline || !g_giLightBuffer)
+        if (!g_giLightBuffer)
             return false;
 
         // Denoiser guides (Guides.hlsl): the ray bindings of the debug view, plus the guide texture, previous
@@ -1462,7 +1546,8 @@ namespace
             return false;
 
         // ReLAX's denoised GI into the GI output (GIResolve.hlsl)
-        g_giResolveShader = LoadShader("GIResolve", g_GIResolveCS, sizeof(g_GIResolveCS));
+        g_giResolveShader[0] = LoadShader("GIResolveDiffuse", g_GIResolveDiffuseCS, sizeof(g_GIResolveDiffuseCS));
+        g_giResolveShader[1] = LoadShader("GIResolveSpecular", g_GIResolveSpecularCS, sizeof(g_GIResolveSpecularCS));
         g_giResolveLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
@@ -1470,12 +1555,16 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIResolveConstants))));
-        g_giResolvePipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
-            .setComputeShader(g_giResolveShader)
-            .addBindingLayout(g_giResolveLayout));
-        if (!g_giResolveShader || !g_giResolveLayout || !g_giResolvePipeline)
-            return false;
+        for (int variant = 0; variant < 2; variant++)
+        {
+            if (!g_giResolveShader[variant] || !g_giResolveLayout) return false;
+            g_giResolvePipeline[variant] = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
+                .setComputeShader(g_giResolveShader[variant])
+                .addBindingLayout(g_giResolveLayout));
+            if (!g_giResolvePipeline[variant]) return false;
+        }
 
         // RTGI below the render resolution: ReLAX's guides down (GIDownsample.hlsl), the GI up (GIUpsample.hlsl)
         g_giDownsampleShader = LoadShader("GIDownsample", g_GIDownsampleCS, sizeof(g_GIDownsampleCS));
@@ -1688,6 +1777,8 @@ namespace
             memcpy(camera.cameraPos, params.cameraPos, sizeof(camera.cameraPos));
             memcpy(camera.cameraToWorld, params.cameraToWorld, sizeof(camera.cameraToWorld));
             memcpy(camera.viewProj, params.viewProj, sizeof(camera.viewProj));
+            memcpy(camera.ocean, params.ocean, sizeof(camera.ocean));
+            memcpy(camera.oceanColor, params.oceanColor, sizeof(camera.oceanColor));
             camera.stabilizedFrames = params.stabilizedFrames;
             g_frameInstancesWanted = slot >= 0 ? params.instancesGeneration : 0;
             constants.cosSunRadius = params.sunRadius > 0.0f ? std::cos(std::min(params.sunRadius, 0.5f)) : 1.0f;
@@ -3307,8 +3398,9 @@ namespace
     // Previous transform of an instance key, or the current one (new instance: no motion)
     const float* PreviousTransform(int32_t key, const float* current)
     {
-        auto previous = g_lastTransforms.find(key);
-        return previous != g_lastTransforms.end() ? previous->second.data() : current;
+        if (g_prevStill) return current;
+        auto previous = g_generationPrevTransforms.find(key);
+        return previous != g_generationPrevTransforms.end() ? previous->second.data() : current;
     }
 
     void UploadPrevTransforms()
@@ -3462,8 +3554,15 @@ namespace
             }
             return;
         }
+        {
+            const uint32_t viewBit = view >= 0 && view < 32 ? (1u << view) : 0u;
+            const bool sameGeneration = generation == g_tlasGeneration && g_tlas != nullptr;
+            g_prevStill = sameGeneration && (g_tlasViewsUsed & viewBit) != 0;
+            if (!sameGeneration)
+                g_generationPrevTransforms.swap(g_lastTransforms); // g_lastTransforms is rebuilt below
+            g_tlasViewsUsed = sameGeneration ? (g_tlasViewsUsed | viewBit) : viewBit;
+        }
         g_tlasGeneration = generation;
-        g_tlasViewsUsed = view >= 0 && view < 32 ? (1u << view) : 0u;
         g_forceTlasRebuild = false;
 
         g_instanceDescs.clear();
@@ -3945,6 +4044,74 @@ namespace
         return true;
     }
 
+    // Render thread: picks up new textures and the parameters of a glass view, returns false when it isn't traced this
+    // frame
+    bool UpdateGlassView(int index, GIConstants& constants)
+    {
+        GlassViewRequest adopted;
+        bool pending, enabled;
+        {
+            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            GlassViewRequest& request = g_glassRequests[index];
+            pending = request.pending;
+            if (pending)
+            {
+                adopted.output = request.output;
+                adopted.environment = request.environment;
+                adopted.positions = request.positions;
+                adopted.normals = request.normals;
+                request.output = request.environment = request.positions = request.normals = nullptr;
+                request.pending = false;
+            }
+            enabled = request.enabled;
+            constants = request.constants;
+        }
+
+        GlassView& view = g_glassViews[index];
+        if (pending)
+        {
+            if (view.bindings)
+                g_device->waitForIdle(); // the previous shared textures may still be in use
+            view = GlassView();
+
+            const std::string name = "Glass view " + std::to_string(index);
+            if (adopted.output && adopted.environment && adopted.positions && adopted.normals &&
+                CreateSharedTexture(adopted.output, true, name + " output", view.output) &&
+                CreateSharedTexture(adopted.environment, false, name + " environment", view.environment) &&
+                CreateSharedTexture(adopted.positions, false, name + " positions", view.positions) &&
+                CreateSharedTexture(adopted.normals, false, name + " normals", view.normals))
+            {
+                if (view.positions.width != view.output.width || view.positions.height != view.output.height ||
+                    view.normals.width != view.output.width || view.normals.height != view.output.height)
+                {
+                    Log(name + ": the positions, normals and output differ in size, not traced");
+                    view = GlassView();
+                }
+                else
+                {
+                    Log(name + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " textures created");
+                }
+            }
+            else
+            {
+                view = GlassView();
+            }
+            adopted.Release(); // references taken in KSPRT_SetGlassView
+        }
+
+        if (!enabled || !view.output)
+            return false;
+
+        constants.width = view.output.width;
+        constants.height = view.output.height;
+        constants.scale = 1;
+        constants.mode = 0;
+        constants.flags = 0;
+        static uint32_t frames[MaxShadowViews] = {};
+        constants.frame = frames[index]++;
+        return true;
+    }
+
     // NRD's matrices (column vectors, column-major) for a frame camera: view space z forward (positive depth), and clip
     // y flipped, as our textures store the bottom row first (NRD's uv from clip has y down)
     void NrdMatrices(const FrameCamera& camera, float viewToClip[16], float worldToView[16])
@@ -3993,11 +4160,11 @@ namespace
         native->ResourceBarrier(1, &barrier);
     }
 
-    // The GI view's targets at the trace resolution (g_giScale), made again when the scale or the output changes (the
+    // The GI view's targets at the trace resolution (g_giScale, g_reflectionScale), made again when the scale or the output changes (the
     // denoiser's history restarts), and the trace resolution in the constants. False if they can't be made.
     bool EnsureGITargets(int index, GIView& view, GIConstants& constants)
     {
-        const uint32_t scale = static_cast<uint32_t>(std::clamp(g_giScale.load(), 1, MaxGIScale));
+        const uint32_t scale = static_cast<uint32_t>(std::clamp((view.reflection ? g_reflectionScale : g_giScale).load(), 1, MaxGIScale));
         const uint32_t width = (view.output.width + scale - 1) / scale, height = (view.output.height + scale - 1) / scale;
         if (view.scale != scale || view.traceWidth != width || view.traceHeight != height)
         {
@@ -4055,7 +4222,7 @@ namespace
         return true;
     }
 
-    // Below the render resolution: the low resolution GI (raw rays or ReLAX's) into the GI output (GIUpsample.hlsl)
+    // Below the render resolution, not denoised: the low resolution GI (raw rays) into the GI output (GIUpsample.hlsl)
     void UpsampleGI(GIView& giView, ShadowView& view)
     {
         if (!giView.upsampleBindings)
@@ -4189,22 +4356,27 @@ namespace
                 giView.resolveBindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
                     .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                     .addItem(nvrhi::BindingSetItem::Texture_SRV(1, view.guide.texture))
-                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, low ? giView.low.Get() : giView.output.texture.Get()))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.output.texture))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxOut0))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxOut1))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(3, low ? giView.low.Get() : giView.output.texture.Get()))
                     .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIResolveConstants))),
                     g_giResolveLayout);
             }
 
+            // Upsampled and resolved at the render resolution in one pass (no UpsampleGI afterwards)
             GIResolveConstants resolve = {};
-            resolve.width = width;
-            resolve.height = height;
-            resolve.sh = settings.mode == Denoiser::GIRelaxSh ? 1u : settings.mode == Denoiser::GIRelaxSpecularSh ? 2u : 0u;
+            resolve.width = giView.output.width;
+            resolve.height = giView.output.height;
+            resolve.lowWidth = width;
+            resolve.lowHeight = height;
+            resolve.sh = Denoiser::IsSh(settings.mode) ? 1u : 0u;
+            resolve.reblur = Denoiser::IsReblur(settings.mode) ? 1u : 0u;
             resolve.scale = giView.scale;
             memcpy(resolve.cameraPos, camera.cameraPos, sizeof(resolve.cameraPos));
-            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giResolvePipeline).addBindingSet(giView.resolveBindings));
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giResolvePipeline[giView.reflection ? 1 : 0]).addBindingSet(giView.resolveBindings));
             g_commandList->setPushConstants(&resolve, sizeof(resolve));
-            g_commandList->dispatch((width + 7) / 8, (height + 7) / 8);
+            g_commandList->dispatch((resolve.width + 7) / 8, (resolve.height + 7) / 8);
 
             memcpy(giView.relaxPrevViewToClip, frame.viewToClip, sizeof(giView.relaxPrevViewToClip));
             memcpy(giView.relaxPrevWorldToView, frame.worldToView, sizeof(giView.relaxPrevWorldToView));
@@ -4237,6 +4409,9 @@ namespace
             return;
 
         ShadowView& view = g_shadowViews[index];
+        memcpy(g_glassLightDir[index], constants.lightDir, sizeof(g_glassLightDir[index]));
+        static uint64_t shadowEvents[MaxShadowViews] = {};
+        const uint64_t shadowEvent = ++shadowEvents[index];
 
         if (view.guide) constants.flags |= 8u; // FlagGuide
         if (g_sigma.load())
@@ -4269,8 +4444,12 @@ namespace
             if (gi && !EnsureGITargets(giSlot, giView, giConstantsOf[kind]))
                 gi = false;
             giOf[kind] = gi;
+            // Off for a while (the reflections or the GI turned off and on again): the history holds what was in view
+            // back then, ghosts of it
+            if (gi && giView.lastShadowEvent + 1 != shadowEvent)
+                giView.relaxMode = 0;
+            if (gi) giView.lastShadowEvent = shadowEvent;
         }
-
         std::vector<MeshGeometry> ready;
         std::vector<TextureData> readyTextures;
         UpdateSceneReadbacks(ready, readyTextures);
@@ -4460,6 +4639,8 @@ namespace
 
         if (debug)
         {
+            memcpy(debugConstants.ocean, camera.ocean, sizeof(debugConstants.ocean));
+            memcpy(debugConstants.oceanColor, camera.oceanColor, sizeof(debugConstants.oceanColor));
             BeginSection(GpuDebug);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_debugPipeline).addBindingSet(debugView.bindings).addBindingSet(g_textureTable));
             g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
@@ -4488,17 +4669,18 @@ namespace
             GIView& giView = *giViewOf[kind];
             GIConstants& giConstants = giConstantsOf[kind];
             const int mode = denoiserOf[kind]->mode;
-            giDenoiseOf[kind] = mode != 0 && guidesRan && !guidesDebug && g_giResolvePipeline && !giView.relaxFailed;
+            giDenoiseOf[kind] = mode != 0 && guidesRan && !guidesDebug && g_giResolvePipeline[kind] && !giView.relaxFailed;
             if (giDenoiseOf[kind])
-                giConstants.flags = 1u | (mode == Denoiser::GIRelaxSh || mode == Denoiser::GIRelaxSpecularSh ? 2u : 0u); // FlagDenoise, FlagSh
+                giConstants.flags = 1u | (Denoiser::IsSh(mode) ? 2u : 0u) | (Denoiser::IsReblur(mode) ? 16u : 0u); // FlagDenoise, FlagSh, FlagReblur
             if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
-            if (kind == 1) giConstants.flags |= 8u;           // FlagReflection
             memcpy(giConstants.cameraPos, camera.cameraPos, sizeof(giConstants.cameraPos));
+            memcpy(giConstants.ocean, camera.ocean, sizeof(giConstants.ocean));
+            memcpy(giConstants.oceanColor, camera.oceanColor, sizeof(giConstants.oceanColor));
             memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
 
             const GpuSection section = kind == 1 ? GpuReflections : GpuGI;
             BeginSection(section);
-            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIVariantOf(kind == 1, giConstants.mode != 0)]).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
             g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
             g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
             EndSection(section);
@@ -4603,7 +4785,7 @@ namespace
                 DenoiseGI(GIViewSlot(index, kind == 1), giView, view, camera, *denoiserOf[kind]);
             else
                 giView.relaxMode = 0; // history restarts when denoising resumes
-            if (giView.scale > 1 && !(giDenoiseOf[kind] && giView.relaxFailed))
+            if (giView.scale > 1 && !giDenoiseOf[kind]) // denoised: GIResolve.hlsl upsampled it
                 UpsampleGI(giView, view);
             if (giDenoiseOf[kind] && !giView.relaxFailed && giView.validation && g_nrdValidation.load() == kind + 1)
                 OverlayValidation(giView);
@@ -4627,6 +4809,103 @@ namespace
         g_device->runGarbageCollection();
     }
 
+    // The glass mirrors of a shadow view (RenderEvent_Glass, after the view's shadow event in the same camera: its TLAS
+    // and frame camera): later in Unity's frame than the shadows, as the glass G-buffer has what is drawn after the
+    // opaque pass (Scatterer's ocean). One exact ray per pixel, the specular highlights at the hits (FlagSpecular) as
+    // the reflections', never denoised.
+    void RenderGlass(intptr_t data)
+    {
+        const int index = static_cast<int>(data & 0xFF);
+        if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
+            return;
+
+        GIConstants glassConstants = {};
+        if (!UpdateGlassView(index, glassConstants))
+            return;
+        GlassView& glassView = g_glassViews[index];
+        const FrameCamera& camera = g_frameCameras[index];
+        if (!camera.valid || !g_tlas || !g_geometryBuffer || !g_vertexDataPool.buffer || !g_giPipeline[GIMirror])
+            return;
+
+        KSPD3D12_CopyToShared(glassView.environment.shared.get());
+        KSPD3D12_CopyToShared(glassView.positions.shared.get());
+        KSPD3D12_CopyToShared(glassView.normals.shared.get());
+        KSPD3D12_D3D11ToD3D12();
+
+        g_commandList->open();
+        BeginTimers();
+
+        if (!g_instanceEmissiveBuffer) UploadInstanceEmissive();
+        if (!glassView.bindings || glassView.boundVersion != g_bindingsVersion)
+        {
+            // The ReLAX inputs aren't written (never denoised): the output again
+            glassView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(0, glassView.positions.texture))
+                .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
+                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(4, glassView.normals.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(5, g_blueNoise))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, g_instanceEmissiveBuffer))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(7, glassView.environment.texture))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, g_giLightBuffer))
+                .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, glassView.output.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, glassView.output.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(2, glassView.output.texture))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIConstants))),
+                g_giLayout);
+            glassView.boundVersion = g_bindingsVersion;
+        }
+
+        const bool traced = glassView.bindings != nullptr;
+        if (traced)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_giLightMutex);
+                if (g_giLightsChanged)
+                {
+                    g_giLightsChanged = false;
+                    g_giLightCount = static_cast<uint32_t>(std::min<size_t>(g_giLightData.size() / GILightFloats, MaxGILights));
+                    if (g_giLightCount > 0)
+                        g_commandList->writeBuffer(g_giLightBuffer, g_giLightData.data(), g_giLightCount * GILightFloats * sizeof(float));
+                }
+            }
+            glassConstants.lightCount = g_giLightCount;
+
+            // What the rays read, as in RenderShadows (automatic barriers off for the shared textures)
+            g_commandList->setAccelStructState(g_tlas, nvrhi::ResourceStates::AccelStructRead);
+            g_commandList->setTextureState(g_blueNoise, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+            g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
+            g_commandList->setBufferState(g_instanceEmissiveBuffer, nvrhi::ResourceStates::ShaderResource);
+            g_commandList->setBufferState(g_vertexDataPool.buffer, nvrhi::ResourceStates::ShaderResource);
+            g_commandList->setBufferState(g_giLightBuffer, nvrhi::ResourceStates::ShaderResource);
+            g_commandList->commitBarriers();
+            g_commandList->setEnableAutomaticBarriers(false);
+
+            glassConstants.flags = 4u; // FlagSpecular
+            memcpy(glassConstants.cameraPos, camera.cameraPos, sizeof(glassConstants.cameraPos));
+            memcpy(glassConstants.ocean, camera.ocean, sizeof(glassConstants.ocean));
+            memcpy(glassConstants.oceanColor, camera.oceanColor, sizeof(glassConstants.oceanColor));
+            memcpy(glassConstants.lightDir, g_glassLightDir[index], sizeof(glassConstants.lightDir));
+            BeginSection(GpuGlass);
+            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIMirror]).addBindingSet(glassView.bindings).addBindingSet(g_textureTable));
+            g_commandList->setPushConstants(&glassConstants, sizeof(glassConstants));
+            g_commandList->dispatch((glassConstants.width + 7) / 8, (glassConstants.height + 7) / 8);
+            EndSection(GpuGlass);
+
+            g_commandList->setEnableAutomaticBarriers(true);
+        }
+
+        EndTimers();
+        g_commandList->close();
+        g_device->executeCommandList(g_commandList);
+
+        KSPD3D12_D3D12ToD3D11();
+        if (traced) KSPD3D12_CopyFromShared(glassView.output.shared.get());
+        CheckDeviceLost();
+    }
+
     // Render thread: every shader read again (file first), each pipeline recreated with its existing binding layouts
     // (binding sets stay valid). A shader that fails keeps its previous pipeline.
     void ReloadShaders()
@@ -4647,11 +4926,16 @@ namespace
             { "TestPattern", g_TestPatternCS, sizeof(g_TestPatternCS), std::addressof(g_testShader), std::addressof(g_testPipeline), g_testLayout, false },
             { "ShadowRays", g_ShadowRaysCS, sizeof(g_ShadowRaysCS), std::addressof(g_shadowShader), std::addressof(g_shadowPipeline), g_shadowLayout, true },
             { "WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS), std::addressof(g_debugShader), std::addressof(g_debugPipeline), g_debugLayout, true },
-            { "IndirectRays", g_IndirectRaysCS, sizeof(g_IndirectRaysCS), std::addressof(g_giShader), std::addressof(g_giPipeline), g_giLayout, true },
+            { "IndirectRaysDiffuse", g_IndirectRaysDiffuseCS, sizeof(g_IndirectRaysDiffuseCS), std::addressof(g_giShader[GIDiffuse]), std::addressof(g_giPipeline[GIDiffuse]), g_giLayout, true },
+            { "IndirectRaysDiffuseDebug", g_IndirectRaysDiffuseDebugCS, sizeof(g_IndirectRaysDiffuseDebugCS), std::addressof(g_giShader[GIDiffuseDebug]), std::addressof(g_giPipeline[GIDiffuseDebug]), g_giLayout, true },
+            { "IndirectRaysSpecular", g_IndirectRaysSpecularCS, sizeof(g_IndirectRaysSpecularCS), std::addressof(g_giShader[GISpecular]), std::addressof(g_giPipeline[GISpecular]), g_giLayout, true },
+            { "IndirectRaysSpecularDebug", g_IndirectRaysSpecularDebugCS, sizeof(g_IndirectRaysSpecularDebugCS), std::addressof(g_giShader[GISpecularDebug]), std::addressof(g_giPipeline[GISpecularDebug]), g_giLayout, true },
+            { "IndirectRaysMirror", g_IndirectRaysMirrorCS, sizeof(g_IndirectRaysMirrorCS), std::addressof(g_giShader[GIMirror]), std::addressof(g_giPipeline[GIMirror]), g_giLayout, true },
             { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
             { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
             { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
-            { "GIResolve", g_GIResolveCS, sizeof(g_GIResolveCS), std::addressof(g_giResolveShader), std::addressof(g_giResolvePipeline), g_giResolveLayout, false },
+            { "GIResolveDiffuse", g_GIResolveDiffuseCS, sizeof(g_GIResolveDiffuseCS), std::addressof(g_giResolveShader[0]), std::addressof(g_giResolvePipeline[0]), g_giResolveLayout, false },
+            { "GIResolveSpecular", g_GIResolveSpecularCS, sizeof(g_GIResolveSpecularCS), std::addressof(g_giResolveShader[1]), std::addressof(g_giResolvePipeline[1]), g_giResolveLayout, false },
             { "GIDownsample", g_GIDownsampleCS, sizeof(g_GIDownsampleCS), std::addressof(g_giDownsampleShader), std::addressof(g_giDownsamplePipeline), g_giDownsampleLayout, false },
             { "GIUpsample", g_GIUpsampleCS, sizeof(g_GIUpsampleCS), std::addressof(g_giUpsampleShader), std::addressof(g_giUpsamplePipeline), g_giUpsampleLayout, false },
             { "NrdValidation", g_NrdValidationCS, sizeof(g_NrdValidationCS), std::addressof(g_validationShader), std::addressof(g_validationPipeline), g_validationLayout, false },
@@ -4703,6 +4987,7 @@ namespace
         switch (eventId)
         {
         case RenderEvent_Shadows: RenderShadows(reinterpret_cast<intptr_t>(data)); break;
+        case RenderEvent_Glass: RenderGlass(reinterpret_cast<intptr_t>(data)); break;
         default: break;
         }
     }
@@ -4847,6 +5132,20 @@ KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const
         request.cameraToWorld[row * 4 + 3] = 0.0f;
     }
     memcpy(request.viewProj, viewProj, sizeof(request.viewProj));
+}
+
+// Scatterer's ocean for the view's next frames (main thread, every frame, before KSPRT_CommitShadowFrame): the body's
+// center in the ray traced world, the sea level radius (0: no ocean, the rays go through to the seabed), the water's
+// albedo (gamma space). Hit by the GI, reflection, glass and world debug rays (Ocean.hlsli).
+KSPRT_EXPORT void KSPRT_SetShadowOcean(int view, float centerX, float centerY, float centerZ, float radius, float r, float g, float b)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    ShadowViewRequest& request = g_shadowRequests[view];
+    const float ocean[4] = { centerX, centerY, centerZ, radius > 0.0f ? radius : 0.0f };
+    const float color[4] = { r, g, b, 0.0f };
+    memcpy(request.ocean, ocean, sizeof(request.ocean));
+    memcpy(request.oceanColor, color, sizeof(request.oceanColor));
 }
 
 // Snapshots the view's current parameters and camera for this frame's render event, returns the slot to pass with it
@@ -5032,6 +5331,43 @@ KSPRT_EXPORT void KSPRT_SetReflectionParams(int view, int enabled, int mode, flo
     SetGIParams(GIViewSlot(view, true), enabled, mode, sunR, sunG, sunB, maxDistance, shadowMaxDistance);
 }
 
+// Glass mirror reflections of a shadow view (IndirectRays.hlsl, MIRROR): Unity's output (ARGBHalf: rgb = the mirrored
+// radiance, w = 1 on glass, 0 elsewhere), the environment the rays miss into (the reflections' sharp one) and the glass
+// G-buffer: positions (world, w = 1 on glass) and normals (facing the camera, w > 0 on glass), all the same size.
+// Adopted at the view's next shadow event; nullptr releases them.
+KSPRT_EXPORT void KSPRT_SetGlassView(int view, void* outputTexture, void* environmentTexture, void* positionsTexture, void* normalsTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    ID3D11Texture2D* textures[4] = { static_cast<ID3D11Texture2D*>(outputTexture), static_cast<ID3D11Texture2D*>(environmentTexture),
+                                     static_cast<ID3D11Texture2D*>(positionsTexture), static_cast<ID3D11Texture2D*>(normalsTexture) };
+    for (ID3D11Texture2D* texture : textures)
+        if (texture) texture->AddRef();
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    GlassViewRequest& request = g_glassRequests[view];
+    request.Release();
+    request.output = textures[0];
+    request.environment = textures[1];
+    request.positions = textures[2];
+    request.normals = textures[3];
+    request.pending = true;
+}
+
+// Per frame glass parameters (main thread), as KSPRT_SetGIParams (no debug modes)
+KSPRT_EXPORT void KSPRT_SetGlassParams(int view, int enabled, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    GlassViewRequest& request = g_glassRequests[view];
+    request.enabled = enabled != 0;
+    GIConstants& c = request.constants;
+    c.sunColor[0] = sunR;
+    c.sunColor[1] = sunG;
+    c.sunColor[2] = sunB;
+    c.maxDistance = maxDistance;
+    c.shadowMaxDistance = shadowMaxDistance;
+}
+
 // Point and spot lights for the GI hits (main thread, when they change): count lights of 12 floats, world space:
 // position, range, color * intensity (gamma space, as Unity's), cos of the spot's outer half angle (-2: point light),
 // spot direction, 1 if it casts shadows (else lit through everything). At most 64.
@@ -5043,22 +5379,25 @@ KSPRT_EXPORT void KSPRT_SetGILights(const float* lights, int count)
     g_giLightsChanged = true;
 }
 
-// GI denoiser (NRD ReLAX, needs the denoiser guides): mode 0 off (raw rays), 1 ReLAX diffuse, 2 ReLAX diffuse SH
-// (spherical gaussian, resolved per pixel: keeps the normal maps' detail). Its history length and pre-blur radius.
+// GI denoiser (NRD ReLAX or ReBLUR, needs the denoiser guides): mode 0 off (raw rays), 1 ReLAX diffuse, 2 ReLAX diffuse
+// SH (spherical gaussian, resolved per pixel: keeps the normal maps' detail), 3 ReBLUR diffuse, 4 ReBLUR diffuse SH. Its
+// history length and pre-blur radius.
 KSPRT_EXPORT void KSPRT_SetGIDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
 {
+    static const int modes[] = { 0, Denoiser::GIRelax, Denoiser::GIRelaxSh, Denoiser::GIReblur, Denoiser::GIReblurSh };
     std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
-    g_giDenoiser.mode = mode == Denoiser::GIRelaxSh ? Denoiser::GIRelaxSh : mode == Denoiser::GIRelax ? Denoiser::GIRelax : 0;
+    g_giDenoiser.mode = mode >= 0 && mode < 5 ? modes[mode] : 0;
     g_giDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
     g_giDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
 }
 
 // RT reflections' denoiser: mode 0 off (raw rays), 1 ReLAX specular, 2 ReLAX specular SH (spherical gaussian, resolved
-// per pixel with NRD_SG_ResolveSpecular). Its history length and pre-blur radius.
+// per pixel with NRD_SG_ResolveSpecular), 3 ReBLUR specular, 4 ReBLUR specular SH. Its history length and pre-blur radius.
 KSPRT_EXPORT void KSPRT_SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
 {
+    static const int modes[] = { 0, Denoiser::GIRelaxSpecular, Denoiser::GIRelaxSpecularSh, Denoiser::GIReblurSpecular, Denoiser::GIReblurSpecularSh };
     std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
-    g_reflectionDenoiser.mode = mode == 2 ? Denoiser::GIRelaxSpecularSh : mode == 1 ? Denoiser::GIRelaxSpecular : 0;
+    g_reflectionDenoiser.mode = mode >= 0 && mode < 5 ? modes[mode] : 0;
     g_reflectionDenoiser.maxAccumulatedFrameNum = static_cast<uint32_t>(std::clamp(maxAccumulatedFrames, 1, 255));
     g_reflectionDenoiser.prepassBlurRadius = std::clamp(prepassBlurRadius, 0.0f, 100.0f);
 }
@@ -5079,10 +5418,12 @@ KSPRT_EXPORT void KSPRT_SetNrdValidation(int mode)
     g_nrdValidation.store(std::clamp(mode, 0, 2));
 }
 
-// RTGI resolution: render pixels per traced pixel, per axis (1 full resolution, 2 a quarter of the rays, 4 a sixteenth)
-KSPRT_EXPORT void KSPRT_SetGIScale(int scale)
+// RTGI and RT reflections resolutions: render pixels per traced pixel, per axis (1 full resolution, 2 a quarter of the
+// rays, 4 a sixteenth)
+KSPRT_EXPORT void KSPRT_SetGIScale(int gi, int reflections)
 {
-    g_giScale.store(std::clamp(scale, 1, MaxGIScale));
+    g_giScale.store(std::clamp(gi, 1, MaxGIScale));
+    g_reflectionScale.store(std::clamp(reflections, 1, MaxGIScale));
 }
 
 // Specular highlights (sun and lights) at the GI rays' hits, on by default

@@ -93,8 +93,16 @@ void main(uint3 id : SV_DispatchThreadID)
     if (hit)
     {
         float3 hitPos = ray.Origin + ray.Direction * query.CommittedRayT();
-        float3 objectPos = mul(query.CommittedWorldToObject3x4(), float4(hitPos, 1.0));
+        float4 position = float4(mul(query.CommittedWorldToObject3x4(), float4(hitPos, 1.0)), 1.0);
         uint instance = query.CommittedInstanceIndex();
+
+        // Only the change of the point's world position is computed: (previous - current transform) * point, plus the
+        // skinned deformation. Through object space and back (planets' surfaces: large object coordinates) the point
+        // would lose centimeters at random, a pixel of motion on still terrain and water; a still instance's
+        // transforms are equal, its motion exactly 0. The offset to the surface Unity drew stays out of it too.
+        float3x4 current = query.CommittedObjectToWorld3x4();
+        float4 prev0 = PrevTransforms[instance * 3 + 0], prev1 = PrevTransforms[instance * 3 + 1], prev2 = PrevTransforms[instance * 3 + 2];
+        float3 change = float3(dot(prev0 - current[0], position), dot(prev1 - current[1], position), dot(prev2 - current[2], position));
 
         GeometryInfo g = Geometries[query.CommittedInstanceContributionToHitGroupIndex() + query.CommittedGeometryIndex()];
         if (g.dataStart != NoSlot && ((g.dataLayout >> 8) & VertexHasMotion))
@@ -105,16 +113,11 @@ void main(uint3 id : SV_DispatchThreadID)
             float3 m1 = float3(UnpackHalf2(VertexData[t.motion + 2]), f16tof32(VertexData[t.motion + 3]));
             float3 m2 = float3(UnpackHalf2(VertexData[t.motion + 4]), f16tof32(VertexData[t.motion + 5]));
             float3 deformation = m0 * (1.0 - b.x - b.y) + m1 * b.x + m2 * b.y;
-            if (all(isfinite(deformation))) objectPos += deformation;
+            if (all(isfinite(deformation)))
+                change += float3(dot(prev0.xyz, deformation), dot(prev1.xyz, deformation), dot(prev2.xyz, deformation));
         }
 
-        float4 position = float4(objectPos, 1.0);
-        prevWorld = float3(dot(PrevTransforms[instance * 3 + 0], position),
-                           dot(PrevTransforms[instance * 3 + 1], position),
-                           dot(PrevTransforms[instance * 3 + 2], position));
-
-        // The hit can be slightly off the surface Unity drew: keep the offset, so a static point gets no motion
-        prevWorld += surface - hitPos;
+        prevWorld = surface + change;
     }
 
     float3 motion = 0.0;

@@ -1,17 +1,34 @@
-// One bounce of diffuse indirect light (first RTGI step, shown by the world debug view's GI mode): from each pixel of the
-// G-buffer, one cosine distributed ray around its normal. A hit is lit by the sun (ray traced shadow) plus its own
-// emission and one of the point and spot lights (picked by its unshadowed contribution, ray traced shadow); a miss takes the environment (the reflection probe as a lat-long map, KSPRaytracing/WorldDebug pass 1).
-// Output: rgb = the ray's radiance (its average over the pixels is the irradiance / pi, Unity's ambient convention: the
-// pixel's diffuse indirect light is its albedo times this), w = 1, 0 on sky. A new random pattern every frame.
-// Denoised (FlagDenoise): Output is left alone, the radiance goes to NRD ReLAX's inputs instead, in linear (KSP's values
-// are gamma space: averaging them there would darken the sparse bright hits), GIResolve.hlsl writes Output afterwards.
-// Reflections (FlagReflection): the same, with the ray sampled from the GGX lobe of the pixel's view direction and
-// roughness (Guide w = 1 + smoothness) instead of the cosine lobe: rgb = the radiance averaged over the lobe (the
-// reflection probe's convention, the composite applies the environment BRDF), denoised by ReLAX specular.
-// Water (WaterSurfaceAt, AlphaTest.hlsli): fully smooth, whatever the G-buffer says. The smoothness used is passed to
-// GIResolve.hlsl in Output's w when denoised (1 + smoothness, 0 on sky; the resolve overwrites it).
+// Indirect rays from each pixel of the G-buffer, compiled as one of (CMakeLists.txt's permutations):
+//   DIFFUSE  RTGI: one bounce of diffuse indirect light, one cosine distributed ray around the pixel's normal. Output:
+//            rgb = the ray's radiance (its average over the pixels is the irradiance / pi, Unity's ambient convention:
+//            the pixel's diffuse indirect light is its albedo times this), denoised by ReLAX diffuse.
+//   SPECULAR RT reflections: the ray sampled from the GGX lobe of the pixel's view direction and roughness (Guide w =
+//            1 + smoothness) instead: rgb = the radiance averaged over the lobe (the reflection probe's convention, the
+//            composite applies the environment BRDF), denoised by ReLAX specular. Water (WaterSurfaceAt,
+//            AlphaTest.hlsli): fully smooth, whatever the G-buffer says.
+//   MIRROR   Glass mirror reflections (the helmets' visors, the IVA windows: transparent, not in the G-buffer): Input and
+//            Guide are Unity's glass G-buffer (RaytracedShadows' glass pass: world positions, w = 1 on glass; normals
+//            facing the camera), one exact mirror ray per pixel at the render resolution, every light summed (no
+//            noise), never denoised: rgb = the mirrored radiance, w = 1 on glass. The composite applies the Fresnel.
+//   DEBUG    (with DIFFUSE or SPECULAR) the diagnostic views (RaytracedShadows.GIDebugMode, Mode*) and the invalid values in
+//            magenta; without it the mode is ignored: always the result.
+// A hit is lit by the sun (ray traced shadow) plus its own emission, one of the point and spot lights (picked by its
+// unshadowed contribution, ray traced shadow) and the environment's prefiltered levels (diffuse and specular, no
+// occlusion); a miss takes the environment (the reflection probe as a lat-long map,
+// KSPRaytracing/WorldDebug pass 1). Output: w = 1, 0 on sky. A new random pattern every frame.
+// Denoised (FlagDenoise): Output's color is left alone, the radiance goes to NRD ReLAX's or ReBLUR's (FlagReblur) inputs
+// instead, in linear (KSP's values are gamma space: averaging them there would darken the sparse bright hits),
+// GIResolve.hlsl writes Output afterwards. Output's w tells it which pixels were traced: 1, 2 on the water (SPECULAR),
+// 0 on sky.
 // Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
 // (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
+
+#if defined(DIFFUSE) + defined(SPECULAR) + defined(MIRROR) != 1
+#error IndirectRays.hlsl: define one of DIFFUSE, SPECULAR or MIRROR
+#endif
+#ifndef DEBUG
+#define DEBUG 0
+#endif
 
 #include "AlphaTest.hlsli"
 #include "Surface.hlsli"
@@ -21,12 +38,14 @@
 Texture2D<float4> Input : register(t0);         // the shadow pass's ray origins (ShadowInputs pass 0), w = 0 on sky
 RaytracingAccelerationStructure Scene : register(t1);
 #include "Lights.hlsli"
-Texture2D<float4> Guide : register(t4);         // world normals (ShadowInputs pass 1), w = 0 on sky
+#include "Ocean.hlsli"
+Texture2D<float4> Guide : register(t4);         // world normals (ShadowInputs pass 1), w = 1 + smoothness, 0 on sky
 Texture2D<float2> BlueNoise : register(t5);     // 64x64 tile, two independent channels
-Texture2D<float4> Environment : register(t7);   // lat-long, u = atan2(x, z), v = asin(y) (bottom row first)
+Texture2D<float4> Environment : register(t7);   // lat-long, u = atan2(x, z), v = asin(y) (bottom row first), with the
+                                                // hits' prefiltered tiles (GIDebug.shader pass 1's layout)
 
 RWTexture2D<float4> Output : register(u0);
-RWTexture2D<float4> RelaxIn0 : register(u1);    // IN_DIFF/SPEC_RADIANCE_HITDIST, or IN_DIFF/SPEC_SH0 (FlagSh)
+RWTexture2D<float4> RelaxIn0 : register(u1);    // IN_DIFF/SPEC_RADIANCE_HITDIST, or IN_DIFF/SPEC_SH0 (FlagSh): ReLAX or ReBLUR
 RWTexture2D<float4> RelaxIn1 : register(u2);    // IN_DIFF/SPEC_SH1 (FlagSh)
 
 struct Constants
@@ -38,20 +57,26 @@ struct Constants
     uint width;
     uint height;
     uint frame;         // varies the random pattern
-    uint mode;          // RaytracedShadows.GIDebugMode
+    uint mode;          // RaytracedShadows.GIDebugMode (DEBUG)
     uint flags;         // Flag*
     uint lightCount;
     uint scale;         // render pixels per traced pixel, per axis (1: full resolution)
     uint padding;
-    float3 cameraPos;   // world space (FlagReflection's view direction)
+    float3 cameraPos;   // world space (SPECULAR's view direction)
     float padding2;
+    float4 ocean;       // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
+    float4 oceanColor;  // rgb: the water's albedo
 };
 
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
 static const uint FlagSh = 2;      // ReLAX SH inputs (with FlagDenoise; diffuse or specular, the same packing)
 static const uint FlagSpecular = 4; // specular highlights at the hits (HitBrdf)
-static const uint FlagReflection = 8; // GGX lobe around the view's reflection instead of the cosine lobe
+static const uint FlagReblur = 16; // ReBLUR's packing instead of ReLAX's (with FlagDenoise)
 
+// ReBLUR's hit distance normalization: keep in sync with Denoiser.h's ReblurHitDist* (ReblurSettings::hitDistanceParameters)
+static const float3 ReblurHitDistParams = float3(3.0, 0.1, 20.0);
+
+#if DEBUG
 // Diagnostics (RaytracedShadows.GIDebugMode): what the result is made of
 static const uint ModeResult = 0;
 static const uint ModeHits = 1;        // hit: green, darker with distance (1 km black); miss: blue
@@ -60,47 +85,114 @@ static const uint ModeHitSun = 3;      // the sun and lights on the surface hit,
 static const uint ModeHitEmission = 4; // emission of the surface hit, black on miss
 static const uint ModeEnvironment = 5; // the environment along the ray on miss, black on hit
 static const uint ModeNormal = 6;      // the G-buffer normal (guide) the rays are sampled around
+static const uint ModeRoughness = 9;   // perceptual roughness, 1 - the smoothness above (the GGX lobe's)
 static const uint ModeSmoothness = 7;  // the smoothness the reflection rays' lobe comes from (guide w - 1, water 1)
+static const uint ModeHitAmbient = 8;  // the sky and reflection probe on the surface hit, black on miss
+#endif
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
-static float s_smoothness = 0.0; // the pixel's, for Write
+static bool s_water = false;     // the pixel is on the water (SPECULAR, ModeSmoothness), for Write
+static float s_viewZ = 0.0;      // the pixel's linear view depth, for Write (ReBLUR's hit distance normalization)
+static float s_roughness = 1.0;  // the pixel's perceptual roughness (DIFFUSE: 1), for Write (the same) and the hit
 
 static const float Pi = 3.14159265;
 
-// Keep in sync with WorldDebug.shader pass 1
+// The environment's layout (GIDebug.shader pass 1, WorldDebug.shader): the rays' lat-long map over v in [0, 8/9), then
+// 8 tiles over [8/9, 1), each 1/8 of the width: tile k = a probe's mip k (Unity's prefiltered roughness levels)
+static const float EnvironmentSharp = 8.0 / 9.0;
+static const uint EnvironmentTiles = 8;
+
+float2 LatLong(float3 direction)
+{
+    return float2(atan2(direction.x, direction.z) / (2.0 * Pi) + 0.5, asin(clamp(direction.y, -1.0, 1.0)) / Pi + 0.5);
+}
+
+// The rays' map along direction (the misses)
 float3 SampleEnvironment(float3 direction)
 {
-    float2 uv = float2(atan2(direction.x, direction.z) / (2.0 * Pi) + 0.5, asin(clamp(direction.y, -1.0, 1.0)) / Pi + 0.5);
+    float2 size;
+    Environment.GetDimensions(size.x, size.y);
+    float2 uv = LatLong(direction);
+    uv.y = min(uv.y * EnvironmentSharp, EnvironmentSharp - 0.5 / size.y); // no bleeding from the tiles
     return Environment.SampleLevel(AlphaSampler, uv, 0).rgb;
+}
+
+// The prefiltered environment along direction at a level (0 to EnvironmentTiles - 1, fractional: two tiles blended),
+// each tile sampled half a texel inside its edges
+float3 SampleEnvironmentTile(float3 direction, float level)
+{
+    float2 size;
+    Environment.GetDimensions(size.x, size.y);
+    float2 tileSize = float2(size.x / EnvironmentTiles, size.y * (1.0 - EnvironmentSharp));
+    float2 texel = clamp(LatLong(direction) * tileSize, 0.5, tileSize - 0.5);
+    level = clamp(level, 0.0, EnvironmentTiles - 1.0);
+    float tile = floor(level);
+    float next = min(tile + 1.0, EnvironmentTiles - 1.0);
+    float y = (size.y * EnvironmentSharp + texel.y) / size.y;
+    float3 a = Environment.SampleLevel(AlphaSampler, float2((tile * tileSize.x + texel.x) / size.x, y), 0).rgb;
+    float3 b = Environment.SampleLevel(AlphaSampler, float2((next * tileSize.x + texel.x) / size.x, y), 0).rgb;
+    return lerp(a, b, level - tile);
+}
+
+// Unity's roughness to its prefiltered levels (perceptualRoughnessToMipmapLevel, UNITY_SPECCUBE_LOD_STEPS 6)
+float EnvironmentLevel(float perceptualRoughness)
+{
+    return perceptualRoughness * (1.7 - 0.7 * perceptualRoughness) * 6.0;
+}
+
+// The split sum's environment BRDF, analytic (Karis, "Physically Based Shading on Mobile")
+float3 EnvironmentBrdf(float3 specular, float perceptualRoughness, float nDotV)
+{
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = perceptualRoughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * nDotV)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return specular * ab.x + ab.y;
 }
 
 void Write(uint2 pixel, float3 radiance, float hitDist, float3 direction, bool valid)
 {
     if ((g_Constants.flags & FlagDenoise) == 0)
     {
+#if DEBUG
         // Invalid values (NaN, infinite, negative) in magenta
         if (any(!isfinite(radiance)) || any(radiance < 0.0))
             radiance = float3(1.0, 0.0, 1.0);
+#endif
         Output[pixel] = valid ? float4(radiance, 1.0) : 0.0;
         return;
     }
 
-    // The smoothness for GIResolve.hlsl (the color is left as it was: shown if the denoiser fails)
-    Output[pixel] = float4(Output[pixel].rgb, valid ? 1.0 + s_smoothness : 0.0);
+    // The traced pixels (and the water) for GIResolve.hlsl (the color is left as it was: shown if the denoiser fails)
+    Output[pixel] = float4(Output[pixel].rgb, valid ? (s_water ? 2.0 : 1.0) : 0.0);
 
-    // Sky pixels: ignored by ReLAX (view depth beyond its range)
+    // Sky pixels: ignored by the denoiser (view depth beyond its range)
     float3 linearRadiance = valid ? pow(max(radiance, 0.0), 2.2) : 0.0;
-    if (g_Constants.flags & FlagSh)
+    const bool sh = (g_Constants.flags & FlagSh) != 0;
+    float4 sh1 = 0.0;
+    if (g_Constants.flags & FlagReblur)
     {
-        float4 sh1;
-        RelaxIn0[pixel] = RELAX_FrontEnd_PackSh(linearRadiance, hitDist, direction, sh1, true);
-        RelaxIn1[pixel] = sh1;
+        float normHitDist = valid ? REBLUR_FrontEnd_GetNormHitDist(hitDist, s_viewZ, ReblurHitDistParams, s_roughness) : 0.0;
+        RelaxIn0[pixel] = sh ? REBLUR_FrontEnd_PackSh(linearRadiance, normHitDist, direction, sh1, true)
+                             : REBLUR_FrontEnd_PackRadianceAndNormHitDist(linearRadiance, normHitDist, true);
     }
     else
     {
-        RelaxIn0[pixel] = RELAX_FrontEnd_PackRadianceAndHitDist(linearRadiance, hitDist, true);
+        RelaxIn0[pixel] = sh ? RELAX_FrontEnd_PackSh(linearRadiance, hitDist, direction, sh1, true)
+                             : RELAX_FrontEnd_PackRadianceAndHitDist(linearRadiance, hitDist, true);
     }
+    if (sh) RelaxIn1[pixel] = sh1;
+}
+
+// The pixel's smoothness: the G-buffer's, 1 on the water (its G-buffer smoothness is the one below it; sets s_water)
+float Smoothness(float3 surface, float4 guide)
+{
+    float3 toSurface = surface - g_Constants.cameraPos;
+    float distance = length(toSurface);
+    s_water = distance > 1e-4 && WaterSurfaceAt(Scene, g_Constants.cameraPos, toSurface / distance, distance);
+    return s_water ? 1.0 : saturate(guide.w - 1.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -121,48 +213,55 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     float3 normal = normalize(guide.xyz);
-    uint mode = g_Constants.mode;
-    const bool reflection = (g_Constants.flags & FlagReflection) != 0;
-    s_smoothness = saturate(guide.w - 1.0);
-    if (reflection || mode == ModeSmoothness)
-    {
-        float3 toSurface = input.xyz - g_Constants.cameraPos;
-        float distance = length(toSurface);
-        if (distance > 1e-4 && WaterSurfaceAt(Scene, g_Constants.cameraPos, toSurface / distance, distance))
-            s_smoothness = 1.0;
-    }
+    s_viewZ = input.w;
+
+#if DEBUG
+    const uint mode = g_Constants.mode;
     if (mode == ModeNormal)
     {
         Write(id.xy, normal * 0.5 + 0.5, g_Constants.maxDistance, normal, true);
         return;
     }
-    if (mode == ModeSmoothness)
+    if (mode == ModeSmoothness || mode == ModeRoughness)
     {
-        Write(id.xy, s_smoothness.xxx, g_Constants.maxDistance, normal, true);
+        float smoothness = Smoothness(input.xyz, guide);
+        Write(id.xy, (mode == ModeRoughness ? 1.0 - smoothness : smoothness).xxx, g_Constants.maxDistance, normal, true);
         return;
     }
+#endif
 
     // The pixel's blue noise shifted along the R2 sequence by frame (reflections: another part of the tile, so they
     // don't follow the GI's pattern). The sequence loops over 32 frames, about ReLAX's history (NRD's recommendation).
-    uint2 noisePixel = reflection ? id.xy + uint2(32, 17) : id.xy;
+#ifdef SPECULAR
+    uint2 noisePixel = id.xy + uint2(32, 17);
+#else
+    uint2 noisePixel = id.xy;
+#endif
     float2 u = frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 31));
-    float3 direction;
+
+#if defined(SPECULAR)
+    // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
+    float perceptualRoughness = 1.0 - Smoothness(input.xyz, guide);
+    s_roughness = perceptualRoughness;
+    float alpha = max(perceptualRoughness * perceptualRoughness, 0.002);
+    float3 direction = SampleGGXReflection(normalize(g_Constants.cameraPos - input.xyz), normal, alpha, u);
+    float coneAngle = clamp(alpha, 0.002, 0.035);
+    float3 origin = input.xyz;
+#elif defined(MIRROR)
+    // The exact mirror direction (the normal faces the camera), from just off the glass (it isn't in the scene)
+    s_roughness = 0.0;
+    float3 toGlass = input.xyz - g_Constants.cameraPos;
+    float3 direction = reflect(normalize(toGlass), normal);
+    float coneAngle = 0.002;
+    float3 origin = input.xyz + normal * max(length(toGlass) * 1e-4, 0.001);
+#else
+    float3 direction = SampleCosine(normal, u);
     float coneAngle = 0.035; // the texture level of a wide ray: diffuse bounces don't need detail (about a 2 degree cone)
-    if (reflection)
-    {
-        // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
-        float perceptualRoughness = 1.0 - s_smoothness;
-        float alpha = max(perceptualRoughness * perceptualRoughness, 0.002);
-        direction = SampleGGXReflection(normalize(g_Constants.cameraPos - input.xyz), normal, alpha, u);
-        coneAngle = clamp(alpha, 0.002, 0.035);
-    }
-    else
-    {
-        direction = SampleCosine(normal, u);
-    }
+    float3 origin = input.xyz;
+#endif
 
     RayDesc ray;
-    ray.Origin = input.xyz;
+    ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.0;
     ray.TMax = g_Constants.maxDistance;
@@ -172,23 +271,45 @@ void main(uint3 id : SV_DispatchThreadID)
     PROCEED_WITH_ALPHA_TEST(query)
 
     float3 radiance;
-    float hitDist = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : g_Constants.maxDistance;
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    float oceanT;
+    const bool oceanHit = OceanHit(g_Constants.ocean, ray.Origin, direction, sceneHit ? query.CommittedRayT() : g_Constants.maxDistance, oceanT);
+    float hitDist = oceanHit ? oceanT : sceneHit ? query.CommittedRayT() : g_Constants.maxDistance;
+    if (!sceneHit && !oceanHit)
     {
+#if DEBUG
         radiance = mode == ModeHits ? float3(0.0, 0.0, 1.0) : (mode == ModeResult || mode == ModeEnvironment) ? SampleEnvironment(direction) : 0.0;
+#else
+        radiance = SampleEnvironment(direction);
+#endif
     }
+#if DEBUG
     else if (mode == ModeHits || mode == ModeEnvironment)
     {
-        radiance = mode == ModeHits ? float3(0.0, saturate(1.0 - log10(max(query.CommittedRayT(), 1.0)) / 3.0), 0.0) : 0.0;
+        radiance = mode == ModeHits ? float3(0.0, saturate(1.0 - log10(max(hitDist, 1.0)) / 3.0), 0.0) : 0.0;
     }
+#endif
     else
     {
-        float t = query.CommittedRayT();
-        Surface surface = GetSurface(query.CommittedInstanceIndex(), query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
-                                     query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
-                                     (float3x3)query.CommittedWorldToObject3x4(), direction,
-                                     query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
-                                     t * coneAngle);
+        float t = hitDist;
+        Surface surface;
+        if (oceanHit)
+            surface = OceanSurface(g_Constants.ocean, g_Constants.oceanColor.rgb, ray.Origin + direction * t);
+        else
+            surface = GetSurface(query.CommittedInstanceIndex(), query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
+                                 query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
+                                 (float3x3)query.CommittedWorldToObject3x4(), direction,
+                                 query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
+                                 t * coneAngle);
+
+        // The hit's roughness at least the pixel's (SPECULAR: a rough surface's reflection doesn't need, and shouldn't show,
+        // sharper highlights than its own lobe), and at least GIMinRoughness (fireflies)
+#if defined(SPECULAR) || defined(MIRROR)
+        const float minRoughness = max(GIMinRoughness, s_roughness);
+#else
+        const float minRoughness = GIMinRoughness;
+#endif
+        const bool specularOn = (g_Constants.flags & FlagSpecular) != 0;
 
         float3 sun = 0.0;
         float nDotL = dot(surface.normal, g_Constants.lightDir);
@@ -205,19 +326,44 @@ void main(uint3 id : SV_DispatchThreadID)
             shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay); // as ShadowRays
             PROCEED_WITH_ALPHA_TEST(shadowQuery)
             if (shadowQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-                sun = g_Constants.sunColor * nDotL * HitBrdf(surface, -direction, g_Constants.lightDir, (g_Constants.flags & FlagSpecular) != 0, GIMinRoughness);
+                sun = g_Constants.sunColor * nDotL * HitBrdf(surface, -direction, g_Constants.lightDir, specularOn, minRoughness);
         }
 
         // The lights: another random number for the pick (the pixel's blue noise along another R2 offset)
         float3 lights = 0.0;
+#if DEBUG
         if (g_Constants.lightCount > 0 && (mode == ModeResult || mode == ModeHitSun))
+#else
+        if (g_Constants.lightCount > 0)
+#endif
         {
-            float pick = frac(u.x * 0.6180339887 + u.y + 0.3141592);
             float3 hit = ray.Origin + direction * (t - max(t * 1e-4, 0.005));
-            lights = SampleLights(hit, surface, -direction, (g_Constants.flags & FlagSpecular) != 0, pick, g_Constants.lightCount);
+#ifdef MIRROR
+            lights = AllLights(hit, surface, -direction, g_Constants.lightCount, specularOn, minRoughness); // not denoised: exact
+#else
+            float pick = frac(u.x * 0.6180339887 + u.y + 0.3141592);
+            lights = SampleLights(hit, surface, -direction, specularOn, minRoughness, pick, g_Constants.lightCount);
+#endif
         }
 
-        radiance = mode == ModeHitAlbedo ? surface.albedo : mode == ModeHitSun ? sun + lights : mode == ModeHitEmission ? surface.emissive : sun + lights + surface.emissive;
+        // The sky and reflection probe at the hit (the environment's prefiltered tiles, no occlusion): its diffuse along
+        // the normal (the roughest level: about the cosine lobe), and with the specular highlights its reflection, at
+        // the hit's roughness, times the environment BRDF (Unity's split sum)
+        float3 ambient = surface.albedo * SampleEnvironmentTile(surface.normal, EnvironmentLevel(1.0));
+        if (specularOn && any(surface.specular > 0.0))
+        {
+            float perceptual = max(1.0 - surface.smoothness, minRoughness);
+            float nDotV = saturate(dot(surface.normal, -direction));
+            ambient += EnvironmentBrdf(surface.specular, perceptual, nDotV) *
+                       SampleEnvironmentTile(reflect(direction, surface.normal), EnvironmentLevel(perceptual));
+        }
+
+#if DEBUG
+        radiance = mode == ModeHitAlbedo ? surface.albedo : mode == ModeHitSun ? sun + lights : mode == ModeHitEmission ? surface.emissive
+                 : mode == ModeHitAmbient ? ambient : sun + lights + surface.emissive + ambient;
+#else
+        radiance = sun + lights + surface.emissive + ambient;
+#endif
     }
 
     Write(id.xy, radiance, hitDist, direction, true);

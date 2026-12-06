@@ -1,0 +1,194 @@
+// Our deferred lighting pass (DeferredShading.cs installs it over Deferred/Internal-DeferredShading while "GGX lights"
+// is on): Deferred's pass (Unity's built-in one, MIT license, with Deferred's LDR depth mask handling), its BRDF replaced
+// by the one the ray traced passes shade with (native/shaders/Lights.hlsli HitBrdf): Lambert diffuse plus GGX with
+// Smith's height correlated visibility and Schlick's Fresnel, in the same (gamma) space, without Unity's gamma space
+// approximation (the square root of the specular term) or its lower tier BRDFs. The sun, the point and spot lights and
+// the RT reflections then follow one shading model.
+Shader "KSPRaytracing/Internal-DeferredShading" {
+Properties {
+    _LightTexture0 ("", any) = "" {}
+    _LightTextureB0 ("", 2D) = "" {}
+    _ShadowMapTexture ("", any) = "" {}
+    _SrcBlend ("", Float) = 1
+    _DstBlend ("", Float) = 1
+}
+SubShader {
+
+// Pass 1: Lighting pass
+//  LDR case - Lighting encoded into a subtractive ARGB8 buffer
+//  HDR case - Lighting additively blended into floating point buffer
+Pass {
+    ZWrite Off
+    Blend [_SrcBlend] [_DstBlend]
+
+    ColorMask RGB // Do not overwrite emission alpha channel flagging actual surfaces
+
+CGPROGRAM
+#pragma target 3.0
+#pragma vertex vert_deferred
+#pragma fragment frag
+#pragma multi_compile_lightpass
+#pragma multi_compile ___ UNITY_HDR_ON
+
+#pragma exclude_renderers nomrt
+
+#include "UnityCG.cginc"
+#include "UnityDeferredLibrary.cginc"
+#include "UnityStandardUtils.cginc"
+#include "UnityGBuffer.cginc"
+#include "SmoothnessRemap.cginc"
+
+sampler2D _CameraGBufferTexture0;
+sampler2D _CameraGBufferTexture1;
+sampler2D _CameraGBufferTexture2;
+
+// Keep in sync with Lights.hlsli
+static const float MinRoughness = 0.045; // perceptual: the debug view's (alpha 0.002), keeps the sharpest highlights finite
+static const float MaxSpecular = 64.0;
+
+// Specular anti-aliasing (Kaplanyan and Tokuyoshi, "Improved geometric specular antialiasing", as HDRP): the normal's
+// variation over the pixel (its screen space derivatives) widens the GGX lobe, alpha^2 + min(2 variance, 0.2^2). Smooth
+// normal mapped surfaces (the tarmac with a high roughness curve) otherwise sparkle: their highlight is narrower than a
+// pixel. Flat surfaces keep their sharp highlights. Out of any branch (derivatives).
+float FilteredSmoothness(float smoothness, float3 normal)
+{
+    float3 dndx = ddx(normal), dndy = ddy(normal);
+    float variance = 0.25 * (dot(dndx, dndx) + dot(dndy, dndy));
+    float perceptual = 1.0 - smoothness;
+    float a = perceptual * perceptual;
+    float filtered = sqrt(saturate(a * a + min(2.0 * variance, 0.04)));
+    return 1.0 - sqrt(filtered);
+}
+
+// Lights.hlsli HitBrdf, times n.l: the light's color per unit of light
+float3 Brdf(float3 diffuse, float3 specular, float smoothness, float3 normal, float3 view, float3 toLight)
+{
+    float nDotL = saturate(dot(normal, toLight));
+    if (nDotL <= 0.0)
+        return 0.0;
+    float3 result = diffuse;
+
+    // |n.v| (as Unity's BRDF): normal maps and smoothed normals face away from the camera at grazing angles (distant
+    // terrain), clamping to 0 there dropped their specular in patches following the view
+    float nDotV = max(abs(dot(normal, view)), 1e-4);
+    if (any(specular > 0.0))
+    {
+        float3 h = normalize(toLight + view);
+        float nDotH = saturate(dot(normal, h));
+        float vDotH = saturate(dot(view, h));
+
+        float perceptual = max(1.0 - smoothness, MinRoughness);
+        float a = perceptual * perceptual;
+        float a2 = a * a;
+
+        float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+        float piD = a2 / max(d * d, 1e-8); // pi * D
+        float visibility = 0.5 / max(nDotL * sqrt(nDotV * nDotV * (1.0 - a2) + a2) + nDotV * sqrt(nDotL * nDotL * (1.0 - a2) + a2), 1e-6);
+        float3 fresnel = specular + (1.0 - specular) * pow(1.0 - vDotH, 5.0);
+
+        result += min(fresnel * (piD * visibility), MaxSpecular);
+    }
+    return result * nDotL;
+}
+
+half4 CalculateLight (unity_v2f_deferred i)
+{
+    float3 wpos;
+    float2 uv;
+    float atten, fadeDist;
+    float3 lightDir;
+
+    #if defined(DIRECTIONAL)
+        // Disable fading shadows on the main light so that we can inject cloud shadows and eclipses into the lighting all the way to the horizon
+        unity_ShadowFadeCenterAndType = float4(1e10, 1e10, 1e10, -1);
+    #endif
+
+    UnityDeferredCalculateLightParams (i, wpos, uv, lightDir, atten, fadeDist);
+
+    // unpack Gbuffer
+    half4 gbuffer0 = tex2D (_CameraGBufferTexture0, uv);
+    half4 gbuffer1 = tex2D (_CameraGBufferTexture1, uv);
+    half4 gbuffer2 = tex2D (_CameraGBufferTexture2, uv);
+    UnityStandardData data = UnityStandardDataFromGbuffer(gbuffer0, gbuffer1, gbuffer2);
+
+    float3 view = normalize(_WorldSpaceCameraPos - wpos);
+    float3 normal = normalize(data.normalWorld);
+    float smoothness = FilteredSmoothness(RemapSmoothness(data.smoothness, gbuffer0.rgb), normal);
+    float3 rgb = _LightColor.rgb * atten * Brdf(data.diffuseColor, data.specularColor, smoothness, normal, view, lightDir);
+
+    return any(!isfinite(rgb)) ? 0.0 : half4(rgb, 1.0);
+}
+
+#ifdef UNITY_HDR_ON
+half4
+#else
+fixed4
+#endif
+frag (unity_v2f_deferred i) : SV_Target
+{
+    half4 c = CalculateLight(i);
+    #ifdef UNITY_HDR_ON
+    return c;
+    #else
+    return exp2(-c);
+    #endif
+}
+
+ENDCG
+}
+
+
+// Pass 2: Final decode pass.
+// Used only with HDR off, to decode the logarithmic buffer into the main RT
+Pass {
+    ZTest Always Cull Off ZWrite Off
+
+    Stencil {
+        ref [_StencilNonBackground]
+        readmask [_StencilNonBackground]
+        // Normally just comp would be sufficient, but there's a bug and only front face stencil state is set (case 583207)
+        compback equal
+        compfront equal
+    }
+
+
+CGPROGRAM
+#pragma target 3.0
+#pragma vertex vert
+#pragma fragment frag
+#pragma exclude_renderers nomrt
+
+#include "UnityCG.cginc"
+
+sampler2D _LightBuffer;
+struct v2f {
+    float4 vertex : SV_POSITION;
+    float2 texcoord : TEXCOORD0;
+};
+
+v2f vert (float4 vertex : POSITION, float2 texcoord : TEXCOORD0)
+{
+    v2f o;
+    o.vertex = UnityObjectToClipPos(vertex);
+    o.texcoord = texcoord.xy;
+#ifdef UNITY_SINGLE_PASS_STEREO
+    o.texcoord = TransformStereoScreenSpaceTex(o.texcoord, 1.0f);
+#endif
+    return o;
+}
+
+fixed4 frag (v2f i) : SV_Target
+{
+    float4 encodedLight = tex2D(_LightBuffer, i.texcoord);
+
+    if (encodedLight.a == 0.0)  // Identify depthMasks only since we can't rely on stencil
+        discard;
+
+    return float4(-log2(encodedLight.rgb), 0.0);
+}
+ENDCG
+}
+
+}
+Fallback Off
+}

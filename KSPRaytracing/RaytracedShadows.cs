@@ -37,21 +37,48 @@ namespace KSPRaytracing
         // off meanwhile (DeferredSSR).
         public static bool ApplyReflections = true;
 
+        // RT glass reflections (native mode): the glass (helmets' visors, windows: transparent, so neither in the G-buffer
+        // nor traced, NativeScene.GlassRenderers) drawn into its own small G-buffer, one exact mirror ray per pixel
+        // (IndirectRays.hlsl MIRROR, not denoised), added over the transparent pass with Schlick's Fresnel from
+        // GlassReflectance (the reflectance at normal incidence)
+        public static bool GlassReflections = true;
+        public static float GlassReflectance = 0.1f;
+        // RT water reflections (flight camera): Scatterer's ocean (drawn after the opaque pass, not in the G-buffer nor
+        // traced) into the glass G-buffer from Scatterer's own ocean G-buffer (its depth and its waves' normals, made for
+        // Deferred's SSR), mirrored as the glass, with WaterReflectance at normal incidence
+        public static bool OceanReflections = true;
+        public static float WaterReflectance = 0.02f;
+        public static bool OceanInView { get; private set; } // the flight camera's last frame
+        // Scatterer's ocean in the ray traced world (it isn't in the TLAS: a planet sized projected grid): a sea level
+        // sphere hit by the GI, reflection, glass and world debug rays (Ocean.hlsli), while Scatterer draws its ocean
+        public static bool OceanInWorld = true;
+        static bool oceanInWorldFrame; // the flight camera's: Scatterer's ocean drawn (the IVA camera's rays use it too)
+        // Hull windows as mirrors (deferred flight camera, SmoothnessRemap.cginc): the smoothness of the G-buffer's very
+        // smooth and dark pixels (above WindowSmoothnessThreshold, albedo luminance below WindowAlbedoThreshold) set to 1
+        public static bool WindowMirrors = true;
+        public static float WindowSmoothnessThreshold = 0.8f;
+        public static float WindowAlbedoThreshold = 0.15f;
+        // The G-buffer's perceptual roughness raised to this power as our passes read it (SmoothnessRemap.cginc): above 1 smoother
+        public static float RoughnessCurve = 2f;
+
+        // Replaces the screen with the glass reflections alone (the mirrored radiance, before the Fresnel)
+        public static bool GlassDebugView = false;
+
         // Replaces the screen with the RT reflections alone (traced for it even when not applied), as the GI debug view
         public static bool ReflectionsDebugView = false;
         public static GIDebugMode ReflectionsMode = GIDebugMode.Result;
 
         // Their own denoiser (ReLAX specular; SH: spherical gaussian resolved per pixel with NRD_SG_ResolveSpecular, keeps
         // the normal maps' detail) and tuning, keep in sync with KSPRT_SetReflectionDenoiser
-        public enum ReflectionsDenoiserMode { Off, ReLAX, ReLAXSH }
-        public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReLAX;
+        public enum ReflectionsDenoiserMode { Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH } // KSPRT_SetReflectionDenoiser's modes
+        public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReBLURSH;
         public static int ReflectionsAccumulatedFrames = 30;
         public static bool ReflectionsAntilag = false;
         public static float ReflectionsPrepassBlur = 30f;
         public static float GIExposure = 1f;
 
         // Keep in sync with IndirectRays.hlsl Mode*
-        public enum GIDebugMode { Result, Hits, HitAlbedo, HitSun, HitEmission, Environment, Normal, Smoothness }
+        public enum GIDebugMode { Result, Hits, HitAlbedo, HitSun, HitEmission, Environment, Normal, Smoothness, HitAmbient, Roughness }
         public static GIDebugMode GIMode = GIDebugMode.Result;
 
         // What the rays that miss see: the sky captured from scaled space (SkyCapture, Unity's ambient where there is no
@@ -66,11 +93,12 @@ namespace KSPRaytracing
 
         // GI denoiser (NRD ReLAX; SH: spherical gaussian resolved per pixel, keeps normal map detail), keep in sync with
         // Denoiser::GIMode
-        public enum GIDenoiserMode { Off, ReLAX, ReLAXSH }
+        public enum GIDenoiserMode { Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH } // KSPRT_SetGIDenoiser's modes
         // RTGI resolution: the value is render pixels per traced pixel, per axis (KSPRT_SetGIScale, any integer up to 8)
         public enum GIResolutionMode { Full = 1, Quarter = 2, Sixteenth = 4 }
         public static GIResolutionMode GIResolution = GIResolutionMode.Quarter;
-        public static GIDenoiserMode GIDenoiser = GIDenoiserMode.ReLAX;
+        public static GIResolutionMode ReflectionsResolution = GIResolutionMode.Full; // the RT reflections' own
+        public static GIDenoiserMode GIDenoiser = GIDenoiserMode.ReBLURSH;
         public static int GIAccumulatedFrames = 30;
         public static float GIPrepassBlur = 30f;
         // ReLAX's antilag (history reset where the input jumps away from it): NRD recommends starting with it off
@@ -190,6 +218,12 @@ namespace KSPRaytracing
         static readonly int RTGIEnvironmentCubeProperty = Shader.PropertyToID("_RTGIEnvironmentCube");
         static readonly int RTGIEnvironmentMipProperty = Shader.PropertyToID("_RTGIEnvironmentMip");
         static readonly int RTGIEnvironmentScaleProperty = Shader.PropertyToID("_RTGIEnvironmentScale");
+        static readonly int RTGIEnvironmentTileMipOffsetProperty = Shader.PropertyToID("_RTGIEnvironmentTileMipOffset");
+        static readonly int RTGIEnvironmentMaxMipProperty = Shader.PropertyToID("_RTGIEnvironmentMaxMip");
+        // The environments' layout (GIDebug.shader pass 1): the rays' lat-long map (width x width / 2) over 8 tiles of the
+        // prefiltered levels for the hits (each width / 8 x width / 16)
+        static int EnvironmentHeight(int width) => width * 9 / 16;
+        const int EnvironmentTileFace = 128; // the probe face size whose mips the tiles' levels follow (Unity's 6 steps)
         static readonly int[] RTGISHProperties =
         {
             Shader.PropertyToID("_RTGISHAr"), Shader.PropertyToID("_RTGISHAg"), Shader.PropertyToID("_RTGISHAb"),
@@ -198,6 +232,31 @@ namespace KSPRaytracing
         };
 
         static readonly int ShadowFadeCenterAndTypeProperty = Shader.PropertyToID("unity_ShadowFadeCenterAndType");
+
+        // GlassInputs.shader and GlassComposite.shader
+        static readonly int RTGlassGpuViewProjProperty = Shader.PropertyToID("_RTGlassGpuViewProj");
+        static readonly int RTGlassGpuInvViewProjProperty = Shader.PropertyToID("_RTGlassGpuInvViewProj");
+        static readonly int RTGlassSizeProperty = Shader.PropertyToID("_RTGlassSize");
+        static readonly int RTOceanCameraWorldProperty = Shader.PropertyToID("_RTOceanCameraWorld");
+        static readonly int RTOceanCameraForwardProperty = Shader.PropertyToID("_RTOceanCameraForward");
+        static readonly int RTOceanPlanetCenterProperty = Shader.PropertyToID("_RTOceanPlanetCenter");
+        static readonly int RTWaterReflectanceProperty = Shader.PropertyToID("_RTWaterReflectance");
+        static readonly int ScattererOceanActiveProperty = Shader.PropertyToID("ScattererOceanActiveOnCurrentCamera");
+        static readonly int RTGlassViewProjProperty = Shader.PropertyToID("_RTGlassViewProj");
+        static readonly int RTGlassSpaceToWorldProperty = Shader.PropertyToID("_RTGlassSpaceToWorld");
+        static readonly int RTGlassCameraPosProperty = Shader.PropertyToID("_RTGlassCameraPos");
+        static readonly int RTGlassOutputProperty = Shader.PropertyToID("_RTGlassOutput");
+        static readonly int RTGlassPositionsProperty = Shader.PropertyToID("_RTGlassPositions");
+        static readonly int RTGlassNormalsProperty = Shader.PropertyToID("_RTGlassNormals");
+        static readonly int RTGlassReflectanceProperty = Shader.PropertyToID("_RTGlassReflectance");
+        static readonly int RTWindowSmoothnessProperty = Shader.PropertyToID("_RTWindowSmoothness");
+        static readonly int RTWindowAlbedoProperty = Shader.PropertyToID("_RTWindowAlbedo");
+        static readonly int RTWindowEnabledProperty = Shader.PropertyToID("_RTWindowEnabled");
+        static readonly int RTRoughnessCurveProperty = Shader.PropertyToID("_RTRoughnessCurve");
+        static readonly int CameraGBufferTexture0Property = Shader.PropertyToID("_CameraGBufferTexture0");
+        static readonly int RTGlassAppliedProperty = Shader.PropertyToID("_RTGlassApplied"); // GlassGGX.shader: no probe specular
+        // After the transparent objects (the glass drawn), before the image effects
+        const CameraEvent GlassCameraEvent = CameraEvent.AfterForwardAlpha;
 
         static int activeComponents = 0;
 
@@ -212,6 +271,15 @@ namespace KSPRaytracing
         RenderTexture reflectionEnvironment;
         RenderTexture inputTexture, shadowMask, debugTexture;
         RenderTexture guideTexture; // denoiser guides (native mode): world normals
+
+        // RT glass reflections: the glass G-buffer (RT world positions, w = 1; normals facing the camera, w = 1; its own
+        // depth), the mirrored radiance, the textures the native view was given, the visible glass of the frame
+        RenderTexture glassPositions, glassNormals, glassDepth, glassOutput;
+        RenderTexture nativeGlassOutput, nativeGlassEnvironment;
+        Material glassInputsMaterial, glassCompositeMaterial;
+        CommandBuffer glassCommandBuffer;
+        readonly System.Collections.Generic.List<Renderer> visibleGlass = new System.Collections.Generic.List<Renderer>();
+        readonly RenderTargetIdentifier[] glassTargets = new RenderTargetIdentifier[2];
 
         // Shadow rays: before lighting in deferred, after the depth texture in forward (both before the sun's
         // screen-space shadow mask is computed). The event follows the camera's rendering path.
@@ -330,6 +398,8 @@ namespace KSPRaytracing
             giResetCommandBuffer.SetGlobalInt(UseRTGIProperty, 0);
             giResetCommandBuffer.SetGlobalInt(UseRTReflectionsProperty, 0);
             targetCamera.AddCommandBuffer(GIResetCameraEvent, giResetCommandBuffer);
+            glassCommandBuffer = new CommandBuffer { name = "KSPRaytracing glass reflections" };
+            targetCamera.AddCommandBuffer(GlassCameraEvent, glassCommandBuffer);
 
             // Forward shaders fade the sun's shadows out at the shadow distance, ray traced shadows go beyond it
             forwardFadeCommandBuffer = new CommandBuffer { name = "KSPRaytracing remove shadow fade" };
@@ -345,6 +415,8 @@ namespace KSPRaytracing
             Debug.Log($"[KSPRaytracing] Ray traced shadows enabled on camera {targetCamera.name}" + (NativeMode ? $" (native, view {nativeView})" : ""));
         }
 
+        int cameraBufferCount = -1; // the camera's command buffers when last checked (UpdateCameraEvents)
+
         void UpdateCameraEvents()
         {
             bool deferred = targetCamera.actualRenderingPath == RenderingPath.DeferredShading;
@@ -358,6 +430,24 @@ namespace KSPRaytracing
                 targetCamera.AddCommandBuffer(wanted, shadowCommandBuffer);
                 shadowCameraEvent = wanted;
                 shadowBufferAttached = true;
+            }
+
+            // Last at its event: what other mods add there runs before (they write into the G-buffer: EVE's wet surfaces,
+            // "EVE Wet Effects CommandBuffer" at BeforeReflections, its puddles' smoothness and normals). Checked when the
+            // camera's buffers change; ours moved to the end by adding it again.
+            if (targetCamera.commandBufferCount != cameraBufferCount)
+            {
+                CommandBuffer[] buffers = targetCamera.GetCommandBuffers(shadowCameraEvent);
+                // By name: GetCommandBuffers returns new wrappers, never our own CommandBuffer object
+                int ours = System.Array.FindLastIndex(buffers, b => b.name == shadowCommandBuffer.name);
+                Debug.Log($"[KSPRaytracing] {targetCamera.name} {shadowCameraEvent} buffers: {string.Join(", ", buffers.Select(b => b.name))}");
+                if (ours >= 0 && ours < buffers.Length - 1)
+                {
+                    targetCamera.RemoveCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
+                    targetCamera.AddCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
+                    Debug.Log($"[KSPRaytracing] {targetCamera.name}: shadow pass moved after {string.Join(", ", buffers.Skip(ours + 1).Select(b => b.name))} ({shadowCameraEvent})");
+                }
+                cameraBufferCount = targetCamera.commandBufferCount;
             }
 
             if (!deferred)
@@ -445,6 +535,9 @@ namespace KSPRaytracing
                 else if (giMaterial.shader != giShader) giMaterial.shader = giShader;
             }
 
+            RefreshMaterial(ref glassInputsMaterial, "KSPRaytracing/GlassInputs");
+            RefreshMaterial(ref glassCompositeMaterial, "KSPRaytracing/GlassComposite");
+
             Shader debugShader = ShaderLoader.Find("KSPRaytracing/WorldDebug");
             if (debugShader != null)
             {
@@ -453,12 +546,28 @@ namespace KSPRaytracing
             }
         }
 
+        static void RefreshMaterial(ref Material material, string shaderName)
+        {
+            Shader shader = ShaderLoader.Find(shaderName);
+            if (shader == null) return;
+            if (material == null) material = new Material(shader);
+            else if (material.shader != shader) material.shader = shader;
+        }
+
         void OnPreRender()
         {
             if (shadowCommandBuffer == null) return;
 
             shadowCommandBuffer.Clear();
             debugCommandBuffer.Clear();
+            glassCommandBuffer.Clear();
+            Shader.SetGlobalInt(RTGlassAppliedProperty, 0);
+            // The smoothness as our passes read it (SmoothnessRemap.cginc: the guides, the lighting and the reflections
+            // passes), the G-buffer left as it is. Before this camera renders, its deferred passes read them.
+            Shader.SetGlobalFloat(RTRoughnessCurveProperty, RoughnessCurve);
+            Shader.SetGlobalFloat(RTWindowEnabledProperty, WindowMirrors && !internalSpace ? 1f : 0f);
+            Shader.SetGlobalFloat(RTWindowSmoothnessProperty, WindowSmoothnessThreshold);
+            Shader.SetGlobalFloat(RTWindowAlbedoProperty, WindowAlbedoThreshold);
 
             RefreshShaders();
             UpdateCameraEvents();
@@ -471,7 +580,7 @@ namespace KSPRaytracing
             if (NativeMode && nativeGeneration != NativePlugin.DeviceGeneration)
             {
                 nativeGeneration = NativePlugin.DeviceGeneration;
-                nativeInput = nativeMask = nativeDebug = nativeGI = nativeReflection = null;
+                nativeInput = nativeMask = nativeDebug = nativeGI = nativeReflection = nativeGlassOutput = nativeGlassEnvironment = null;
             }
 
             // Shared between cameras (near + far camera when KSP doesn't merge them): updated and built once per frame
@@ -516,6 +625,9 @@ namespace KSPRaytracing
             {
                 shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture2Property, BuiltinRenderTextureType.GBuffer2);
                 shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture1Property, BuiltinRenderTextureType.GBuffer1);
+
+                // The albedo, for the hull windows (SmoothnessRemap.cginc)
+                shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture0Property, BuiltinRenderTextureType.GBuffer0);
             }
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
@@ -536,9 +648,17 @@ namespace KSPRaytracing
                 if (!internalSpace) SunAngularRadius = angularRadius;
                 NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance, angularRadius * SunSizeScale, ShadowSamples);
                 NativePlugin.SetShadowCamera(nativeView, targetCamera, spaceToWorld);
+                SetOcean();
                 NativePlugin.SetShadowStabilization(nativeView, StabilizedFrames(lightDir));
                 if (WorldDebugView && !internalSpace) GILights.Update(cameraPosition, light); // its Lit mode shows them too
+                bool glassVisible = GlassReflections && FindVisibleGlass();
+                if (!GlassReflections) visibleGlass.Clear();
+                oceanWanted = OceanReflections && OceanVisible(deferred);
+                if (!internalSpace) OceanInView = oceanWanted;
+                glassWanted = SurfaceModesAvailable && giMaterial != null && glassInputsMaterial != null &&
+                              glassCompositeMaterial != null && (glassVisible || oceanWanted);
                 bool giApplied = RecordGI(internalSpace ? sunLight : light, deferred, out bool reflectionsApplied);
+                RecordGlass(internalSpace ? sunLight : light, spaceToWorld, cameraPosition);
                 shadowCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventShadows, NativePlugin.CommitShadowFrame(nativeView));
                 if (giApplied)
                 {
@@ -608,11 +728,12 @@ namespace KSPRaytracing
                 Utils.ReleaseRenderTexture(ref giTexture);
                 giTexture = Utils.CreateRenderTexture(inputTexture.width, inputTexture.height, RenderTextureFormat.ARGBHalf, true);
             }
-            UpdateEnvironment(traceReflections);
+            UpdateEnvironment(traceReflections || glassWanted);
             int scale = Mathf.Max((int)GIResolution, 1);
-            long traced = (long)((giTexture.width + scale - 1) / scale) * ((giTexture.height + scale - 1) / scale);
-            if (enabled) GIStats.Pixels += traced;
-            if (traceReflections) GIStats.ReflectionPixels += traced;
+            int reflectionScale = Mathf.Max((int)ReflectionsResolution, 1);
+            if (enabled) GIStats.Pixels += (long)((giTexture.width + scale - 1) / scale) * ((giTexture.height + scale - 1) / scale);
+            if (traceReflections)
+                GIStats.ReflectionPixels += (long)((giTexture.width + reflectionScale - 1) / reflectionScale) * ((giTexture.height + reflectionScale - 1) / reflectionScale);
             GIStats.Views++;
             if (nativeGI != giTexture)
             {
@@ -642,7 +763,7 @@ namespace KSPRaytracing
             NativePlugin.SetNrdValidation((int)NrdValidation);
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
-            NativePlugin.SetGIScale(scale);
+            NativePlugin.SetGIScale(scale, reflectionScale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             GILights.Update(SpaceToWorld.MultiplyPoint3x4(targetCamera.transform.position), light);
             GIStats.LightsMs += GIStats.Elapsed(lightsStart);
@@ -655,6 +776,140 @@ namespace KSPRaytracing
             giMaterial.SetFloat(RTGIOverlayProperty, internalSpace ? 1f : 0f);
             debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, giMaterial, 0);
             return apply;
+        }
+
+        // The ray traced world's ocean for this view's frame (NativePlugin.SetShadowOcean): Scatterer's, while it draws
+        // it for the flight camera, at the body's radius, in its upwelling color
+        void SetOcean()
+        {
+            CelestialBody body = FlightGlobals.currentMainBody;
+            if (!internalSpace)
+                oceanInWorldFrame = OceanInWorld && body != null && body.ocean && Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1;
+            if (oceanInWorldFrame && body != null)
+                NativePlugin.SetShadowOcean(nativeView, (Vector3)body.position, (float)body.Radius, ScattererOcean.WaterAlbedo);
+            else
+                NativePlugin.SetShadowOcean(nativeView, Vector3.zero, 0f, Color.black);
+        }
+
+        bool glassWanted; // this frame: on, with glass or water in view
+        bool oceanWanted; // this frame: Scatterer's ocean drawn by this camera, its water reflections on
+
+        // Scatterer's ocean drawn by this camera this frame (its OnWillRenderObject, in the culling before this
+        // OnPreRender, adds its ocean G-buffer command buffer and sets the global), the flight camera only
+        bool OceanVisible(bool deferred)
+        {
+            if (internalSpace || !deferred || FlightGlobals.currentMainBody == null || glassInputsMaterial == null || glassInputsMaterial.passCount < 2)
+                return false;
+            return Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1;
+        }
+
+        // The glass in the camera's view (its culling mask, Unity's culling of the previous frame)
+        bool FindVisibleGlass()
+        {
+            visibleGlass.Clear();
+            int mask = targetCamera.cullingMask;
+            foreach (Renderer renderer in NativeScene.GlassRenderers)
+                if (renderer != null && renderer.enabled && renderer.isVisible && renderer.gameObject.activeInHierarchy &&
+                    (mask & (1 << renderer.gameObject.layer)) != 0)
+                    visibleGlass.Add(renderer);
+            return visibleGlass.Count > 0;
+        }
+
+        // RT glass and water reflections, after the transparent pass (Scatterer's ocean is drawn by then, its G-buffer
+        // still there): the glass G-buffer (the ocean first, then the glass in front of it), the glass event (after the
+        // shadow event, its TLAS: copies the G-buffer to the native plugin and traces the mirrors), the reflections added
+        void RecordGlass(Light light, Matrix4x4 spaceToWorld, Vector3 cameraPosition)
+        {
+            if (!glassWanted)
+            {
+                NativePlugin.SetGlassParams(nativeView, false, Color.black, 0f, 0f);
+                if (!GlassReflections && !OceanReflections && nativeGlassOutput != null)
+                {
+                    NativePlugin.SetGlassView(nativeView, null, null, null, null);
+                    nativeGlassOutput = nativeGlassEnvironment = null;
+                    Utils.ReleaseRenderTexture(ref glassPositions);
+                    Utils.ReleaseRenderTexture(ref glassNormals);
+                    Utils.ReleaseRenderTexture(ref glassDepth);
+                    Utils.ReleaseRenderTexture(ref glassOutput);
+                }
+                return;
+            }
+
+            UpdateEnvironment(true); // done already when RecordGI traced something this frame
+            int width = inputTexture.width, height = inputTexture.height;
+            if (glassOutput == null || glassOutput.width != width || glassOutput.height != height)
+            {
+                Utils.ReleaseRenderTexture(ref glassPositions);
+                Utils.ReleaseRenderTexture(ref glassNormals);
+                Utils.ReleaseRenderTexture(ref glassDepth);
+                Utils.ReleaseRenderTexture(ref glassOutput);
+                glassPositions = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBFloat, false);
+                glassNormals = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBHalf, false);
+                glassOutput = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBHalf, true);
+                glassDepth = new RenderTexture(width, height, 24, RenderTextureFormat.Depth) { antiAliasing = 1 };
+                glassDepth.Create();
+            }
+            if (nativeGlassOutput != glassOutput || nativeGlassEnvironment != reflectionEnvironment)
+            {
+                NativePlugin.SetGlassView(nativeView, glassOutput, reflectionEnvironment, glassPositions, glassNormals);
+                nativeGlassOutput = glassOutput;
+                nativeGlassEnvironment = reflectionEnvironment;
+            }
+
+            // The G-buffer: drawn with the camera's matrices (Unity's render texture convention, as the blits), the glass
+            // behind the opaque scene clipped against its depth
+            CommandBuffer cb = glassCommandBuffer;
+            Matrix4x4 view = targetCamera.worldToCameraMatrix;
+            Matrix4x4 gpuViewProj = GL.GetGPUProjectionMatrix(targetCamera.projectionMatrix, true) * view;
+            cb.SetGlobalMatrix(RTGlassGpuViewProjProperty, gpuViewProj);
+            cb.SetGlobalMatrix(RTGlassViewProjProperty, targetCamera.projectionMatrix * view);
+            cb.SetGlobalMatrix(RTGlassSpaceToWorldProperty, spaceToWorld);
+            cb.SetGlobalVector(RTGlassCameraPosProperty, cameraPosition);
+            glassTargets[0] = glassPositions;
+            glassTargets[1] = glassNormals;
+            cb.SetRenderTarget(glassTargets, glassDepth);
+            cb.ClearRenderTarget(true, true, Color.clear);
+            if (oceanWanted)
+            {
+                // GlassInputs pass 1: a full screen triangle, the ocean's own depth (the glass in front of it drawn after)
+                cb.SetGlobalMatrix(RTGlassGpuInvViewProjProperty, gpuViewProj.inverse);
+                cb.SetGlobalVector(RTGlassSizeProperty, new Vector4(width, height, 0f, 0f));
+                cb.SetGlobalVector(RTOceanCameraWorldProperty, targetCamera.transform.position);
+                cb.SetGlobalVector(RTOceanCameraForwardProperty, targetCamera.transform.forward);
+                cb.SetGlobalVector(RTOceanPlanetCenterProperty, (Vector3)FlightGlobals.currentMainBody.position);
+                cb.DrawProcedural(Matrix4x4.identity, glassInputsMaterial, 1, MeshTopology.Triangles, 3);
+            }
+            foreach (Renderer renderer in visibleGlass)
+            {
+                MeshFilter filter = renderer is SkinnedMeshRenderer ? null : renderer.GetComponent<MeshFilter>();
+                Mesh mesh = renderer is SkinnedMeshRenderer skinned ? skinned.sharedMesh : filter != null ? filter.sharedMesh : null;
+                if (mesh == null) continue;
+                Material[] materials = renderer.sharedMaterials;
+                for (int i = 0; i < materials.Length; i++)
+                    if (NativeScene.IsGlassMaterial(materials[i], renderer))
+                        cb.DrawRenderer(renderer, glassInputsMaterial, Mathf.Min(i, mesh.subMeshCount - 1), 0);
+            }
+
+            NativePlugin.SetGlassParams(nativeView, true, light.color * light.intensity, GIMaxDistance, maxDistance);
+            cb.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventGlass, (System.IntPtr)nativeView);
+            shadowCommandBuffer.SetGlobalInt(RTGlassAppliedProperty, 1);
+
+            glassCommandBuffer.SetGlobalTexture(RTGlassOutputProperty, glassOutput);
+            glassCommandBuffer.SetGlobalTexture(RTGlassPositionsProperty, glassPositions);
+            glassCommandBuffer.SetGlobalTexture(RTGlassNormalsProperty, glassNormals);
+            glassCommandBuffer.SetGlobalVector(RTGlassCameraPosProperty, cameraPosition);
+            glassCommandBuffer.SetGlobalFloat(RTGlassReflectanceProperty, GlassReflectance);
+            glassCommandBuffer.SetGlobalFloat(RTWaterReflectanceProperty, WaterReflectance);
+            glassCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, glassCompositeMaterial, 0);
+            glassCommandBuffer.SetGlobalInt(RTGlassAppliedProperty, 0);
+
+            if (GlassDebugView)
+            {
+                giMaterial.SetTexture(RTGITextureProperty, glassOutput);
+                giMaterial.SetFloat(RTGIExposureProperty, GIExposure);
+                giMaterial.SetFloat(RTGIOverlayProperty, internalSpace ? 1f : 0f);
+                debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, giMaterial, 0);
+            }
         }
 
         static Texture CaptureSky()
@@ -681,11 +936,11 @@ namespace KSPRaytracing
         {
             if (reflections && reflectionEnvironment == null)
             {
-                reflectionEnvironment = Utils.CreateRenderTexture(ReflectionEnvironmentWidth, ReflectionEnvironmentWidth / 2, RenderTextureFormat.ARGBHalf, false);
+                reflectionEnvironment = Utils.CreateRenderTexture(ReflectionEnvironmentWidth, EnvironmentHeight(ReflectionEnvironmentWidth), RenderTextureFormat.ARGBHalf, false);
                 reflectionEnvironment.wrapMode = TextureWrapMode.Repeat;
                 reflectionEnvironment.filterMode = FilterMode.Bilinear;
             }
-            if (!reflections) nativeReflection = null; // its environment may be released below: given again when back
+            if (!reflections) nativeReflection = nativeGlassEnvironment = null; // its environment may be released below: given again when back
             if (!reflections && reflectionEnvironment != null)
             {
                 NativePlugin.SetReflectionView(nativeView, null, null);
@@ -694,7 +949,7 @@ namespace KSPRaytracing
 
             if (giEnvironment == null)
             {
-                giEnvironment = Utils.CreateRenderTexture(GIEnvironmentWidth, GIEnvironmentWidth / 2, RenderTextureFormat.ARGBHalf, false);
+                giEnvironment = Utils.CreateRenderTexture(GIEnvironmentWidth, EnvironmentHeight(GIEnvironmentWidth), RenderTextureFormat.ARGBHalf, false);
                 giEnvironment.wrapMode = TextureWrapMode.Repeat;
                 giEnvironment.filterMode = FilterMode.Bilinear;
             }
@@ -721,6 +976,10 @@ namespace KSPRaytracing
                 float mip = Mathf.Max(0f, Mathf.Log(Mathf.Max(cube.width, 1) / (float)Mathf.Max(GIEnvironmentFaceSize, 1), 2f));
                 shadowCommandBuffer.SetGlobalTexture(RTGIEnvironmentCubeProperty, cube);
                 shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentScaleProperty, scale);
+                // The tiles: mip k of a 128 px face probe (Unity's roughness steps), offset for larger cubes
+                float tileOffset = Mathf.Max(0f, Mathf.Round(Mathf.Log(Mathf.Max(cube.width, 1) / (float)EnvironmentTileFace, 2f)));
+                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentTileMipOffsetProperty, tileOffset);
+                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMaxMipProperty, Mathf.Max(cube.mipmapCount - 1, 0));
                 if (reflections)
                 {
                     // The reflections: the sharpest level
@@ -946,12 +1205,14 @@ namespace KSPRaytracing
                 if (forwardFadeAttached) targetCamera.RemoveCommandBuffer(ForwardFadeCameraEvent, forwardFadeCommandBuffer);
                 targetCamera.RemoveCommandBuffer(DebugCameraEvent, debugCommandBuffer);
                 targetCamera.RemoveCommandBuffer(GIResetCameraEvent, giResetCommandBuffer);
+                targetCamera.RemoveCommandBuffer(GlassCameraEvent, glassCommandBuffer);
             }
 
             shadowCommandBuffer.Release();
             debugCommandBuffer.Release();
             forwardFadeCommandBuffer.Release();
             giResetCommandBuffer.Release();
+            glassCommandBuffer.Release();
             shadowCommandBuffer = null;
 
             if (nativeView >= 0)
@@ -976,6 +1237,12 @@ namespace KSPRaytracing
             Utils.ReleaseRenderTexture(ref reflectionTexture);
             Utils.ReleaseRenderTexture(ref reflectionEnvironment);
             Utils.ReleaseRenderTexture(ref giEnvironment);
+            Utils.ReleaseRenderTexture(ref glassPositions);
+            Utils.ReleaseRenderTexture(ref glassNormals);
+            Utils.ReleaseRenderTexture(ref glassDepth);
+            Utils.ReleaseRenderTexture(ref glassOutput);
+            if (glassInputsMaterial != null) Destroy(glassInputsMaterial);
+            if (glassCompositeMaterial != null) Destroy(glassCompositeMaterial);
 
             if (debugMaterial != null) Destroy(debugMaterial);
             if (giMaterial != null) Destroy(giMaterial);

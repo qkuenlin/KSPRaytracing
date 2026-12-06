@@ -47,9 +47,19 @@ namespace Denoiser
     bool Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
                  const Frame& frame, std::string& error);
 
-    // One frame of ReLAX for a view's diffuse GI or its reflections (IndirectRays.hlsl): same camera conventions and
-    // texture states as Frame. Diffuse (GIRelax, GIRelaxSh) and specular (GIRelaxSpecular) have their own instances.
-    enum GIMode { GIRelax = 1, GIRelaxSh = 2, GIRelaxSpecular = 3, GIRelaxSpecularSh = 4 };
+    // One frame of ReLAX or ReBLUR for a view's diffuse GI or its reflections (IndirectRays.hlsl): same camera
+    // conventions and texture states as Frame. Diffuse and specular have their own instances.
+    enum GIMode
+    {
+        GIRelax = 1, GIRelaxSh = 2, GIRelaxSpecular = 3, GIRelaxSpecularSh = 4,
+        GIReblur = 5, GIReblurSh = 6, GIReblurSpecular = 7, GIReblurSpecularSh = 8,
+    };
+    inline bool IsSh(int mode) { return mode == GIRelaxSh || mode == GIRelaxSpecularSh || mode == GIReblurSh || mode == GIReblurSpecularSh; }
+    inline bool IsSpecular(int mode) { return mode == GIRelaxSpecular || mode == GIRelaxSpecularSh || mode == GIReblurSpecular || mode == GIReblurSpecularSh; }
+    inline bool IsReblur(int mode) { return mode >= GIReblur && mode <= GIReblurSpecularSh; }
+    // ReBLUR's hit distance normalization (ReblurSettings::hitDistanceParameters, NRD's defaults): keep in sync with
+    // IndirectRays.hlsl's ReblurHitDistParams
+    constexpr float ReblurHitDistA = 3.0f, ReblurHitDistB = 0.1f, ReblurHitDistC = 20.0f;
     struct GIFrame
     {
         uint16_t width = 0, height = 0;
@@ -64,7 +74,7 @@ namespace Denoiser
         uint32_t maxFastAccumulatedFrameNum = 6;
         float prepassBlurRadius = 30.0f;
         bool antiFirefly = true;
-        bool antilag = false; // NRD: start with it off (history resets where the input jumps), tune it carefully
+        bool antilag = false; // ReLAX: NRD says start with it off (history resets where the input jumps), tune it carefully
         float disocclusionThreshold = 0.01f;
 
         ID3D12Resource* viewZ = nullptr;
@@ -80,6 +90,6 @@ namespace Denoiser
     bool DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
                    const GIFrame& frame, std::string& error);
 
-    // Releases one view's instances (SIGMA and ReLAX), or every one (view < 0), before the device goes. Waits for the queue.
+    // Releases one view's instances (SIGMA, ReLAX and ReBLUR), or every one (view < 0), before the device goes. Waits for the queue.
     void Destroy(int view = -1);
 }
