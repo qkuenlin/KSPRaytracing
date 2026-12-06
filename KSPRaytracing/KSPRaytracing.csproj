@@ -41,6 +41,9 @@
     <Reference Include="UnityEngine.VRModule"><HintPath>$(KSPManaged)\UnityEngine.VRModule.dll</HintPath><Private>False</Private></Reference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="DeferredLighting.cs" />
+    <Compile Include="GILights.cs" />
+    <Compile Include="GIStats.cs" />
     <Compile Include="KSPRaytracing.cs" />
     <Compile Include="Settings.cs" />
     <Compile Include="ShaderLoader.cs" />
@@ -51,6 +54,7 @@
     <Compile Include="ShadowMaskInjector.cs" />
     <Compile Include="RTWorldDebugOverlay.cs" />
     <Compile Include="NativePlugin.cs" />
+    <Compile Include="SkyCapture.cs" />
     <Compile Include="NativeTestPattern.cs" />
     <Compile Include="NativeScene.cs" />
     <Compile Include="NativeScene.Parallax.cs" />

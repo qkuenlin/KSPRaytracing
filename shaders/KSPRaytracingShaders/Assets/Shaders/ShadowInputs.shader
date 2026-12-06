@@ -1,7 +1,8 @@
 // Pass 0, ray origins for the shadow rays: world position reconstructed from the camera depth, pushed along the
 // surface normal and towards the light to avoid self-intersection, w = linear view depth (0 on sky).
 // Pass 1, guides for the native denoiser (NRD SIGMA): world space normal, w = 1 (0 on sky).
-// Normals come from the gbuffer in deferred rendering, and are reconstructed from neighbouring depths in forward.
+// Normals come from the gbuffer in deferred rendering (rotated from the camera's space: internal space for the IVA
+// camera), and are reconstructed from neighbouring depths in forward.
 Shader "KSPRaytracing/ShadowInputs"
 {
     CGINCLUDE
@@ -16,6 +17,7 @@ Shader "KSPRaytracing/ShadowInputs"
             float4 _RTShadowLightDir;         // towards the light
             float4 _RTShadowBias;             // x = constant normal bias, y = normal bias per meter of depth, z = light bias per meter of depth
             float _RTShadowUseGBufferNormals; // 1 in deferred, 0 in forward
+            float4x4 _RTShadowNormalToWorld;  // the gbuffer's space to world (identity, or internal space to world)
 
             bool IsSky(float zdepth)
             {
@@ -65,7 +67,7 @@ Shader "KSPRaytracing/ShadowInputs"
             float3 SurfaceNormal(float2 uv, float3 viewPos)
             {
                 return _RTShadowUseGBufferNormals > 0.5
-                    ? normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2.0 - 1.0)
+                    ? normalize(mul((float3x3)_RTShadowNormalToWorld, tex2D(_CameraGBufferTexture2, uv).xyz * 2.0 - 1.0))
                     : NormalFromDepth(uv, viewPos);
             }
 

@@ -50,13 +50,14 @@ add_subdirectory(external/NRD EXCLUDE_FROM_ALL)
 
 set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADER_HEADERS)
-foreach(SHADER TestPattern ShadowRays WorldDebugRays Skinning Guides SigmaResolve)
+file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsli")
+foreach(SHADER TestPattern ShadowRays WorldDebugRays IndirectRays Skinning Guides SigmaResolve GIResolve)
     set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl")
     set(OUT "${SHADER_OUT}/${SHADER}.h")
     add_custom_command(OUTPUT "${OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
         COMMAND "${DXC}" -nologo -T cs_${SHADER_MODEL} -E main -O3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -I "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders" -Fh "${OUT}" -Vn g_${SHADER}CS -Fo "${SHADER_OUT}/${SHADER}.cso" "${SRC}"
-        DEPENDS "${SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/AlphaTest.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders/NRD.hlsli"
+        DEPENDS "${SRC}" ${SHADER_INCLUDES} "${CMAKE_CURRENT_SOURCE_DIR}/external/NRD/Shaders/NRD.hlsli"
         COMMENT "dxc ${SHADER}.hlsl")
     list(APPEND SHADER_HEADERS "${OUT}")
     list(APPEND SHADER_BINARIES "${SHADER_OUT}/${SHADER}.cso")

@@ -1,51 +1,77 @@
-// Alpha testing of ray hits on alpha cut materials (leaves, grass, cutout parts). Instances with such materials are
-// not forced opaque: their triangles come out of RayQuery.Proceed() as non-opaque candidates, PassesAlphaTest decides
-// whether the texture is opaque at the hit.
-//
-// Per geometry info: InstanceContributionToHitGroupIndex of the instance + geometry index in its BLAS. The UVs of
-// alpha cut meshes are stored per triangle (3 R16G16_FLOAT corners each, in index order) in one shared pool, so a hit
-// needs no index lookup; textures are in a bindless table.
+// Alpha testing of ray hits on alpha cut materials (leaves, grass, cutout parts): instances with alpha cut materials
+// are not forced opaque, their triangles come out of RayQuery.Proceed() as non-opaque candidates, PassesAlphaTest
+// decides whether the texture is opaque at the hit (at its most detailed level).
 
-struct GeometryInfo
-{
-    uint uvStart;       // UVs of this geometry's first triangle in UvPool (3 per triangle)
-    uint textureSlot;   // Textures, 0xFFFFFFFF = opaque
-    float cutoff;       // < 0: glass mask (an emissive map), opaque where its brightness is below -cutoff
-    uint padding;
-    float4 st;          // UV scale (xy) and offset (zw), the material's _MainTex_ST
-};
+#pragma once
 
-StructuredBuffer<GeometryInfo> Geometries : register(t2);
-Buffer<float2> UvPool : register(t3);
-SamplerState AlphaSampler : register(s0);
-Texture2D Textures[] : register(t0, space1);
+#include "Materials.hlsli"
 
 bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, float2 barycentrics)
 {
     GeometryInfo g = Geometries[contribution + geometryIndex];
-    if (g.textureSlot == 0xFFFFFFFF)
+    if (g.alphaSlot == NoSlot || g.dataStart == NoSlot)
+        return true;
+    TriangleData t = LocateTriangle(g.dataStart, g.dataLayout, primitive);
+    if (!(t.attributes & VertexHasUv0))
         return true;
 
-    uint corner = g.uvStart + primitive * 3;
-    float2 uv0 = UvPool[corner];
-    float2 uv1 = UvPool[corner + 1];
-    float2 uv2 = UvPool[corner + 2];
-
-    float2 uv = uv0 * (1.0 - barycentrics.x - barycentrics.y) + uv1 * barycentrics.x + uv2 * barycentrics.y;
+    float2 uv = InterpolateUv(t.uv0, barycentrics);
     uv = uv * g.st.xy + g.st.zw;
 
-    float4 texel = Textures[NonUniformResourceIndex(g.textureSlot)].SampleLevel(AlphaSampler, uv, 0);
+    float4 texel = Textures[NonUniformResourceIndex(g.alphaSlot)].SampleLevel(AlphaSampler, uv, 0);
     if (g.cutoff < 0.0)
         return max(texel.r, max(texel.g, texel.b)) < -g.cutoff; // lit window panes let the light through
     return texel.a >= g.cutoff;
 }
 
+// Water (NativeScene.IncludeWater, test): semi transparent, each ray goes through or stops at random. Opacity: the
+// Fresnel reflectance at the hit's angle over a base opacity, from mostly see through looking down to a mirror at
+// grazing angles. The rays that go through see the sea floor, unattenuated.
+static const uint CategoryWater = 1u << 7; // RaytracingScene.MaskWater, in the instance's InstanceID
+static const float WaterBaseOpacity = 0.35;
+
+uint WaterHash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
+    return x;
+}
+
+// origin, direction, t: the ray's (world space) and the candidate's distance, the random number's seed
+bool PassesWater(uint contribution, uint geometryIndex, uint primitive, float2 barycentrics, float3x4 objectToWorld,
+                 float3 origin, float3 direction, float t)
+{
+    float3 normal = 0.0;
+    GeometryInfo g = Geometries[contribution + geometryIndex];
+    if (g.dataStart != NoSlot)
+    {
+        TriangleData td = LocateTriangle(g.dataStart, g.dataLayout, primitive);
+        normal = DecodeOct16(TriangleShort(td, 0)) * (1.0 - barycentrics.x - barycentrics.y) +
+                 DecodeOct16(TriangleShort(td, 1)) * barycentrics.x + DecodeOct16(TriangleShort(td, 2)) * barycentrics.y;
+        normal = mul((float3x3)objectToWorld, normal);
+    }
+    float l = dot(normal, normal);
+    float cosTheta = l > 1e-12 ? abs(dot(normal * rsqrt(l), normalize(direction))) : 1.0;
+    float fresnel = 0.02 + 0.98 * pow(1.0 - saturate(cosTheta), 5.0);
+    float opacity = lerp(WaterBaseOpacity, 1.0, fresnel);
+
+    uint seed = WaterHash(asuint(origin.x) ^ WaterHash(asuint(origin.y) ^ WaterHash(asuint(origin.z) ^
+                WaterHash(asuint(direction.x) ^ WaterHash(asuint(direction.y) ^ WaterHash(asuint(direction.z) ^ asuint(t)))))));
+    return (seed >> 8) * (1.0 / 16777216.0) < opacity;
+}
+
+// Whether a non opaque candidate is hit: water at random, the rest alpha tested
+#define CANDIDATE_PASSES(query) \
+    ((query.CandidateInstanceID() & CategoryWater) != 0 \
+        ? PassesWater(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
+                      query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), \
+                      query.WorldRayOrigin(), query.WorldRayDirection(), query.CandidateTriangleRayT()) \
+        : PassesAlphaTest(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
+                          query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+
 // Commits the candidates that pass the alpha test until the query is done
 #define PROCEED_WITH_ALPHA_TEST(query) \
     while (query.Proceed()) \
     { \
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && \
-            PassesAlphaTest(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
-                            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics())) \
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && CANDIDATE_PASSES(query)) \
             query.CommitNonOpaqueTriangleHit(); \
     }

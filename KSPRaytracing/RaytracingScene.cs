@@ -58,7 +58,7 @@ namespace KSPRaytracing
 
         // Category bits, keep in sync with RTWorldDebug.shader
         public const uint MaskTerrain = 1 << 0, MaskParts = 1 << 1, MaskKerbals = 1 << 2, MaskIVA = 1 << 3,
-                          MaskScenery = 1 << 4, MaskOther = 1 << 5, MaskSkinned = 1 << 6;
+                          MaskScenery = 1 << 4, MaskOther = 1 << 5, MaskSkinned = 1 << 6, MaskWater = 1 << 7;
 
         // ------------------------------------------------------------------------------------------------------------
         // Structures

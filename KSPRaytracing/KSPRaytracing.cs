@@ -25,9 +25,11 @@ namespace KSPRaytracing
         float statsTime, statsFrameSum, statsWorst;
         int statsFrames, statsNativeFrames;
         double statsUpdateMsSum;
+        double statsGISkyMs, statsGIEnvironmentMs, statsGILightsMs;
+        long statsGIPixels;
+        int statsGIViews, statsGIFrames;
         NativePlugin.Stats statsSum;
         string statsText = "", statsDetails = "";
-        bool showStats = true;
         GUIStyle crosshairStyle;
 
         void Start()
@@ -45,6 +47,7 @@ namespace KSPRaytracing
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
             SceneSources.SetShadowlessMeshes(settings.shadowlessMeshes);
+            NativeScene.VertexDataForAll = settings.rtgi;
             NativeScene.GlassMaterials.Clear();
             foreach (string name in (settings.glassMaterials ?? "").Split(','))
                 if (name.Trim().Length > 0) NativeScene.GlassMaterials.Add(name.Trim());
@@ -135,6 +138,9 @@ namespace KSPRaytracing
             NativePlugin.SetTime(Time.realtimeSinceStartup);
 
             UpdateStats();
+
+            // Our deferred reflections pass (the ray traced GI in the render) while the GI is applied
+            DeferredLighting.Update(RaytracedShadows.Enabled && RaytracedShadows.NativeMode && RaytracedShadows.ApplyGI);
         }
 
         void UpdateStats()
@@ -144,6 +150,15 @@ namespace KSPRaytracing
             statsWorst = Mathf.Max(statsWorst, frameMs);
             statsFrames++;
             statsTime += Time.unscaledDeltaTime;
+
+            // RTGI's main thread work since the last frame
+            if (GIStats.Views > 0) statsGIFrames++;
+            statsGISkyMs += GIStats.SkyMs;
+            statsGIEnvironmentMs += GIStats.EnvironmentMs;
+            statsGILightsMs += GIStats.LightsMs;
+            statsGIPixels += GIStats.Pixels;
+            statsGIViews += GIStats.Views;
+            GIStats.Reset();
 
             // Per frame values summed, averaged at the end of the interval; sizes are the latest
             if (NativePlugin.GetStats(out NativePlugin.Stats stats))
@@ -155,6 +170,8 @@ namespace KSPRaytracing
                 statsSum.gpuShadowsMs += stats.gpuShadowsMs;
                 statsSum.gpuDebugMs += stats.gpuDebugMs;
                 statsSum.gpuDenoiseMs += stats.gpuDenoiseMs;
+                statsSum.gpuGIMs += stats.gpuGIMs;
+                statsSum.gpuGIDenoiseMs += stats.gpuGIDenoiseMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -168,6 +185,10 @@ namespace KSPRaytracing
             float average = statsFrameSum / statsFrames;
             statsText = $"{1000f / average:F0} FPS, {average:F1} ms (worst {statsWorst:F1} ms)";
             statsDetails = statsNativeFrames > 0 ? FormatNativeStats(stats, statsNativeFrames) : "";
+            if (statsGIFrames > 0) statsDetails += "\n" + FormatGIStats(statsNativeFrames > 0 ? statsNativeFrames : statsFrames, statsTime);
+            statsGISkyMs = statsGIEnvironmentMs = statsGILightsMs = 0;
+            statsGIPixels = 0;
+            statsGIViews = statsGIFrames = 0;
 
             statsTime = statsFrameSum = statsWorst = 0f;
             statsFrames = statsNativeFrames = 0;
@@ -186,7 +207,8 @@ namespace KSPRaytracing
                 $"  skinning + refit {s.gpuSkinningMs / n:F2} ({s.posed / n:F0} posed: {s.refits / n:F0} refits, {s.rebuilds / n:F1} rebuilds)\n" +
                 $"  mesh BLAS builds {s.gpuMeshBuildsMs / n:F2} ({s.blasBuilds / n:F1} per frame)" +
                 (s.gpuDebugMs > 0f ? $"\n  world debug view {s.gpuDebugMs / n:F2}" : "") +
-                (s.gpuDenoiseMs > 0f ? $"\n  SIGMA denoiser {s.gpuDenoiseMs / n:F2}" : "") + "\n" +
+                (s.gpuDenoiseMs > 0f ? $"\n  SIGMA denoiser {s.gpuDenoiseMs / n:F2}" : "") +
+                (s.gpuGIMs + s.gpuGIDenoiseMs > 0f ? $"\n  RTGI {(s.gpuGIMs + s.gpuGIDenoiseMs) / n:F2} (see below)" : "") + "\n" +
                 $"Scene: {latest.tlasInstances} instances in the TLAS" + (latest.missingInstances > 0 ? $" ({latest.missingInstances} waiting)" : "") + "\n" +
                 $"  {latest.staticMeshes} meshes, {latest.skinnedMeshes} skinned meshes for {latest.skinnedInstances} skinned renderers" +
                 (latest.pendingReadbacks > 0 ? $"\n  {latest.pendingReadbacks} meshes being read back" : "") + "\n" +
@@ -198,6 +220,26 @@ namespace KSPRaytracing
                 $"  TLAS {Megabytes(latest.tlasBytes)}, shared textures {Megabytes(latest.textureBytes)}\n" +
                 $"  NVRHI upload {Megabytes(latest.uploadBytes)}, scratch {Megabytes(latest.scratchBytes)}\n" +
                 $"KSP committed memory: {Megabytes(latest.processCommitBytes)}";
+        }
+
+        // RTGI: GPU per stage (native timers), what is traced, and the main thread's share
+        string FormatGIStats(int frames, float seconds)
+        {
+            float n = frames;
+            var s = statsSum;
+            float rays = s.gpuGIMs / n, denoise = s.gpuGIDenoiseMs / n;
+            double pixels = statsGIPixels / (double)statsGIFrames;
+            double mraysPerSecond = statsGIPixels / Mathf.Max(seconds, 1e-3f) / 1e6;
+            string denoiser = RaytracedShadows.GIDenoiser.ToString();
+
+            return
+                $"RTGI GPU: {rays + denoise:F2} ms per frame\n" +
+                $"  rays {rays:F2}" + (pixels > 0 ? $" ({rays * 1e6 / pixels:F2} ns per pixel: bounce, sun and light shadows)" : "") + "\n" +
+                $"  denoiser {denoiser} {denoise:F2} (with the resolve)\n" +
+                $"  {statsGIViews / (float)statsGIFrames:F1} views, {pixels / 1e6:F2} Mpixels per frame, {mraysPerSecond:F0} M bounce rays/s\n" +
+                $"  {GILights.Count} point/spot lights{(GILights.Enabled ? "" : " (off)")}, sky {RaytracedShadows.GISky}\n" +
+                $"RTGI CPU: {(statsGIEnvironmentMs + statsGILightsMs) / statsGIFrames:F2} ms per frame\n" +
+                $"  environment {statsGIEnvironmentMs / statsGIFrames:F2} (sky capture {statsGISkyMs / statsGIFrames:F2}), lights {statsGILightsMs / statsGIFrames:F2}";
         }
 
         // Master switch: off stops everything (no scene updates, no plugin events, no waits on D3D12) and, on D3D11,
@@ -248,7 +290,7 @@ namespace KSPRaytracing
         // Soft shadows, live; "Save" writes them to KSPRaytracing.cfg
         void DrawSoftShadowSettings()
         {
-            GUILayout.Label($"Soft shadows (sun radius {RaytracedShadows.SunAngularRadius * Mathf.Rad2Deg:F2}°)");
+            Section($"Soft shadows (sun radius {RaytracedShadows.SunAngularRadius * Mathf.Rad2Deg:F2}°)");
             RaytracedShadows.SunSizeScale = Stepper("Sun size", RaytracedShadows.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
             if (!NativePlugin.Sigma) // the denoiser traces one ray per pixel
                 RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
@@ -298,7 +340,7 @@ namespace KSPRaytracing
         // Parallax scatter tuning, live; "Save settings" writes the values to KSPRaytracing.cfg
         void DrawParallaxSettings()
         {
-            GUILayout.Label("Parallax scatters");
+            Section("Parallax scatters");
 
             NativeScene.ParallaxMaxDistance = Stepper("Trees within", NativeScene.ParallaxMaxDistance, 500f, 0f, 20000f, "{0:F0} m");
             NativeScene.ParallaxClutterDistance = Stepper("Clutter within", NativeScene.ParallaxClutterDistance, 25f, 0f, 1000f, "{0:F0} m");
@@ -415,36 +457,30 @@ namespace KSPRaytracing
                 GUI.Label(new Rect(Screen.width / 2 - 10, Screen.height / 2 - 12, 20, 24), "+", crosshairStyle ?? (crosshairStyle = new GUIStyle(GUI.skin.label) { fontSize = 20 }));
         }
 
+        // Debug window: a header (master switch, frame rate), one tab at a time, the shader reloads and Close at the bottom
+        enum Tab { Shadows, RTGI, DebugViews, Scene, Stats }
+        static readonly string[] TabNames = { "Shadows", "RTGI", "Debug views", "Scene", "Stats" };
+        Tab tab = Tab.Shadows;
+        GUIStyle sectionStyle;
+        const float WindowWidth = 430f;
+
         void DrawWindow(int id)
         {
+            GUILayout.BeginVertical(GUILayout.Width(WindowWidth));
             DrawMasterSwitch();
             if (RaytracedShadows.Suspended || NativePlugin.ShuttingDown)
             {
-                if (GUILayout.Button("Close"))
-                    showWindow = false;
+                DrawFooter(false);
+                GUILayout.EndVertical();
                 GUI.DragWindow();
                 return;
             }
 
-            GUILayout.Label(statsText);
+            string native = NativePlugin.Loaded ? (NativePlugin.Initialized ? "native D3D12 ready" : "native D3D12 failed, see KSP.log") : "Unity DXR";
+            GUILayout.Label($"{statsText}   ({native})");
 
-            if (statsDetails.Length > 0)
-            {
-                if (GUILayout.Button(showStats ? "Stats: shown" : "Stats: hidden"))
-                    showStats = !showStats;
-                if (showStats)
-                    GUILayout.Label(statsDetails);
-            }
-
-            if (NativePlugin.Loaded)
-            {
-                GUILayout.Label("Native D3D12: " + (NativePlugin.Initialized ? "ready" : "failed, see KSP.log"));
-
-                if (NativePlugin.Initialized && GUILayout.Button(NativeTestPattern.Show ? "Native test pattern: on" : "Native test pattern: off"))
-                    NativeTestPattern.Show = !NativeTestPattern.Show;
-            }
-
-            if (!RaytracedShadows.IsSupported())
+            bool supported = RaytracedShadows.IsSupported();
+            if (!supported)
             {
                 if (!settings.useRaytracedShadows)
                     GUILayout.Label("Ray traced shadows disabled\n(useRaytracedShadows = false in KSPRaytracing.cfg)");
@@ -453,95 +489,238 @@ namespace KSPRaytracing
             }
             else
             {
-                if (GUILayout.Button(RaytracedShadows.Enabled ? "Ray traced shadows: on" : "Ray traced shadows: off"))
-                    RaytracedShadows.Enabled = !RaytracedShadows.Enabled;
-
-                if (GUILayout.Button(ShadowMaskInjector.Replace ? "Shadow cascades: replaced" : "Shadow cascades: combined"))
-                    ShadowMaskInjector.Replace = !ShadowMaskInjector.Replace;
-
-                if (GUILayout.Button(RaytracedShadows.ShowRawMask ? "Raw RT shadow mask: on" : "Raw RT shadow mask: off"))
-                    RaytracedShadows.ShowRawMask = !RaytracedShadows.ShowRawMask;
-
-                if (RaytracedShadows.NativeMode)
+                Tab selected = (Tab)GUILayout.Toolbar((int)tab, TabNames);
+                if (selected != tab)
                 {
-                    if (GUILayout.Button(NativeScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
-                        NativeScene.IncludeSkinned = !NativeScene.IncludeSkinned;
-
-                    if (NativeScene.IncludeSkinned && GUILayout.Button(NativePlugin.SkinnedRefit ? "Skinned BLAS: refit" : "Skinned BLAS: rebuild"))
-                        NativePlugin.SkinnedRefit = !NativePlugin.SkinnedRefit;
-
-                    DrawSoftShadowSettings();
-
-                    // Denoiser guides shown in place of the shadow mask
-                    if (GUILayout.Button(NativePlugin.Sigma ? "Denoiser (SIGMA): on" : "Denoiser (SIGMA): off"))
-                        NativePlugin.Sigma = !NativePlugin.Sigma;
-
-                    string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
-                    if (GUILayout.Button("Denoiser guides view: " + guideViews[NativePlugin.GuideDebugMode]))
-                        NativePlugin.GuideDebugMode = (NativePlugin.GuideDebugMode + 1) % guideViews.Length;
-
-                    // Logs the valid renderers the event based collection misses (one full scene search)
-                    if (GUILayout.Button("Check scene renderers"))
-                        SceneRenderers.RequestCheck();
-
-                    if (NativeScene.ParallaxActive)
-                        DrawParallaxSettings();
-                }
-                else
-                {
-                    if (GUILayout.Button(RaytracingScene.IncludeSkinned ? "Skinned meshes: on" : "Skinned meshes: off"))
-                        RaytracingScene.IncludeSkinned = !RaytracingScene.IncludeSkinned;
-
-                    // Skinned pose refresh interval, 0 = only when the scene is rebuilt (~every 2 s)
-                    if (RaytracingScene.IncludeSkinned)
-                    {
-                        GUILayout.BeginHorizontal();
-                        int skinnedFrames = RaytracingScene.SkinnedRefreshFrames;
-                        GUILayout.Label(skinnedFrames > 0 ? $"Skinned refresh: {skinnedFrames} fr" : "Skinned refresh: ~2 s");
-                        if (GUILayout.Button("-", GUILayout.Width(25)))
-                            RaytracingScene.SkinnedRefreshFrames = Math.Max(0, skinnedFrames - 1);
-                        if (GUILayout.Button("+", GUILayout.Width(25)))
-                            RaytracingScene.SkinnedRefreshFrames = skinnedFrames + 1;
-                        GUILayout.EndHorizontal();
-                    }
+                    tab = selected;
+                    windowRect.height = 0f; // shrink to the new tab
                 }
 
-                if (GUILayout.Button(RaytracedShadows.WorldDebugView ? "RT world view: on" : "RT world view: off"))
-                    RaytracedShadows.WorldDebugView = !RaytracedShadows.WorldDebugView;
-
-                if (RaytracedShadows.WorldDebugView)
+                GUILayout.Space(4f);
+                switch (tab)
                 {
-                    if (GUILayout.Button("RT view mode: " + RaytracedShadows.DebugMode))
-                    {
-                        int count = Enum.GetValues(typeof(RaytracedShadows.WorldDebugMode)).Length;
-                        RaytracedShadows.DebugMode = (RaytracedShadows.WorldDebugMode)(((int)RaytracedShadows.DebugMode + 1) % count);
-                    }
-
-                    if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
-                        GUILayout.Label("Terrain: green, Parts: grey, Kerbals: orange,\nIVA: magenta, Scenery: blue, Other: yellow,\nSkinned: cyan");
-
-                    // Object at the crosshair (screen center), also logged
-                    if (RaytracedShadows.NativeMode)
-                    {
-                        if (GUILayout.Button("Pick center"))
-                            RaytracedShadows.PickRequested = true;
-                        if (GUILayout.Button("Pick shadow caster at center"))
-                            RaytracedShadows.PickShadowRequested = true;
-                        if (RaytracedShadows.LastPick.Length > 0)
-                            GUILayout.Label(RaytracedShadows.LastPick, GUILayout.MaxWidth(400));
-                    }
+                    case Tab.Shadows: DrawShadowsTab(); break;
+                    case Tab.RTGI: DrawRTGITab(); break;
+                    case Tab.DebugViews: DrawDebugViewsTab(); break;
+                    case Tab.Scene: DrawSceneTab(); break;
+                    case Tab.Stats: DrawStatsTab(); break;
                 }
-
-                if (GUILayout.Button("Reload shaders"))
-                    ShaderLoader.Load();
-                if (RaytracedShadows.NativeMode && GUILayout.Button("Reload native shaders"))
-                    NativePlugin.ReloadShaders();
             }
 
+            GUILayout.Space(6f);
+            DrawFooter(supported);
+            GUILayout.EndVertical();
+            GUI.DragWindow();
+        }
+
+        void DrawFooter(bool reloads)
+        {
+            GUILayout.BeginHorizontal();
+            if (reloads && GUILayout.Button("Reload shaders"))
+                ShaderLoader.Load();
+            if (reloads && RaytracedShadows.NativeMode && GUILayout.Button("Reload native shaders"))
+                NativePlugin.ReloadShaders();
             if (GUILayout.Button("Close"))
                 showWindow = false;
+            GUILayout.EndHorizontal();
+        }
 
-            GUI.DragWindow();
+        void Section(string title)
+        {
+            if (sectionStyle == null)
+                sectionStyle = new GUIStyle(GUI.skin.label) { richText = true };
+            GUILayout.Space(4f);
+            GUILayout.Label("<b>" + title + "</b>", sectionStyle);
+        }
+
+        static bool Toggle(string label, bool value) => GUILayout.Toggle(value, " " + label);
+
+        // An enum setting: its value between previous / next arrows
+        static T Cycle<T>(string label, T value) where T : struct
+        {
+            var values = (T[])Enum.GetValues(typeof(T));
+            int index = Array.IndexOf(values, value);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"{label}: {value}");
+            if (GUILayout.Button("<", GUILayout.Width(25))) index = (index + values.Length - 1) % values.Length;
+            if (GUILayout.Button(">", GUILayout.Width(25))) index = (index + 1) % values.Length;
+            GUILayout.EndHorizontal();
+            return values[index];
+        }
+
+        static int CycleIndex(string label, string[] names, int index)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"{label}: {names[index]}");
+            if (GUILayout.Button("<", GUILayout.Width(25))) index = (index + names.Length - 1) % names.Length;
+            if (GUILayout.Button(">", GUILayout.Width(25))) index = (index + 1) % names.Length;
+            GUILayout.EndHorizontal();
+            return index;
+        }
+
+        // A value halved / doubled by its buttons
+        static float Doubler(string label, float value, float min, float max, string format)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label + ": " + string.Format(format, value));
+            if (GUILayout.Button("-", GUILayout.Width(25))) value = Mathf.Max(min, value * 0.5f);
+            if (GUILayout.Button("+", GUILayout.Width(25))) value = Mathf.Min(max, value * 2f);
+            GUILayout.EndHorizontal();
+            return value;
+        }
+
+        void DrawShadowsTab()
+        {
+            Section("Ray traced shadows");
+            RaytracedShadows.Enabled = Toggle("Ray traced shadows", RaytracedShadows.Enabled);
+            ShadowMaskInjector.Replace = Toggle("Replace the shadow cascades (off: combined with them)", ShadowMaskInjector.Replace);
+
+            if (!RaytracedShadows.NativeMode)
+                return;
+
+            Section("Denoiser");
+            bool sigma = Toggle("SIGMA denoiser (one ray per pixel)", NativePlugin.Sigma);
+            if (sigma != NativePlugin.Sigma) NativePlugin.Sigma = sigma;
+
+            DrawSoftShadowSettings();
+        }
+
+        void DrawRTGITab()
+        {
+            if (!RaytracedShadows.NativeMode)
+            {
+                GUILayout.Label("RTGI needs the native D3D12 mode");
+                return;
+            }
+            if (!RaytracedShadows.SurfaceModesAvailable)
+                GUILayout.Label("Needs rtgi (vertex data and materials)");
+
+            Section("Render");
+            RaytracedShadows.ApplyGI = Toggle("RTGI in the render", RaytracedShadows.ApplyGI);
+            if (RaytracedShadows.ApplyGI && !DeferredLighting.Installed)
+                GUILayout.Label("Needs Deferred (its reflections pass)");
+            RaytracedShadows.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracedShadows.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
+
+            Section("Rays");
+            RaytracedShadows.GISky = Cycle("Sky (rays that miss)", RaytracedShadows.GISky);
+            RaytracedShadows.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracedShadows.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
+            GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
+            RaytracedShadows.GISpecular = Toggle("Specular highlights at hits", RaytracedShadows.GISpecular);
+
+            Section("Denoiser");
+            RaytracedShadows.GIDenoiser = Cycle("Denoiser", RaytracedShadows.GIDenoiser);
+            if (RaytracedShadows.GIDenoiser != RaytracedShadows.GIDenoiserMode.Off)
+            {
+                RaytracedShadows.GIAccumulatedFrames = (int)Doubler("ReLAX history", RaytracedShadows.GIAccumulatedFrames, 2f, 240f, "{0:F0} frames");
+                RaytracedShadows.GIPrepassBlur = Stepper("ReLAX pre-blur", RaytracedShadows.GIPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
+            }
+
+            Section("GI debug view");
+            RaytracedShadows.GIDebugView = Toggle("Show the GI alone", RaytracedShadows.GIDebugView);
+            if (RaytracedShadows.GIDebugView)
+            {
+                RaytracedShadows.GIMode = Cycle("Shows", RaytracedShadows.GIMode);
+                RaytracedShadows.GIExposure = Doubler("Exposure", RaytracedShadows.GIExposure, 1f / 64f, 64f, "{0:F2}");
+            }
+        }
+
+        void DrawDebugViewsTab()
+        {
+            Section("Ray tracing world");
+            RaytracedShadows.WorldDebugView = Toggle("RT world view", RaytracedShadows.WorldDebugView);
+            if (RaytracedShadows.WorldDebugView)
+            {
+                RaytracedShadows.WorldDebugMode mode = Cycle("Mode", RaytracedShadows.DebugMode);
+                if (mode != RaytracedShadows.DebugMode) RaytracedShadows.DebugMode = mode;
+                if (RaytracedShadows.DebugMode <= RaytracedShadows.WorldDebugMode.Smoothness && !RaytracedShadows.SurfaceModesAvailable)
+                    GUILayout.Label("Needs native mode with rtgi: showing SunShadow");
+                if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
+                    GUILayout.Label("Terrain: green, Parts: grey, Kerbals: orange,\nIVA: magenta, Scenery: blue, Other: yellow,\nSkinned: cyan, Water: navy");
+
+                // Object at the crosshair (screen center), also logged
+                if (RaytracedShadows.NativeMode)
+                {
+                    GUILayout.BeginHorizontal();
+                    if (GUILayout.Button("Pick center"))
+                        RaytracedShadows.PickRequested = true;
+                    if (GUILayout.Button("Pick shadow caster at center"))
+                        RaytracedShadows.PickShadowRequested = true;
+                    GUILayout.EndHorizontal();
+                    if (RaytracedShadows.LastPick.Length > 0)
+                        GUILayout.Label(RaytracedShadows.LastPick, GUILayout.MaxWidth(WindowWidth));
+                }
+            }
+
+            Section("Shadows");
+            RaytracedShadows.ShowRawMask = Toggle("Raw RT shadow mask", RaytracedShadows.ShowRawMask);
+            if (RaytracedShadows.NativeMode)
+            {
+                string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
+                int guides = CycleIndex("Denoiser guides", guideViews, NativePlugin.GuideDebugMode);
+                if (guides != NativePlugin.GuideDebugMode) NativePlugin.GuideDebugMode = guides;
+            }
+
+            if (RaytracedShadows.NativeMode)
+            {
+                Section("GI");
+                GUILayout.Label("The GI debug view is in the RTGI tab");
+            }
+
+            if (NativePlugin.Initialized)
+            {
+                Section("Interop");
+                NativeTestPattern.Show = Toggle("Native test pattern", NativeTestPattern.Show);
+            }
+        }
+
+        void DrawSceneTab()
+        {
+            if (RaytracedShadows.NativeMode)
+            {
+                Section("Skinned meshes");
+                NativeScene.IncludeSkinned = Toggle("Skinned meshes (kerbals, flags)", NativeScene.IncludeSkinned);
+                if (NativeScene.IncludeSkinned)
+                {
+                    bool refit = Toggle("Refit their BLAS (off: rebuild)", NativePlugin.SkinnedRefit);
+                    if (refit != NativePlugin.SkinnedRefit) NativePlugin.SkinnedRefit = refit;
+                }
+
+                Section("Water");
+                NativeScene.IncludeWater = Toggle("Oceans (test)", NativeScene.IncludeWater);
+
+                if (NativeScene.ParallaxActive)
+                {
+                    DrawParallaxSettings();
+                }
+
+                Section("Checks");
+                // Logs the valid renderers the event based collection misses (one full scene search)
+                if (GUILayout.Button("Check scene renderers (log)"))
+                    SceneRenderers.RequestCheck();
+            }
+            else
+            {
+                Section("Skinned meshes");
+                RaytracingScene.IncludeSkinned = Toggle("Skinned meshes", RaytracingScene.IncludeSkinned);
+
+                // Skinned pose refresh interval, 0 = only when the scene is rebuilt (~every 2 s)
+                if (RaytracingScene.IncludeSkinned)
+                {
+                    GUILayout.BeginHorizontal();
+                    int skinnedFrames = RaytracingScene.SkinnedRefreshFrames;
+                    GUILayout.Label(skinnedFrames > 0 ? $"Skinned refresh: {skinnedFrames} fr" : "Skinned refresh: ~2 s");
+                    if (GUILayout.Button("-", GUILayout.Width(25)))
+                        RaytracingScene.SkinnedRefreshFrames = Math.Max(0, skinnedFrames - 1);
+                    if (GUILayout.Button("+", GUILayout.Width(25)))
+                        RaytracingScene.SkinnedRefreshFrames = skinnedFrames + 1;
+                    GUILayout.EndHorizontal();
+                }
+            }
+        }
+
+        void DrawStatsTab()
+        {
+            GUILayout.Label(statsDetails.Length > 0 ? statsDetails : "No native stats yet");
         }
     }
 }

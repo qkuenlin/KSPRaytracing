@@ -54,7 +54,7 @@ namespace KSPRaytracing
         public struct Stats
         {
             // GPU time per stage, last frame
-            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs;
+            public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs;
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -93,7 +93,7 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterMeshFn(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
                                      int positionFormat, int index32, int submeshCount, [In] int[] submeshes,
-                                     IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat, [In] float[] bounds);
+                                     int vertexData, [In] IntPtr[] attributeBuffers, [In] int[] attributeLayouts, [In] float[] bounds);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterTextureFn(int id, IntPtr texture);
@@ -126,7 +126,8 @@ namespace KSPRaytracing
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void RegisterSkinnedMeshFn(int id, [In] float[] positions, [In] int[] boneIndices, [In] float[] boneWeights, int vertexCount,
-                                            [In] int[] indices, int indexCount);
+                                            [In] int[] indices, int indexCount, [In] int[] submeshIndexCounts, int submeshCount,
+                                            [In] float[] normals, [In] float[] uv0, [In] float[] uv1, [In] float[] colors);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void CreateSkinnedInstanceFn(int id, int meshId, int boneCount);
@@ -140,6 +141,19 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetDebugParamsFn(int view, int enabled, int mode, [In] float[] projection, [In] float[] cameraPos, [In] float[] cameraToWorld,
                                        float lightX, float lightY, float lightZ, float maxDistance, float shadowMaxDistance);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGIViewFn(int view, IntPtr outputTexture, IntPtr environmentTexture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGIParamsFn(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
+        delegate void SetGISpecularFn(int enabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGILightsFn([In] float[] lights, int count);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetInstancesFn([In] NativeScene.Instance[] instances, int count);
@@ -189,6 +203,11 @@ namespace KSPRaytracing
         static SetSkinnedPoseFn setSkinnedPose;
         static SetDebugViewFn setDebugView;
         static SetDebugParamsFn setDebugParams;
+        static SetGIViewFn setGIView;
+        static SetGIParamsFn setGIParams;
+        static SetGIDenoiserFn setGIDenoiser;
+        static SetGISpecularFn setGISpecular;
+        static SetGILightsFn setGILights;
         static readonly float[] debugProjection = new float[4], debugCameraPos = new float[4], debugCameraToWorld = new float[9];
 
         // For CommandBuffer.IssuePluginEvent / IssuePluginEventAndData (run on Unity's render thread)
@@ -272,12 +291,17 @@ namespace KSPRaytracing
             setSkinnedPose = GetExport<SetSkinnedPoseFn>(module, "KSPRT_SetSkinnedPose");
             setDebugView = GetExport<SetDebugViewFn>(module, "KSPRT_SetDebugView");
             setDebugParams = GetExport<SetDebugParamsFn>(module, "KSPRT_SetDebugParams");
+            setGIView = GetExport<SetGIViewFn>(module, "KSPRT_SetGIView");
+            setGIParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetGIParams");
+            setGIDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetGIDenoiser");
+            setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
                      setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null && setSigmaSettings != null &&
-                     registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null &&
+                     registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null && setGIView != null && setGIParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
 
@@ -369,6 +393,7 @@ namespace KSPRaytracing
             if (view < 0 || view >= MaxShadowViews) return;
             SetShadowView(view, null, null, null);
             SetDebugView(view, null);
+            SetGIView(view, null, null);
             shadowViewsUsed[view] = false;
         }
 
@@ -386,6 +411,38 @@ namespace KSPRaytracing
         public static void SetDebugView(int view, RenderTexture output)
         {
             if (Initialized) setDebugView(view, output != null ? output.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        // GI debug view of a shadow view: output (ARGBHalf, the size of the view's input) and environment (lat-long
+        // ARGBHalf), picked up at its next shadow event. Call again when they're recreated.
+        public static void SetGIView(int view, RenderTexture output, RenderTexture environment)
+        {
+            if (Initialized) setGIView(view, output != null ? output.GetNativeTexturePtr() : IntPtr.Zero,
+                                       environment != null ? environment.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        // Per frame: traced at the view's shadow events while enabled. sun: the light's color * intensity.
+        public static void SetGIParams(int view, bool enabled, int mode, Color sun, float maxDistance, float shadowMaxDistance)
+        {
+            if (Initialized) setGIParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
+        }
+
+        // GI denoiser (NRD ReLAX), every view: 0 off, 1 ReLAX diffuse, 2 ReLAX diffuse SH
+        public static void SetGIDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
+        {
+            if (Initialized) setGIDenoiser(mode, maxAccumulatedFrames, prepassBlurRadius);
+        }
+
+        // Specular highlights (sun and lights) at the GI hits
+        public static void SetGISpecular(bool enabled)
+        {
+            if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);
+        }
+
+        // Point and spot lights for the GI hits, 12 floats each (see GILights)
+        public static void SetGILights(float[] lights, int count)
+        {
+            if (Initialized) setGILights(lights, count);
         }
 
         // Per frame: traced at the view's shadow events while enabled
@@ -483,16 +540,18 @@ namespace KSPRaytracing
         }
 
         // Scene (see NativeScene): Unity's GPU buffers of a mesh and its layout, read back by the plugin into a BLAS
-        // uvBuffer: the UV0 stream for alpha testing (IntPtr.Zero without), uvFormat 1 = float2, 2 = half2
+        // vertexData: UVs, normals and colors stored per triangle (alpha testing, RTGI). attributeBuffers: the UV0, normal
+        // and color streams' buffers (IntPtr.Zero without), attributeLayouts: stride, offset and format of each
+        // (NativeScene.Format*)
         public static void RegisterMesh(int id, IntPtr vertexBuffer, IntPtr indexBuffer, int vertexCount, int stride, int positionOffset,
-                                        int positionFormat, bool index32, int[] submeshes, IntPtr uvBuffer, int uvStride, int uvOffset, int uvFormat,
-                                        Bounds bounds)
+                                        int positionFormat, bool index32, int[] submeshes, bool vertexData,
+                                        IntPtr[] attributeBuffers, int[] attributeLayouts, Bounds bounds)
         {
             // bounds: Mesh.bounds, the plugin reads the buffers again until their positions match (Unity uploads modified
             // meshes lazily, a readback before that gets the previous content)
             if (Initialized)
                 registerMesh(id, vertexBuffer, indexBuffer, vertexCount, stride, positionOffset, positionFormat, index32 ? 1 : 0, submeshes.Length / 3, submeshes,
-                             uvBuffer, uvStride, uvOffset, uvFormat,
+                             vertexData ? 1 : 0, attributeBuffers, attributeLayouts,
                              new[] { bounds.center.x, bounds.center.y, bounds.center.z, bounds.extents.x, bounds.extents.y, bounds.extents.z });
         }
 
@@ -555,9 +614,14 @@ namespace KSPRaytracing
             if (Initialized) releaseMesh(id);
         }
 
-        public static void RegisterSkinnedMesh(int id, float[] positions, int[] boneIndices, float[] boneWeights, int vertexCount, int[] indices)
+        // indices: every submesh's back to back (submeshIndexCounts each). Vertex data per vertex, each null when the mesh
+        // has none: normals (xyz), UV0 and UV1 (xy), colors (rgba)
+        public static void RegisterSkinnedMesh(int id, float[] positions, int[] boneIndices, float[] boneWeights, int vertexCount, int[] indices,
+                                               int[] submeshIndexCounts, float[] normals, float[] uv0, float[] uv1, float[] colors)
         {
-            if (Initialized) registerSkinnedMesh(id, positions, boneIndices, boneWeights, vertexCount, indices, indices.Length);
+            if (Initialized)
+                registerSkinnedMesh(id, positions, boneIndices, boneWeights, vertexCount, indices, indices.Length,
+                                    submeshIndexCounts, submeshIndexCounts?.Length ?? 0, normals, uv0, uv1, colors);
         }
 
         public static void CreateSkinnedInstance(int id, int meshId, int boneCount)

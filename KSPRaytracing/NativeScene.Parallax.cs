@@ -339,7 +339,7 @@ namespace KSPRaytracing
                           $"alpha cut: {(materialSet >= 0 ? "yes" : "no")}");
             }
             int registered = 0;
-            MeshEntry entry = GetMeshEntry(mesh, materialSet >= 0, ref registered);
+            MeshEntry entry = GetMeshEntry(mesh, NeedsVertexData(materialSet), ref registered);
             if (entry == null) return null;
             entry.lastUsedTime = Time.unscaledTime;
 
