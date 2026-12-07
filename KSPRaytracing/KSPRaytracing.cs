@@ -203,6 +203,8 @@ namespace KSPRaytracing
                 statsSum.gpuGIShadeMs += stats.gpuGIShadeMs;
                 statsSum.gpuReflectionsTraceMs += stats.gpuReflectionsTraceMs;
                 statsSum.gpuReflectionsShadeMs += stats.gpuReflectionsShadeMs;
+                statsSum.gpuGIScreenMs += stats.gpuGIScreenMs;
+                statsSum.gpuReflectionsScreenMs += stats.gpuReflectionsScreenMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -232,10 +234,11 @@ namespace KSPRaytracing
 
         // The split pipeline's two passes under the rays (RaytracedShadows.SplitIndirect), when they ran. The RTGI's and
         // reflections' traces run side by side (so do their lighting passes): each one's time can include some of the other's
-        static void AddSplitRows(List<StatRow> rows, float trace, float shade, double pixels)
+        static void AddSplitRows(List<StatRow> rows, float screen, float trace, float shade, double pixels)
         {
             if (trace <= 0f && shade <= 0f) return;
-            rows.Add(Stat("trace", Ms(trace), pixels > 0 ? $"{trace * 1e6 / pixels:F2} ns per pixel" : "", 2));
+            if (screen > 0f) rows.Add(Stat("screen trace", Ms(screen), pixels > 0 ? $"{screen * 1e6 / pixels:F2} ns per pixel" : "", 2));
+            rows.Add(Stat(screen > 0f ? "ray tracing (queued rays)" : "ray tracing", Ms(trace), pixels > 0 ? $"{trace * 1e6 / pixels:F2} ns per pixel" : "", 2));
             rows.Add(Stat("lighting", Ms(shade), pixels > 0 ? $"{shade * 1e6 / pixels:F2} ns per pixel" : "", 2));
         }
 
@@ -247,10 +250,10 @@ namespace KSPRaytracing
             float n = frames;
             var s = statsSum;
             bool gi = statsGIFrames > 0;
-            float giRays = (s.gpuGIMs + s.gpuGITraceMs + s.gpuGIShadeMs) / n, giDenoise = s.gpuGIDenoiseMs / n, giUpsample = s.gpuGIUpsampleMs / n;
+            float giRays = (s.gpuGIMs + s.gpuGIScreenMs + s.gpuGITraceMs + s.gpuGIShadeMs) / n, giDenoise = s.gpuGIDenoiseMs / n, giUpsample = s.gpuGIUpsampleMs / n;
             float giTotal = giRays + giDenoise + giUpsample;
             double giPixels = gi ? statsGIPixels / (double)statsGIFrames : 0.0;
-            float reflRays = (s.gpuReflectionsMs + s.gpuReflectionsTraceMs + s.gpuReflectionsShadeMs) / n, reflDenoise = s.gpuReflectionsDenoiseMs / n, reflUpsample = s.gpuReflectionsUpsampleMs / n;
+            float reflRays = (s.gpuReflectionsMs + s.gpuReflectionsScreenMs + s.gpuReflectionsTraceMs + s.gpuReflectionsShadeMs) / n, reflDenoise = s.gpuReflectionsDenoiseMs / n, reflUpsample = s.gpuReflectionsUpsampleMs / n;
             float reflTotal = reflRays + reflDenoise + reflUpsample;
             double reflPixels = gi ? statsReflectionPixels / (double)statsGIFrames : 0.0;
 
@@ -262,7 +265,7 @@ namespace KSPRaytracing
             {
                 rows.Add(Stat("RTGI", Ms(giTotal)));
                 rows.Add(Stat("rays", Ms(giRays), giPixels > 0 ? $"{giRays * 1e6 / giPixels:F2} ns per pixel" : "", 1));
-                AddSplitRows(rows, s.gpuGITraceMs / n, s.gpuGIShadeMs / n, giPixels);
+                AddSplitRows(rows, s.gpuGIScreenMs / n, s.gpuGITraceMs / n, s.gpuGIShadeMs / n, giPixels);
                 rows.Add(Stat("denoiser", Ms(giDenoise), RaytracedShadows.GIDenoiser.ToString(), 1));
                 if (giUpsample > 0f) rows.Add(Stat("upsample", Ms(giUpsample), "", 1));
             }
@@ -274,7 +277,7 @@ namespace KSPRaytracing
             {
                 rows.Add(Stat("RT reflections", Ms(reflTotal)));
                 rows.Add(Stat("rays", Ms(reflRays), reflPixels > 0 ? $"{reflRays * 1e6 / reflPixels:F2} ns per pixel" : "", 1));
-                AddSplitRows(rows, s.gpuReflectionsTraceMs / n, s.gpuReflectionsShadeMs / n, reflPixels);
+                AddSplitRows(rows, s.gpuReflectionsScreenMs / n, s.gpuReflectionsTraceMs / n, s.gpuReflectionsShadeMs / n, reflPixels);
                 rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracedShadows.ReflectionsDenoiser.ToString(), 1));
                 if (reflUpsample > 0f) rows.Add(Stat("upsample", Ms(reflUpsample), "", 1));
             }
@@ -714,6 +717,18 @@ namespace KSPRaytracing
             GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
             RaytracedShadows.GISpecular = Toggle("Specular highlights at hits", RaytracedShadows.GISpecular);
             RaytracedShadows.SplitIndirect = Toggle("Split trace and lighting passes (RTGI and reflections)", RaytracedShadows.SplitIndirect);
+            if (RaytracedShadows.SplitIndirect)
+            {
+                RaytracedShadows.ScreenTrace = Toggle("Screen space trace before the ray tracing", RaytracedShadows.ScreenTrace);
+                if (RaytracedShadows.ScreenTrace)
+                {
+                    RaytracedShadows.ScreenTraceSteps = (int)Stepper("Screen trace steps", RaytracedShadows.ScreenTraceSteps, 4f, 4f, 64f, "{0:F0}");
+                    RaytracedShadows.ScreenTraceMaxDistance = Stepper("Screen trace reach", RaytracedShadows.ScreenTraceMaxDistance, 10f, 10f, 1000f, "{0:F0} m");
+                    RaytracedShadows.ScreenTraceThickness = Stepper("Screen trace thickness", RaytracedShadows.ScreenTraceThickness, 0.005f, 0.005f, 0.2f, "{0:P1} of the depth");
+                    RaytracedShadows.ScreenTraceEmission = Toggle("Screen hits' emission (short ray)", RaytracedShadows.ScreenTraceEmission);
+                    GUILayout.Label("Debug: GI or reflections view \"ScreenTrace\": green screen hit, orange ray traced after it, red ray traced alone, blue missed");
+                }
+            }
             RaytracedShadows.GIResolution = Cycle("RTGI resolution (traced, denoised)", RaytracedShadows.GIResolution);
 
             Section("Denoiser");

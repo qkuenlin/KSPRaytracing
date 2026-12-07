@@ -86,7 +86,8 @@ namespace KSPRaytracing
         public static float GIExposure = 1f;
 
         // Keep in sync with IndirectRays.hlsl Mode*
-        public enum GIDebugMode { Result, Hits, HitAlbedo, HitSun, HitEmission, Environment, Normal, Smoothness, HitAmbient, Roughness }
+        // ScreenTrace: what each ray hit with the split passes (screen hit, ray traced after the screen trace, ray traced alone, missed)
+        public enum GIDebugMode { Result, Hits, HitAlbedo, HitSun, HitEmission, Environment, Normal, Smoothness, HitAmbient, Roughness, ScreenTrace }
         public static GIDebugMode GIMode = GIDebugMode.Result;
 
         // What the rays that miss see: the sky captured from scaled space (SkyCapture, Unity's ambient where there is no
@@ -135,6 +136,15 @@ namespace KSPRaytracing
         // RTGI and reflections as two dispatches, the trace then the lighting of its hits (for the screen space trace),
         // or the single pass (to compare). The GI debug views always use the single pass.
         public static bool SplitIndirect = true;
+        // Screen space trace before the ray tracing (with SplitIndirect, deferred cameras): a ray's hit found in the depth
+        // buffer takes the G-buffer's surface (the emission from a short ray at it, ScreenTraceEmission) and skips the
+        // ray tracing; anything uncertain (behind something, off screen, sky) is ray traced from the last point known to
+        // be in front of the depth buffer
+        public static bool ScreenTrace = true;
+        public static int ScreenTraceSteps = 24;
+        public static float ScreenTraceMaxDistance = 100f; // meters along the ray
+        public static float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
+        public static bool ScreenTraceEmission = true;
 
         // Blur of the GI environment: the cubemap level with about this many pixels per face (smaller: blurrier, less
         // noise from a high contrast sky with one ray per pixel)
@@ -298,6 +308,9 @@ namespace KSPRaytracing
         RenderTexture reflectionEnvironment;
         RenderTexture inputTexture, shadowMask, debugTexture;
         RenderTexture guideTexture; // denoiser guides (native mode): world normals
+        RenderTexture albedoTexture, specularTexture; // the G-buffer's GBuffer0 and GBuffer1 for the screen trace (native mode)
+        RenderTexture nativeAlbedo; // given to the native plugin (null: none)
+        bool nativeAlbedoSet;
 
         // RT glass reflections: the glass G-buffer (RT world positions, w = 1; normals facing the camera, w = 1; its own
         // depth), the mirrored radiance, the textures the native view was given, the visible glass of the frame
@@ -501,11 +514,17 @@ namespace KSPRaytracing
                 Utils.ReleaseRenderTexture(ref inputTexture);
                 Utils.ReleaseRenderTexture(ref shadowMask);
                 Utils.ReleaseRenderTexture(ref guideTexture);
+                Utils.ReleaseRenderTexture(ref albedoTexture);
+                Utils.ReleaseRenderTexture(ref specularTexture);
 
                 inputTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBFloat, false);
                 shadowMask = Utils.CreateRenderTexture(width, height, RenderTextureFormat.R8, true);
                 if (NativeMode)
+                {
                     guideTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBHalf, false);
+                    albedoTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGB32, false);
+                    specularTexture = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGB32, false);
+                }
             }
         }
 
@@ -608,6 +627,8 @@ namespace KSPRaytracing
             {
                 nativeGeneration = NativePlugin.DeviceGeneration;
                 nativeInput = nativeMask = nativeDebug = nativeGI = nativeReflection = nativeGlassOutput = nativeGlassEnvironment = null;
+                nativeAlbedo = null;
+                nativeAlbedoSet = false;
             }
 
             // Shared between cameras (near + far camera when KSP doesn't merge them): updated and built once per frame
@@ -663,6 +684,13 @@ namespace KSPRaytracing
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
+            // The screen trace's hits: the G-buffer's albedo and specular as they are
+            bool screenMaterial = NativeMode && deferred && ScreenTrace && SplitIndirect && albedoTexture != null && specularTexture != null;
+            if (screenMaterial)
+            {
+                shadowCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer0, albedoTexture);
+                shadowCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer1, specularTexture);
+            }
             shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, 0f);
             if (internalSpace && MaskBehindIVA && NativeMode && inputsMaterial.passCount > 2)
             {
@@ -689,6 +717,13 @@ namespace KSPRaytracing
                     NativePlugin.SetShadowView(nativeView, inputTexture, shadowMask, inputsMaterial.passCount > 1 ? guideTexture : null);
                     nativeInput = inputTexture;
                     nativeMask = shadowMask;
+                }
+                RenderTexture wantedAlbedo = screenMaterial ? albedoTexture : null;
+                if (!nativeAlbedoSet || nativeAlbedo != wantedAlbedo)
+                {
+                    NativePlugin.SetScreenMaterial(nativeView, wantedAlbedo, screenMaterial ? specularTexture : null);
+                    nativeAlbedo = wantedAlbedo;
+                    nativeAlbedoSet = true;
                 }
 
                 Vector3 cameraPosition = spaceToWorld.MultiplyPoint3x4(targetCamera.transform.position);
@@ -816,6 +851,7 @@ namespace KSPRaytracing
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
             NativePlugin.SetSplitIndirect(SplitIndirect);
+            NativePlugin.SetScreenTrace(ScreenTrace, ScreenTraceSteps, ScreenTraceMaxDistance, ScreenTraceThickness, ScreenTraceEmission);
             NativePlugin.SetGIScale(scale, reflectionScale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             GILights.Update(SpaceToWorld.MultiplyPoint3x4(targetCamera.transform.position), light);
@@ -1305,6 +1341,8 @@ namespace KSPRaytracing
             Utils.ReleaseRenderTexture(ref inputTexture);
             Utils.ReleaseRenderTexture(ref shadowMask);
             Utils.ReleaseRenderTexture(ref guideTexture);
+            Utils.ReleaseRenderTexture(ref albedoTexture);
+            Utils.ReleaseRenderTexture(ref specularTexture);
             Utils.ReleaseRenderTexture(ref debugTexture);
             Utils.ReleaseRenderTexture(ref giTexture);
             Utils.ReleaseRenderTexture(ref reflectionTexture);

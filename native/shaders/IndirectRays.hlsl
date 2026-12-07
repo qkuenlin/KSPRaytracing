@@ -21,14 +21,16 @@
 // GIResolve.hlsl writes Output afterwards. Output's w tells it which pixels were traced: 1, 2 on the water (SPECULAR),
 // 0 on sky.
 // Split (PASS_TRACE then PASS_SHADE, with DIFFUSE or SPECULAR): the same rays and lighting in two dispatches, the
-// trace pass's hits through the hit record (HitA to HitC), for the screen space trace to come.
+// trace pass's hits through the hit record (HitA to HitC). With the screen trace (ssFlags): PASS_SCREEN marches each
+// ray in the depth buffer first and queues the ones it can't settle, PASS_ARGS makes the trace pass's indirect
+// dispatch, PASS_TRACE ray traces the queued rays only.
 // Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
 // (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
 
 #if defined(DIFFUSE) + defined(SPECULAR) + defined(MIRROR) != 1
 #error IndirectRays.hlsl: define one of DIFFUSE, SPECULAR or MIRROR
 #endif
-#if (defined(PASS_TRACE) || defined(PASS_SHADE)) && (defined(MIRROR) || defined(DEBUG))
+#if (defined(PASS_SCREEN) || defined(PASS_ARGS) || defined(PASS_TRACE) || defined(PASS_SHADE)) && (defined(MIRROR) || defined(DEBUG))
 #error IndirectRays.hlsl: the split passes are for DIFFUSE and SPECULAR, without DEBUG
 #endif
 #ifndef DEBUG
@@ -52,9 +54,22 @@ Texture2D<float4> Environment : register(t7);   // lat-long, u = atan2(x, z), v 
 RWTexture2D<float4> Output : register(u0);
 RWTexture2D<float4> RelaxIn0 : register(u1);    // IN_DIFF/SPEC_RADIANCE_HITDIST, or IN_DIFF/SPEC_SH0 (FlagSh): ReLAX or ReBLUR
 RWTexture2D<float4> RelaxIn1 : register(u2);    // IN_DIFF/SPEC_SH1 (FlagSh)
+#ifdef PASS_SCREEN
+// The screen trace's hits take their surface from the G-buffer: its albedo (GBuffer0) and specular (GBuffer1, rgb)
+Texture2D<float4> ScreenAlbedo : register(t9);
+Texture2D<float4> ScreenSpecular : register(t10);
+#endif
 RWTexture2D<float4> HitA : register(u3);        // the split pipeline's hit record (PASS_TRACE, PASS_SHADE)
 RWTexture2D<uint4> HitB : register(u4);
 RWTexture2D<uint4> HitC : register(u5);
+#if defined(PASS_SCREEN) || defined(PASS_ARGS) || defined(PASS_TRACE)
+// The rays the screen trace gave up on (PASS_SCREEN appends, PASS_TRACE traces them): x = the pixel (x | y << 16),
+// y = the distance to start from (asuint); their count; the trace pass's indirect dispatch arguments (PASS_ARGS)
+RWStructuredBuffer<uint2> Queue : register(u6);
+RWStructuredBuffer<uint> Counter : register(u7);
+RWStructuredBuffer<uint> Args : register(u8);
+static const uint QueueGroupsX = 1024; // the trace pass's groups per row (dispatch dimensions are limited to 65535)
+#endif
 
 struct Constants
 {
@@ -74,12 +89,23 @@ struct Constants
     float padding2;
     float4 ocean;       // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
     float4 oceanColor;  // rgb: the water's albedo
+    row_major float4x4 viewProj; // the camera's projection * world to camera (Unity's GL convention): the screen trace
+    float ssMaxDistance; // the screen trace's reach along the ray (meters)
+    uint ssSteps;        // its samples along the ray
+    float ssThickness;   // a hit: at most this fraction of the depth behind the depth buffer
+    uint ssFlags;        // Ss*: PASS_TRACE's screen space trace (0: off)
 };
 
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
 static const uint FlagSh = 2;      // ReLAX SH inputs (with FlagDenoise; diffuse or specular, the same packing)
 static const uint FlagSpecular = 4; // specular highlights at the hits (HitBrdf)
 static const uint FlagReblur = 16; // ReBLUR's packing instead of ReLAX's (with FlagDenoise)
+
+static const uint SsEnabled = 1;   // ssFlags: screen space trace before the ray tracing (PASS_TRACE)
+static const uint SsEmission = 2;  // its hits' emission from a short ray at the hit (the G-buffer has none)
+
+// The split passes' diagnostic (RaytracedShadows.GIDebugMode.ScreenTrace, any permutation): what each pixel's ray hit
+static const uint ModeScreenTrace = 10;
 
 // ReBLUR's hit distance normalization: keep in sync with Denoiser.h's ReblurHitDist* (ReblurSettings::hitDistanceParameters)
 static const float3 ReblurHitDistParams = float3(3.0, 0.1, 20.0);
@@ -309,16 +335,21 @@ float2 UnpackHalves(uint v)
     return float2(f16tof32(v & 0xFFFF), f16tof32(v >> 16));
 }
 
-#if defined(PASS_TRACE) || defined(PASS_SHADE)
+#if defined(PASS_SCREEN) || defined(PASS_TRACE) || defined(PASS_SHADE)
 // The pixel's own state (s_roughness, s_water) goes with the record: the shade pass doesn't redo the water test
-void StoreHit(uint2 pixel, float3 direction, float t, Surface s)
+// source: HitSource*, for ModeScreenTrace
+static const uint HitSourceRay = 0;      // ray traced, no screen trace
+static const uint HitSourceScreen = 1;   // the screen trace's hit
+static const uint HitSourceFallback = 2; // ray traced after the screen trace gave up
+
+void StoreHit(uint2 pixel, float3 direction, float t, Surface s, uint source)
 {
     HitA[pixel] = float4(direction, t);
     float pixelInfo = s_roughness + (s_water ? 2.0 : 0.0);
     HitB[pixel] = uint4(PackHalves(s.normal.x, s.normal.y), PackHalves(s.normal.z, s.smoothness),
                         PackHalves(s.albedo.r, s.albedo.g), PackHalves(s.albedo.b, pixelInfo));
     HitC[pixel] = uint4(PackHalves(s.specular.r, s.specular.g), PackHalves(s.specular.b, s.emissive.r),
-                        PackHalves(s.emissive.g, s.emissive.b), 0);
+                        PackHalves(s.emissive.g, s.emissive.b), source);
 }
 
 Surface LoadHit(uint2 pixel)
@@ -343,7 +374,17 @@ Surface LoadHit(uint2 pixel)
 }
 #endif
 
-#ifdef PASS_SHADE
+#ifdef PASS_ARGS
+// The trace pass's indirect dispatch: 64 queued rays per group, QueueGroupsX groups per row
+[numthreads(1, 1, 1)]
+void main()
+{
+    uint groups = (Counter[0] + 63) / 64;
+    Args[0] = min(groups, QueueGroupsX);
+    Args[1] = (groups + QueueGroupsX - 1) / QueueGroupsX;
+    Args[2] = 1;
+}
+#elif defined(PASS_SHADE)
 // Lights the trace pass's hits (and the environment of its misses), writes the result as the fused pass does
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -361,6 +402,18 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 direction = a.xyz;
     float3 radiance;
     float hitDist;
+    if (g_Constants.mode == ModeScreenTrace)
+    {
+        // Screen hit: green, ray traced after the screen trace: orange, ray traced alone: red, missed: blue (darker
+        // after the screen trace)
+        uint source = HitC[id.xy].w;
+        float3 color = a.w < 0.0 ? (source == HitSourceFallback ? float3(0.0, 0.0, 0.5) : float3(0.0, 0.3, 1.0))
+                     : source == HitSourceScreen ? float3(0.1, 1.0, 0.1) : source == HitSourceFallback ? float3(1.0, 0.5, 0.0) : float3(1.0, 0.0, 0.0);
+        s_water = false;
+        s_roughness = 1.0;
+        Write(id.xy, color, max(a.w, 0.0), direction, true);
+        return;
+    }
     if (a.w < 0.0)
     {
         // The pixel's state without a surface: the record's B still holds it
@@ -380,21 +433,183 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 #else
 
+#ifdef PASS_SCREEN
+// The screen trace's results
+static const uint ScreenHit = 1;      // hitPixel, hitT: a surface in the depth buffer
+static const uint ScreenFallback = 2; // nothing found for sure: ray trace from tStart on
+
+// The ray's distance at a fraction u of its screen segment (perspective correct: 1 / w is linear on screen)
+float ScreenT(float u, float length, float w0, float w1)
+{
+    return length * (u / w1) / ((1.0 - u) / w0 + u / w1);
+}
+
+// Marches the ray in the depth buffer (Input, w = the linear view depth, 0 on sky and the masked pixels), conservative:
+// the first time it is behind the depth buffer it's a hit if within the thickness (the depth there plus thickness),
+// otherwise (behind something: unknown beyond), on sky, off screen or out of steps it gives up, the ray tracing
+// starting from the last point known to be in front of the depth buffer, less a margin. Denser samples near the origin
+// (squared), a binary search for the crossing.
+uint ScreenTrace(float3 origin, float3 direction, float3 originNormal, float jitter, out uint2 hitPixel, out float hitT, out float tStart)
+{
+    hitPixel = 0;
+    hitT = 0.0;
+    tStart = 0.0;
+
+    float2 size;
+    Input.GetDimensions(size.x, size.y);
+    float4 c0 = mul(g_Constants.viewProj, float4(origin, 1.0));
+    float4 cd = mul(g_Constants.viewProj, float4(direction, 0.0));
+    if (c0.w <= 1e-3)
+        return ScreenFallback;
+
+    // Along the ray up to the reach, staying in front of the camera
+    float length = g_Constants.ssMaxDistance;
+    const float nearW = max(c0.w * 0.05, 0.05);
+    if (cd.w < 0.0)
+        length = min(length, (c0.w - nearW) / -cd.w);
+    if (length <= 0.0)
+        return ScreenFallback;
+    float4 c1 = c0 + cd * length;
+    float w0 = c0.w, w1 = c1.w;
+    float2 s0 = (c0.xy / w0 * 0.5 + 0.5) * size;
+    float2 s1 = (c1.xy / w1 * 0.5 + 0.5) * size;
+    float2 ds = s1 - s0;
+
+    // The screen segment clipped to the screen (pixel centers)
+    float uMax = 1.0;
+    if (ds.x > 1e-6) uMax = min(uMax, (size.x - 0.5 - s0.x) / ds.x); else if (ds.x < -1e-6) uMax = min(uMax, (0.5 - s0.x) / ds.x);
+    if (ds.y > 1e-6) uMax = min(uMax, (size.y - 0.5 - s0.y) / ds.y); else if (ds.y < -1e-6) uMax = min(uMax, (0.5 - s0.y) / ds.y);
+    uMax = saturate(uMax);
+    const float screenLength = sqrt(dot(ds, ds));
+    if (screenLength * uMax < 1.5)
+        return ScreenFallback; // the ray stays in its own pixel
+
+    const uint steps = clamp(min(g_Constants.ssSteps, (uint)ceil(screenLength * uMax)), 1u, 128u);
+    float safeU = 0.0;
+    for (uint i = 0; i < steps; i++)
+    {
+        float f = (i + jitter) / steps;
+        float u = uMax * f * f;
+        if (screenLength * u < 1.0)
+            continue; // its own pixel
+        float t = ScreenT(u, length, w0, w1);
+        float sceneDepth = Input[uint2(s0 + ds * u)].w;
+        if (sceneDepth <= 0.0)
+            break; // sky or masked: unknown
+        if (w0 + cd.w * t <= sceneDepth)
+        {
+            safeU = u; // in front
+            continue;
+        }
+
+        // Behind: the crossing between the last point in front and here
+        float lo = safeU, hi = u;
+        [unroll]
+        for (uint k = 0; k < 5; k++)
+        {
+            float mid = 0.5 * (lo + hi);
+            float midDepth = Input[uint2(s0 + ds * mid)].w;
+            if (midDepth > 0.0 && w0 + cd.w * ScreenT(mid, length, w0, w1) <= midDepth)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        safeU = lo;
+        uint2 pixel = uint2(s0 + ds * hi);
+        float4 surface = Input[pixel];
+        float behind = w0 + cd.w * ScreenT(hi, length, w0, w1) - surface.w;
+        float d = dot(surface.xyz - origin, direction);
+        float3 hitNormal = Guide[pixel].xyz;
+        // A hit: within the thickness, ahead along the ray, facing it, above the origin's own surface (not the origin's
+        // plane seen at a grazing angle)
+        if (surface.w > 0.0 && behind <= max(0.03, surface.w * g_Constants.ssThickness) && d > 0.0 &&
+            dot(hitNormal, direction) < 0.0 && dot(surface.xyz - origin, originNormal) > 0.005 + 0.01 * d)
+        {
+            hitPixel = pixel;
+            hitT = d;
+            return ScreenHit;
+        }
+        break;
+    }
+
+    // From the last point in front, less a margin
+    float safeT = safeU > 0.0 ? ScreenT(safeU, length, w0, w1) : 0.0;
+    tStart = max(0.0, safeT * 0.95 - 0.05);
+    return ScreenFallback;
+}
+
+// A screen hit's surface: the G-buffer's, the emission from a short ray at the hit (SsEmission; the G-buffer has none)
+Surface ScreenSurface(uint2 pixel, float3 origin, float3 direction, float t, float coneAngle)
+{
+    float4 guide = Guide[pixel];
+    Surface s;
+    s.hasData = false;
+    s.uv = 0.0;
+    s.uv1 = 0.0;
+    s.normal = normalize(guide.xyz);
+    s.smoothness = saturate(guide.w - 1.0);
+    s.albedo = ScreenAlbedo[pixel].rgb;
+    s.alpha = 1.0;
+    s.specular = ScreenSpecular[pixel].rgb;
+    s.emissive = 0.0;
+    if (g_Constants.ssFlags & SsEmission)
+    {
+        float margin = max(0.05, t * (g_Constants.ssThickness + 0.01));
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = direction;
+        ray.TMin = max(0.0, t - margin);
+        ray.TMax = t + margin;
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+        query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
+        PROCEED_WITH_ALPHA_TEST(query)
+        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            float hitT = query.CommittedRayT();
+            Surface hit = GetSurface(query.CommittedInstanceIndex(), query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
+                                     query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
+                                     (float3x3)query.CommittedWorldToObject3x4(), direction,
+                                     query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * hitT,
+                                     hitT * coneAngle);
+            s.emissive = hit.emissive;
+        }
+    }
+    return s;
+}
+#endif
+
 [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
     s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
+
+    // The pixel: the dispatch's, or with the screen trace on, the trace pass's queued ray (and where it starts)
+    uint2 pixel = id.xy;
+#ifdef PASS_TRACE
+    const bool queued = (g_Constants.ssFlags & SsEnabled) != 0;
+    float tStart = 0.0;
+    if (queued)
+    {
+        uint index = (group.y * QueueGroupsX + group.x) * 64 + groupIndex;
+        if (index >= Counter[0])
+            return;
+        uint2 entry = Queue[index];
+        pixel = uint2(entry.x & 0xFFFF, entry.x >> 16);
+        tStart = asfloat(entry.y);
+    }
+    else
+#endif
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
-    uint2 source = TraceSource(id.xy);
+    uint2 source = TraceSource(pixel);
     float4 input = Input[source];
     float4 guide = Guide[source];
     if (input.w <= 0.0 || guide.w <= 0.0 || dot(guide.xyz, guide.xyz) < 1e-6)
     {
-        Write(id.xy, 0.0, 0.0, float3(0.0, 0.0, 1.0), false);
-#ifdef PASS_TRACE
-        HitA[id.xy] = float4(0.0, 0.0, 1.0, HitNone);
+        Write(pixel, 0.0, 0.0, float3(0.0, 0.0, 1.0), false);
+#if defined(PASS_SCREEN) || defined(PASS_TRACE)
+        HitA[pixel] = float4(0.0, 0.0, 1.0, HitNone);
 #endif
         return;
     }
@@ -405,45 +620,98 @@ void main(uint3 id : SV_DispatchThreadID)
     const uint mode = g_Constants.mode;
     if (mode == ModeNormal)
     {
-        Write(id.xy, normal * 0.5 + 0.5, g_Constants.maxDistance, normal, true);
+        Write(pixel, normal * 0.5 + 0.5, g_Constants.maxDistance, normal, true);
         return;
     }
     if (mode == ModeSmoothness || mode == ModeRoughness)
     {
         float smoothness = Smoothness(input.xyz, guide);
-        Write(id.xy, (mode == ModeRoughness ? 1.0 - smoothness : smoothness).xxx, g_Constants.maxDistance, normal, true);
+        Write(pixel, (mode == ModeRoughness ? 1.0 - smoothness : smoothness).xxx, g_Constants.maxDistance, normal, true);
         return;
     }
 #endif
 
-    float2 u = PixelNoise(id.xy);
-
-#if defined(SPECULAR)
-    // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
-    float perceptualRoughness = 1.0 - Smoothness(input.xyz, guide);
-    s_roughness = perceptualRoughness;
-    float alpha = max(perceptualRoughness * perceptualRoughness, 0.002);
-    float3 direction = SampleGGXReflection(normalize(g_Constants.cameraPos - input.xyz), normal, alpha, u);
-    float coneAngle = clamp(alpha, 0.002, 0.035);
-    float3 origin = input.xyz;
-#elif defined(MIRROR)
-    // The exact mirror direction (the normal faces the camera), from just off the glass (it isn't in the scene)
-    s_roughness = 0.0;
-    float3 toGlass = input.xyz - g_Constants.cameraPos;
-    float3 direction = reflect(normalize(toGlass), normal);
-    float coneAngle = 0.002;
-    float3 origin = input.xyz + normal * max(length(toGlass) * 1e-4, 0.001);
+    float2 u = PixelNoise(pixel);
+    float3 direction, origin;
+    float coneAngle;
+#ifdef PASS_TRACE
+    if (queued)
+    {
+        // The screen pass's ray and pixel state (HitA, HitB w)
+        direction = HitA[pixel].xyz;
+        float info = UnpackHalves(HitB[pixel].w).y;
+        s_water = info >= 1.5;
+        s_roughness = info - (s_water ? 2.0 : 0.0);
+        origin = input.xyz;
+#ifdef SPECULAR
+        coneAngle = clamp(max(s_roughness * s_roughness, 0.002), 0.002, 0.035);
 #else
-    float3 direction = SampleCosine(normal, u);
-    float coneAngle = 0.035; // the texture level of a wide ray: diffuse bounces don't need detail (about a 2 degree cone)
-    float3 origin = input.xyz;
+        coneAngle = 0.035;
 #endif
+    }
+    else
+#endif
+    {
+#if defined(SPECULAR)
+        // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
+        float perceptualRoughness = 1.0 - Smoothness(input.xyz, guide);
+        s_roughness = perceptualRoughness;
+        float alpha = max(perceptualRoughness * perceptualRoughness, 0.002);
+        direction = SampleGGXReflection(normalize(g_Constants.cameraPos - input.xyz), normal, alpha, u);
+        coneAngle = clamp(alpha, 0.002, 0.035);
+        origin = input.xyz;
+#elif defined(MIRROR)
+        // The exact mirror direction (the normal faces the camera), from just off the glass (it isn't in the scene)
+        s_roughness = 0.0;
+        float3 toGlass = input.xyz - g_Constants.cameraPos;
+        direction = reflect(normalize(toGlass), normal);
+        coneAngle = 0.002;
+        origin = input.xyz + normal * max(length(toGlass) * 1e-4, 0.001);
+#else
+        direction = SampleCosine(normal, u);
+        coneAngle = 0.035; // the texture level of a wide ray: diffuse bounces don't need detail (about a 2 degree cone)
+        origin = input.xyz;
+#endif
+    }
 
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.0;
     ray.TMax = g_Constants.maxDistance;
+
+#ifdef PASS_SCREEN
+    // The screen trace: its hit is lit as a ray traced one; otherwise the ray goes to the trace pass's queue, starting
+    // where the screen trace gave up (the ocean isn't in the depth buffer: tested along the whole ray either way)
+    {
+        uint2 hitPixel;
+        float screenT, rayStart;
+        float oceanBefore;
+        uint screen = ScreenTrace(origin, direction, normal, frac(u.x * 7.31 + u.y), hitPixel, screenT, rayStart);
+        if (screen == ScreenHit && !OceanHit(g_Constants.ocean, origin, direction, screenT, oceanBefore))
+        {
+            StoreHit(pixel, direction, screenT, ScreenSurface(hitPixel, origin, direction, screenT, coneAngle), HitSourceScreen);
+            return;
+        }
+        if (screen == ScreenHit)
+            rayStart = 0.0;
+
+        // The ray and the pixel's state for the trace pass, then the queue (one atomic per wave)
+        HitA[pixel] = float4(direction, HitMiss);
+        HitB[pixel] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
+        uint count = WaveActiveCountBits(true);
+        uint base = 0;
+        if (WaveIsFirstLane())
+            InterlockedAdd(Counter[0], count, base);
+        base = WaveReadLaneFirst(base);
+        Queue[base + WavePrefixCountBits(true)] = uint2(pixel.x | (pixel.y << 16), asuint(rayStart));
+        return;
+    }
+#endif
+#ifdef PASS_TRACE
+    ray.TMin = tStart;
+    const uint hitSource = queued ? HitSourceFallback : HitSourceRay;
+#endif
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
@@ -458,8 +726,9 @@ void main(uint3 id : SV_DispatchThreadID)
     if (!sceneHit && !oceanHit)
     {
         // No surface: B keeps the pixel's state for the shade pass
-        HitA[id.xy] = float4(direction, HitMiss);
-        HitB[id.xy] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
+        HitA[pixel] = float4(direction, HitMiss);
+        HitB[pixel] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
+        HitC[pixel] = uint4(0, 0, 0, hitSource);
         return;
     }
 #endif
@@ -492,13 +761,13 @@ void main(uint3 id : SV_DispatchThreadID)
                                  query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
                                  t * coneAngle);
 #ifdef PASS_TRACE
-        StoreHit(id.xy, direction, t, surface);
+        StoreHit(pixel, direction, t, surface, hitSource);
         return;
 #else
         radiance = ShadeHit(surface, ray.Origin, direction, t, u);
 #endif
     }
 
-    Write(id.xy, radiance, hitDist, direction, true);
+    Write(pixel, radiance, hitDist, direction, true);
 }
 #endif

@@ -51,6 +51,9 @@
 #include "IndirectShadeDiffuse.h"       // g_IndirectShadeDiffuseCS (DIFFUSE, PASS_SHADE)
 #include "IndirectTraceSpecular.h"      // g_IndirectTraceSpecularCS (SPECULAR, PASS_TRACE)
 #include "IndirectShadeSpecular.h"      // g_IndirectShadeSpecularCS (SPECULAR, PASS_SHADE)
+#include "IndirectScreenDiffuse.h"      // g_IndirectScreenDiffuseCS (DIFFUSE, PASS_SCREEN: the screen space trace)
+#include "IndirectScreenSpecular.h"     // g_IndirectScreenSpecularCS (SPECULAR, PASS_SCREEN)
+#include "IndirectArgs.h"               // g_IndirectArgsCS (PASS_ARGS: the trace pass's indirect dispatch)
 #include "Skinning.h"   // g_SkinningCS
 #include "Guides.h"     // g_GuidesCS
 #include "SigmaResolve.h" // g_SigmaResolveCS
@@ -283,6 +286,11 @@ namespace
         float padding2;
         float ocean[4];      // Ocean.hlsli: the body's center (world), the sea level radius (0: no ocean), set at the event
         float oceanColor[4];
+        float viewProj[16];  // the camera's, row major (the screen trace)
+        float ssMaxDistance; // the screen trace (KSPRT_SetScreenTrace), PASS_TRACE only
+        uint32_t ssSteps;
+        float ssThickness;
+        uint32_t ssFlags;    // IndirectRays.hlsl Ss*, 0: off
     };
 
     // GIResolve.hlsl
@@ -330,7 +338,11 @@ namespace
         nvrhi::TextureHandle validation; // NRD's overlay (RGBA8, the trace resolution), made when first shown
         // The split pipeline's hit record (IndirectRays.hlsl HitA to HitC, the trace resolution), made while it's on
         nvrhi::TextureHandle hitA, hitB, hitC;
+        // The screen trace's queue of rays to ray trace (uint2 per traced pixel), its count, the trace pass's indirect
+        // dispatch arguments: made with the hit record
+        nvrhi::BufferHandle queue, counter, args;
         nvrhi::BindingSetHandle splitBindings; // bindings plus the hit record (g_giSplitLayout), made with bindings
+        uint32_t boundMaterialVersion = 0;      // the screen material's (ScreenMaterialView::version) in splitBindings
         nvrhi::BindingSetHandle validationBindings;
         uint32_t relaxFrame = 0;
         int relaxMode = 0;         // of the history, 0: none
@@ -429,16 +441,47 @@ namespace
     // IndirectRays.hlsl's permutations (GIVariant): DIFFUSE (the RTGI) or SPECULAR (the reflections), with or without
     // DEBUG (the GI debug views), MIRROR (the glass), and the split pipeline's trace and shade passes; one layout for all
     enum GIVariant { GIDiffuse = 0, GIDiffuseDebug = 1, GISpecular = 2, GISpecularDebug = 3, GIMirror = 4,
-                     GITraceDiffuse = 5, GIShadeDiffuse = 6, GITraceSpecular = 7, GIShadeSpecular = 8, GIVariants = 9 };
+                     GITraceDiffuse = 5, GIShadeDiffuse = 6, GITraceSpecular = 7, GIShadeSpecular = 8,
+                     GIScreenDiffuse = 9, GIScreenSpecular = 10, GIArgs = 11, GIVariants = 12 };
     GIVariant GIVariantOf(bool reflection, bool debug) { return static_cast<GIVariant>((reflection ? 2 : 0) + (debug ? 1 : 0)); }
     GIVariant GITraceVariant(bool reflection) { return reflection ? GITraceSpecular : GITraceDiffuse; }
     GIVariant GIShadeVariant(bool reflection) { return reflection ? GIShadeSpecular : GIShadeDiffuse; }
+    GIVariant GIScreenVariant(bool reflection) { return reflection ? GIScreenSpecular : GIScreenDiffuse; }
     // The RTGI and reflections as two dispatches (trace, then shade the hits) instead of one (KSPRT_SetSplitIndirect).
     // The GI debug views stay on the single pass.
     std::atomic<bool> g_splitIndirect { true };
-    // The split passes' layout: g_giLayout's plus the hit record (u3 to u5)
+    // The split passes' layout: g_giLayout's plus the hit record (u3 to u5) and the screen material (t9, t10)
     nvrhi::BindingLayoutHandle g_giSplitLayout;
+
+    // Screen space trace before the ray tracing in the split trace pass (KSPRT_SetScreenTrace)
+    struct ScreenTraceSettings
+    {
+        bool enabled = true;
+        bool emission = true; // a short ray at the hits for their emission
+        uint32_t steps = 24;
+        float maxDistance = 100.0f;
+        float thickness = 0.02f;
+    };
+    ScreenTraceSettings g_screenTrace;
+    std::mutex g_screenTraceMutex;
+
+    // The G-buffer's albedo (GBuffer0) and specular (GBuffer1) of a shadow view, for the screen trace's hits
+    // (KSPRT_SetScreenMaterial): none (a forward camera) turns the screen trace off for the view
+    struct ScreenMaterialView
+    {
+        SharedTexture albedo, specular;
+        uint32_t version = 1; // changes with the textures (rebinds)
+    };
+    struct ScreenMaterialRequest
+    {
+        ID3D11Texture2D* albedo = nullptr; // referenced until adopted
+        ID3D11Texture2D* specular = nullptr;
+        bool pending = false;
+    };
+    ScreenMaterialView g_screenMaterials[MaxShadowViews];
+    ScreenMaterialRequest g_screenMaterialRequests[MaxShadowViews];
     bool IsSplitVariant(int variant) { return variant >= GITraceDiffuse; }
+    constexpr uint32_t GIModeScreenTrace = 10; // IndirectRays.hlsl ModeScreenTrace: the split passes' diagnostic
     nvrhi::ShaderHandle g_giShader[GIVariants];
     nvrhi::BindingLayoutHandle g_giLayout;
     nvrhi::ComputePipelineHandle g_giPipeline[GIVariants];
@@ -1072,6 +1115,7 @@ namespace
 
     enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuReflections, GpuReflectionsDenoise, GpuReflectionsUpsample, GpuGlass,
                       GpuGITrace, GpuGIShade, GpuReflectionsTrace, GpuReflectionsShade, // split passes (GpuGI, GpuReflections: the single pass)
+                      GpuGIScreen, GpuReflectionsScreen, // the screen trace (with its indirect arguments) before the split trace
                       GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
@@ -1259,6 +1303,11 @@ namespace
             g_glassViews[i] = GlassView();
             g_glassRequests[i].Release();
             g_glassRequests[i] = GlassViewRequest();
+
+            g_screenMaterials[i] = ScreenMaterialView();
+            if (g_screenMaterialRequests[i].albedo) g_screenMaterialRequests[i].albedo->Release();
+            if (g_screenMaterialRequests[i].specular) g_screenMaterialRequests[i].specular->Release();
+            g_screenMaterialRequests[i] = ScreenMaterialRequest();
         }
     }
 
@@ -1498,6 +1547,9 @@ namespace
         g_giShader[GIShadeDiffuse] = LoadShader("IndirectShadeDiffuse", g_IndirectShadeDiffuseCS, sizeof(g_IndirectShadeDiffuseCS));
         g_giShader[GITraceSpecular] = LoadShader("IndirectTraceSpecular", g_IndirectTraceSpecularCS, sizeof(g_IndirectTraceSpecularCS));
         g_giShader[GIShadeSpecular] = LoadShader("IndirectShadeSpecular", g_IndirectShadeSpecularCS, sizeof(g_IndirectShadeSpecularCS));
+        g_giShader[GIScreenDiffuse] = LoadShader("IndirectScreenDiffuse", g_IndirectScreenDiffuseCS, sizeof(g_IndirectScreenDiffuseCS));
+        g_giShader[GIScreenSpecular] = LoadShader("IndirectScreenSpecular", g_IndirectScreenSpecularCS, sizeof(g_IndirectScreenSpecularCS));
+        g_giShader[GIArgs] = LoadShader("IndirectArgs", g_IndirectArgsCS, sizeof(g_IndirectArgsCS));
         g_giLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
@@ -1532,6 +1584,11 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(4))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(5))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(9))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(10))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(6))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(7))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(8))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIConstants))));
         for (int variant = 0; variant < GIVariants; variant++)
         {
@@ -4096,6 +4153,47 @@ namespace
         return true;
     }
 
+    // Render thread: picks up new screen material textures of a shadow view, returns whether it has them
+    bool UpdateScreenMaterial(int index)
+    {
+        ScreenMaterialRequest adopted;
+        {
+            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            ScreenMaterialRequest& request = g_screenMaterialRequests[index];
+            if (request.pending)
+            {
+                adopted = request;
+                request = ScreenMaterialRequest();
+            }
+        }
+
+        ScreenMaterialView& view = g_screenMaterials[index];
+        if (adopted.pending)
+        {
+            if (view.albedo)
+                g_device->waitForIdle(); // the previous shared textures may still be in use
+            const uint32_t version = view.version + 1;
+            view = ScreenMaterialView();
+            view.version = version;
+
+            const std::string name = "Screen material " + std::to_string(index);
+            if (adopted.albedo && adopted.specular &&
+                CreateSharedTexture(adopted.albedo, false, name + " albedo", view.albedo) &&
+                CreateSharedTexture(adopted.specular, false, name + " specular", view.specular))
+            {
+                Log(name + ": shared " + std::to_string(view.albedo.width) + "x" + std::to_string(view.albedo.height) + " albedo and specular created");
+            }
+            else
+            {
+                view.albedo = SharedTexture();
+                view.specular = SharedTexture();
+            }
+            if (adopted.albedo) adopted.albedo->Release(); // references taken in KSPRT_SetScreenMaterial
+            if (adopted.specular) adopted.specular->Release();
+        }
+        return view.albedo && view.specular;
+    }
+
     // Render thread: picks up new textures and the parameters of a glass view, returns false when it isn't traced this
     // frame
     bool UpdateGlassView(int index, GIConstants& constants)
@@ -4234,6 +4332,7 @@ namespace
             view.validation = nullptr;
             view.validationBindings = nullptr;
             view.hitA = view.hitB = view.hitC = nullptr;
+            view.queue = view.counter = view.args = nullptr;
             view.relaxMode = 0;
             view.relaxFailed = false;
             view.scale = 0;
@@ -4290,10 +4389,21 @@ namespace
             view.hitA = target(nvrhi::Format::RGBA32_FLOAT, "hit A");
             view.hitB = target(nvrhi::Format::RGBA32_UINT, "hit B");
             view.hitC = target(nvrhi::Format::RGBA32_UINT, "hit C");
-            if (!view.hitA || !view.hitB || !view.hitC)
+            auto buffer = [&](uint64_t size, uint32_t stride, bool indirect, const char* label)
+            {
+                return g_device->createBuffer(nvrhi::BufferDesc()
+                    .setByteSize(size).setStructStride(stride).setCanHaveUAVs(true).setIsDrawIndirectArgs(indirect)
+                    .setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                    .setDebugName(name + " " + label));
+            };
+            view.queue = buffer(uint64_t(view.traceWidth) * view.traceHeight * 8, 8, false, "ray queue");
+            view.counter = buffer(4, 4, false, "ray count");
+            view.args = buffer(12, 4, true, "trace arguments");
+            if (!view.hitA || !view.hitB || !view.hitC || !view.queue || !view.counter || !view.args)
             {
                 Log(name + ": hit record textures failed, single pass instead");
                 view.hitA = view.hitB = view.hitC = nullptr;
+                view.queue = view.counter = view.args = nullptr;
             }
             view.splitBindings = nullptr;
         }
@@ -4301,6 +4411,7 @@ namespace
         {
             g_device->waitForIdle(); // may still be in use
             view.hitA = view.hitB = view.hitC = nullptr;
+            view.queue = view.counter = view.args = nullptr;
             view.splitBindings = nullptr;
         }
 
@@ -4542,10 +4653,26 @@ namespace
         std::vector<TextureData> readyTextures;
         UpdateSceneReadbacks(ready, readyTextures);
 
+        // The screen trace: the split passes with the view's G-buffer material, the same size as the input
+        ScreenTraceSettings screenTrace;
+        {
+            std::lock_guard<std::mutex> lock(g_screenTraceMutex);
+            screenTrace = g_screenTrace;
+        }
+        ScreenMaterialView& screenMaterial = g_screenMaterials[index];
+        const bool screenTraced = UpdateScreenMaterial(index) && screenTrace.enabled && g_splitIndirect.load() &&
+                                  screenMaterial.albedo.width == view.input.width && screenMaterial.albedo.height == view.input.height &&
+                                  ((giOf[0] && giViewOf[0]->hitA) || (giOf[1] && giViewOf[1]->hitA));
+
         KSPD3D12_CopyToShared(view.input.shared.get());
         if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
         for (int kind = 0; kind < 2; kind++)
             if (giOf[kind]) KSPD3D12_CopyToShared(giViewOf[kind]->environment.shared.get());
+        if (screenTraced)
+        {
+            KSPD3D12_CopyToShared(screenMaterial.albedo.shared.get());
+            KSPD3D12_CopyToShared(screenMaterial.specular.shared.get());
+        }
         KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
@@ -4619,7 +4746,8 @@ namespace
         for (int kind = 0; kind < 2; kind++)
         {
         GIView& giView = *giViewOf[kind];
-        if (giOf[kind] && (!giView.bindings || giView.boundVersion != g_bindingsVersion || (giView.hitA && !giView.splitBindings)))
+        if (giOf[kind] && (!giView.bindings || giView.boundVersion != g_bindingsVersion || (giView.hitA && !giView.splitBindings) ||
+                           (giView.hitA && giView.boundMaterialVersion != screenMaterial.version)))
         {
             auto desc = nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
@@ -4640,10 +4768,18 @@ namespace
             giView.splitBindings = nullptr;
             if (giView.hitA)
             {
+                // The screen material, or the input in its place (not read: the screen trace is off without it)
+                const bool material = screenMaterial.albedo && screenMaterial.specular;
                 desc.addItem(nvrhi::BindingSetItem::Texture_UAV(3, giView.hitA))
                     .addItem(nvrhi::BindingSetItem::Texture_UAV(4, giView.hitB))
-                    .addItem(nvrhi::BindingSetItem::Texture_UAV(5, giView.hitC));
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(5, giView.hitC))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(9, material ? screenMaterial.albedo.texture.Get() : view.input.texture.Get()))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(10, material ? screenMaterial.specular.texture.Get() : view.input.texture.Get()))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(6, giView.queue))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(7, giView.counter))
+                    .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(8, giView.args));
                 giView.splitBindings = g_device->createBindingSet(desc, g_giSplitLayout);
+                giView.boundMaterialVersion = screenMaterial.version;
             }
             giView.boundVersion = g_bindingsVersion;
         }
@@ -4778,20 +4914,21 @@ namespace
             memcpy(giConstants.oceanColor, camera.oceanColor, sizeof(giConstants.oceanColor));
             giConstants.rayMask = camera.rayMask;
             memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
-
-            // Split (the trace pass fills the hit record, the shade pass lights it): both kinds' traces first, one barrier,
-            // then both shade passes (below), so the two traces overlap and so do the two shade passes
-            splitOf[kind] = giView.splitBindings && giConstants.mode == 0 && g_giPipeline[GITraceVariant(kind == 1)] && g_giPipeline[GIShadeVariant(kind == 1)];
-            if (splitOf[kind])
+            memcpy(giConstants.viewProj, camera.viewProj, sizeof(giConstants.viewProj));
+            if (screenTraced)
             {
-                const GpuSection trace = kind == 1 ? GpuReflectionsTrace : GpuGITrace;
-                BeginSection(trace);
-                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GITraceVariant(kind == 1)]).addBindingSet(giView.splitBindings).addBindingSet(g_textureTable));
-                g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
-                g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
-                EndSection(trace);
+                giConstants.ssFlags = 1u | (screenTrace.emission ? 2u : 0u); // SsEnabled, SsEmission
+                giConstants.ssSteps = screenTrace.steps;
+                giConstants.ssMaxDistance = screenTrace.maxDistance;
+                giConstants.ssThickness = screenTrace.thickness;
             }
-            else
+
+            // Split (the trace pass fills the hit record, the shade pass lights it): dispatched below, both kinds' passes
+            // side by side between the barriers
+            splitOf[kind] = giView.splitBindings && (giConstants.mode == 0 || giConstants.mode == GIModeScreenTrace) && g_giPipeline[GITraceVariant(kind == 1)] && g_giPipeline[GIShadeVariant(kind == 1)];
+            if (splitOf[kind] && !(screenTraced && g_giPipeline[GIScreenVariant(kind == 1)] && g_giPipeline[GIArgs]))
+                giConstants.ssFlags = 0; // no screen trace: the trace pass takes every pixel
+            if (!splitOf[kind])
             {
                 const GpuSection section = kind == 1 ? GpuReflections : GpuGI;
                 BeginSection(section);
@@ -4803,6 +4940,70 @@ namespace
         }
         if (splitOf[0] || splitOf[1])
         {
+            auto computeState = [&](int kind, GIVariant variant)
+            {
+                return nvrhi::ComputeState().setPipeline(g_giPipeline[variant]).addBindingSet(giViewOf[kind]->splitBindings).addBindingSet(g_textureTable);
+            };
+            bool screenOf[2] = {};
+            for (int kind = 0; kind < 2; kind++)
+                screenOf[kind] = splitOf[kind] && (giConstantsOf[kind].ssFlags & 1u);
+
+            if (screenOf[0] || screenOf[1])
+            {
+                // The screen trace: the queues emptied, each ray marched in the depth buffer, the ones it can't settle
+                // queued, the trace pass's dispatch from their count
+                for (int kind = 0; kind < 2; kind++)
+                    if (screenOf[kind]) g_commandList->clearBufferUInt(giViewOf[kind]->counter, 0);
+                GlobalUavBarrier();
+                for (int kind = 0; kind < 2; kind++)
+                {
+                    if (!screenOf[kind]) continue;
+                    const GIConstants& giConstants = giConstantsOf[kind];
+                    const GpuSection screen = kind == 1 ? GpuReflectionsScreen : GpuGIScreen;
+                    BeginSection(screen);
+                    g_commandList->setComputeState(computeState(kind, GIScreenVariant(kind == 1)));
+                    g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+                    g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                    EndSection(screen);
+                }
+                GlobalUavBarrier();
+                for (int kind = 0; kind < 2; kind++)
+                {
+                    if (!screenOf[kind]) continue;
+                    g_commandList->setComputeState(computeState(kind, GIArgs));
+                    g_commandList->setPushConstants(&giConstantsOf[kind], sizeof(GIConstants));
+                    g_commandList->dispatch(1, 1, 1);
+                }
+                GlobalUavBarrier();
+                for (int kind = 0; kind < 2; kind++)
+                    if (screenOf[kind]) g_commandList->setBufferState(giViewOf[kind]->args, nvrhi::ResourceStates::IndirectArgument);
+                g_commandList->commitBarriers();
+            }
+
+            // The rays: the queued ones (indirect) after the screen trace, every pixel without it
+            for (int kind = 0; kind < 2; kind++)
+            {
+                if (!splitOf[kind]) continue;
+                const GIConstants& giConstants = giConstantsOf[kind];
+                const GpuSection trace = kind == 1 ? GpuReflectionsTrace : GpuGITrace;
+                BeginSection(trace);
+                if (screenOf[kind])
+                {
+                    g_commandList->setComputeState(computeState(kind, GITraceVariant(kind == 1)).setIndirectParams(giViewOf[kind]->args));
+                    g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+                    g_commandList->dispatchIndirect(0);
+                }
+                else
+                {
+                    g_commandList->setComputeState(computeState(kind, GITraceVariant(kind == 1)));
+                    g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+                    g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                }
+                EndSection(trace);
+            }
+            for (int kind = 0; kind < 2; kind++)
+                if (screenOf[kind]) g_commandList->setBufferState(giViewOf[kind]->args, nvrhi::ResourceStates::UnorderedAccess);
+
             GlobalUavBarrier();
             for (int kind = 0; kind < 2; kind++)
             {
@@ -5067,6 +5268,9 @@ namespace
             { "IndirectShadeDiffuse", g_IndirectShadeDiffuseCS, sizeof(g_IndirectShadeDiffuseCS), std::addressof(g_giShader[GIShadeDiffuse]), std::addressof(g_giPipeline[GIShadeDiffuse]), g_giSplitLayout, true },
             { "IndirectTraceSpecular", g_IndirectTraceSpecularCS, sizeof(g_IndirectTraceSpecularCS), std::addressof(g_giShader[GITraceSpecular]), std::addressof(g_giPipeline[GITraceSpecular]), g_giSplitLayout, true },
             { "IndirectShadeSpecular", g_IndirectShadeSpecularCS, sizeof(g_IndirectShadeSpecularCS), std::addressof(g_giShader[GIShadeSpecular]), std::addressof(g_giPipeline[GIShadeSpecular]), g_giSplitLayout, true },
+            { "IndirectScreenDiffuse", g_IndirectScreenDiffuseCS, sizeof(g_IndirectScreenDiffuseCS), std::addressof(g_giShader[GIScreenDiffuse]), std::addressof(g_giPipeline[GIScreenDiffuse]), g_giSplitLayout, true },
+            { "IndirectScreenSpecular", g_IndirectScreenSpecularCS, sizeof(g_IndirectScreenSpecularCS), std::addressof(g_giShader[GIScreenSpecular]), std::addressof(g_giPipeline[GIScreenSpecular]), g_giSplitLayout, true },
+            { "IndirectArgs", g_IndirectArgsCS, sizeof(g_IndirectArgsCS), std::addressof(g_giShader[GIArgs]), std::addressof(g_giPipeline[GIArgs]), g_giSplitLayout, true },
             { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
             { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
             { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
@@ -5575,6 +5779,37 @@ KSPRT_EXPORT void KSPRT_SetGIScale(int gi, int reflections)
 KSPRT_EXPORT void KSPRT_SetSplitIndirect(int enabled)
 {
     g_splitIndirect.store(enabled != 0);
+}
+
+// Screen space trace before the ray tracing (the split trace pass): on, its samples, its reach in meters, the hits'
+// thickness (fraction of the depth), the hits' emission from a short ray
+KSPRT_EXPORT void KSPRT_SetScreenTrace(int enabled, int steps, float maxDistance, float thickness, int emission)
+{
+    std::lock_guard<std::mutex> lock(g_screenTraceMutex);
+    g_screenTrace.enabled = enabled != 0;
+    g_screenTrace.steps = static_cast<uint32_t>(std::clamp(steps, 1, 128));
+    g_screenTrace.maxDistance = std::max(maxDistance, 0.1f);
+    g_screenTrace.thickness = std::max(thickness, 0.0f);
+    g_screenTrace.emission = emission != 0;
+}
+
+// The G-buffer's albedo (GBuffer0) and specular (GBuffer1) copies of a shadow view (ARGB32, its input's size), null:
+// none (the screen trace is off for the view)
+KSPRT_EXPORT void KSPRT_SetScreenMaterial(int view, void* albedoTexture, void* specularTexture)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    auto* albedo = static_cast<ID3D11Texture2D*>(albedoTexture);
+    auto* specular = static_cast<ID3D11Texture2D*>(specularTexture);
+    if (albedo) albedo->AddRef();
+    if (specular) specular->AddRef();
+
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    ScreenMaterialRequest& request = g_screenMaterialRequests[view];
+    if (request.albedo) request.albedo->Release();
+    if (request.specular) request.specular->Release();
+    request.albedo = albedo;
+    request.specular = specular;
+    request.pending = true;
 }
 
 // Specular highlights (sun and lights) at the GI rays' hits, on by default
