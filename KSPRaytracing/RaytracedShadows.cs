@@ -132,6 +132,9 @@ namespace KSPRaytracing
         public enum NrdValidationMode { Off, RTGI, Reflections }
         public static NrdValidationMode NrdValidation = NrdValidationMode.Off;
         public static bool GISpecular = true; // specular highlights at the GI hits
+        // RTGI and reflections as two dispatches, the trace then the lighting of its hits (for the screen space trace),
+        // or the single pass (to compare). The GI debug views always use the single pass.
+        public static bool SplitIndirect = true;
 
         // Blur of the GI environment: the cubemap level with about this many pixels per face (smaller: blurrier, less
         // noise from a high contrast sky with one ray per pixel)
@@ -812,6 +815,7 @@ namespace KSPRaytracing
             NativePlugin.SetNrdValidation((int)NrdValidation);
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
+            NativePlugin.SetSplitIndirect(SplitIndirect);
             NativePlugin.SetGIScale(scale, reflectionScale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             GILights.Update(SpaceToWorld.MultiplyPoint3x4(targetCamera.transform.position), light);

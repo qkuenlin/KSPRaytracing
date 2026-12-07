@@ -22,6 +22,7 @@
 #include <nvrhi/d3d12.h>
 
 #include <algorithm>
+#include <tuple>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -46,6 +47,10 @@
 #include "IndirectRaysSpecular.h"       // g_IndirectRaysSpecularCS (SPECULAR)
 #include "IndirectRaysSpecularDebug.h"  // g_IndirectRaysSpecularDebugCS (SPECULAR, DEBUG)
 #include "IndirectRaysMirror.h"         // g_IndirectRaysMirrorCS (MIRROR: the glass)
+#include "IndirectTraceDiffuse.h"       // g_IndirectTraceDiffuseCS (DIFFUSE, PASS_TRACE: the split pipeline)
+#include "IndirectShadeDiffuse.h"       // g_IndirectShadeDiffuseCS (DIFFUSE, PASS_SHADE)
+#include "IndirectTraceSpecular.h"      // g_IndirectTraceSpecularCS (SPECULAR, PASS_TRACE)
+#include "IndirectShadeSpecular.h"      // g_IndirectShadeSpecularCS (SPECULAR, PASS_SHADE)
 #include "Skinning.h"   // g_SkinningCS
 #include "Guides.h"     // g_GuidesCS
 #include "SigmaResolve.h" // g_SigmaResolveCS
@@ -323,6 +328,9 @@ namespace
         nvrhi::TextureHandle relaxIn0, relaxIn1, relaxOut0, relaxOut1;
         nvrhi::BindingSetHandle resolveBindings;
         nvrhi::TextureHandle validation; // NRD's overlay (RGBA8, the trace resolution), made when first shown
+        // The split pipeline's hit record (IndirectRays.hlsl HitA to HitC, the trace resolution), made while it's on
+        nvrhi::TextureHandle hitA, hitB, hitC;
+        nvrhi::BindingSetHandle splitBindings; // bindings plus the hit record (g_giSplitLayout), made with bindings
         nvrhi::BindingSetHandle validationBindings;
         uint32_t relaxFrame = 0;
         int relaxMode = 0;         // of the history, 0: none
@@ -419,9 +427,18 @@ namespace
     nvrhi::BindingLayoutHandle g_debugLayout;
     nvrhi::ComputePipelineHandle g_debugPipeline;
     // IndirectRays.hlsl's permutations (GIVariant): DIFFUSE (the RTGI) or SPECULAR (the reflections), with or without
-    // DEBUG (the GI debug views), and MIRROR (the glass); one layout for all
-    enum GIVariant { GIDiffuse = 0, GIDiffuseDebug = 1, GISpecular = 2, GISpecularDebug = 3, GIMirror = 4, GIVariants = 5 };
+    // DEBUG (the GI debug views), MIRROR (the glass), and the split pipeline's trace and shade passes; one layout for all
+    enum GIVariant { GIDiffuse = 0, GIDiffuseDebug = 1, GISpecular = 2, GISpecularDebug = 3, GIMirror = 4,
+                     GITraceDiffuse = 5, GIShadeDiffuse = 6, GITraceSpecular = 7, GIShadeSpecular = 8, GIVariants = 9 };
     GIVariant GIVariantOf(bool reflection, bool debug) { return static_cast<GIVariant>((reflection ? 2 : 0) + (debug ? 1 : 0)); }
+    GIVariant GITraceVariant(bool reflection) { return reflection ? GITraceSpecular : GITraceDiffuse; }
+    GIVariant GIShadeVariant(bool reflection) { return reflection ? GIShadeSpecular : GIShadeDiffuse; }
+    // The RTGI and reflections as two dispatches (trace, then shade the hits) instead of one (KSPRT_SetSplitIndirect).
+    // The GI debug views stay on the single pass.
+    std::atomic<bool> g_splitIndirect { true };
+    // The split passes' layout: g_giLayout's plus the hit record (u3 to u5)
+    nvrhi::BindingLayoutHandle g_giSplitLayout;
+    bool IsSplitVariant(int variant) { return variant >= GITraceDiffuse; }
     nvrhi::ShaderHandle g_giShader[GIVariants];
     nvrhi::BindingLayoutHandle g_giLayout;
     nvrhi::ComputePipelineHandle g_giPipeline[GIVariants];
@@ -1053,7 +1070,9 @@ namespace
     // Stats for the debug window: GPU time per stage from timer queries (read back a few frames later), per frame
     // counters, scene sizes and memory. Published once per frame (KSPRT_SetTime marks frames), read with KSPRT_GetStats.
 
-    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuReflections, GpuReflectionsDenoise, GpuReflectionsUpsample, GpuGlass, GpuSectionCount };
+    enum GpuSection { GpuTotal, GpuMeshBuilds, GpuSkinning, GpuTlas, GpuShadows, GpuDebug, GpuDenoise, GpuGI, GpuGIDenoise, GpuGIUpsample, GpuReflections, GpuReflectionsDenoise, GpuReflectionsUpsample, GpuGlass,
+                      GpuGITrace, GpuGIShade, GpuReflectionsTrace, GpuReflectionsShade, // split passes (GpuGI, GpuReflections: the single pass)
+                      GpuSectionCount };
 
     // Keep in sync with NativePlugin.Stats (C#)
     struct NativeStats
@@ -1257,6 +1276,7 @@ namespace
         g_debugPipeline = nullptr;
         for (auto& pipeline : g_giPipeline) pipeline = nullptr;
         g_giLayout = nullptr;
+        g_giSplitLayout = nullptr;
         for (auto& shader : g_giShader) shader = nullptr;
         for (auto& pipeline : g_giResolvePipeline) pipeline = nullptr;
         g_giDownsamplePipeline = nullptr;
@@ -1474,6 +1494,10 @@ namespace
         g_giShader[GISpecular] = LoadShader("IndirectRaysSpecular", g_IndirectRaysSpecularCS, sizeof(g_IndirectRaysSpecularCS));
         g_giShader[GISpecularDebug] = LoadShader("IndirectRaysSpecularDebug", g_IndirectRaysSpecularDebugCS, sizeof(g_IndirectRaysSpecularDebugCS));
         g_giShader[GIMirror] = LoadShader("IndirectRaysMirror", g_IndirectRaysMirrorCS, sizeof(g_IndirectRaysMirrorCS));
+        g_giShader[GITraceDiffuse] = LoadShader("IndirectTraceDiffuse", g_IndirectTraceDiffuseCS, sizeof(g_IndirectTraceDiffuseCS));
+        g_giShader[GIShadeDiffuse] = LoadShader("IndirectShadeDiffuse", g_IndirectShadeDiffuseCS, sizeof(g_IndirectShadeDiffuseCS));
+        g_giShader[GITraceSpecular] = LoadShader("IndirectTraceSpecular", g_IndirectTraceSpecularCS, sizeof(g_IndirectTraceSpecularCS));
+        g_giShader[GIShadeSpecular] = LoadShader("IndirectShadeSpecular", g_IndirectShadeSpecularCS, sizeof(g_IndirectShadeSpecularCS));
         g_giLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
             .setVisibility(nvrhi::ShaderType::Compute)
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
@@ -1490,12 +1514,31 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIConstants))));
+        g_giSplitLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
+            .setVisibility(nvrhi::ShaderType::Compute)
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+            .addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(1))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
+            .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(5))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(7))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8))
+            .addItem(nvrhi::BindingLayoutItem::Sampler(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(1))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(2))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(3))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(4))
+            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(5))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(GIConstants))));
         for (int variant = 0; variant < GIVariants; variant++)
         {
-            if (!g_giShader[variant] || !g_giLayout) return false;
+            if (!g_giShader[variant] || !g_giLayout || !g_giSplitLayout) return false;
             g_giPipeline[variant] = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
                 .setComputeShader(g_giShader[variant])
-                .addBindingLayout(g_giLayout)
+                .addBindingLayout(IsSplitVariant(variant) ? g_giSplitLayout : g_giLayout)
                 .addBindingLayout(g_bindlessLayout));
             if (!g_giPipeline[variant]) return false;
         }
@@ -4187,8 +4230,10 @@ namespace
             view.relaxIn0 = view.relaxIn1 = view.relaxOut0 = view.relaxOut1 = nullptr;
             view.low = view.lowViewZ = view.lowNormalRoughness = view.lowMotion = nullptr;
             view.bindings = view.resolveBindings = view.downsampleBindings = view.upsampleBindings = nullptr;
+            view.splitBindings = nullptr;
             view.validation = nullptr;
             view.validationBindings = nullptr;
+            view.hitA = view.hitB = view.hitC = nullptr;
             view.relaxMode = 0;
             view.relaxFailed = false;
             view.scale = 0;
@@ -4228,6 +4273,35 @@ namespace
             view.traceHeight = height;
             Log(name + ": traced at " + std::to_string(width) + "x" + std::to_string(height) + " (1/" + std::to_string(scale) +
                 " of " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " per axis)");
+        }
+
+        // The split pipeline's hit record, while it's on (rebound when it comes or goes)
+        const bool split = g_splitIndirect.load();
+        if (split && !view.hitA)
+        {
+            const std::string name = GIViewName(index);
+            auto target = [&](nvrhi::Format format, const char* label)
+            {
+                return g_device->createTexture(nvrhi::TextureDesc()
+                    .setWidth(view.traceWidth).setHeight(view.traceHeight).setFormat(format)
+                    .setIsUAV(true).setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                    .setDebugName(name + " " + label));
+            };
+            view.hitA = target(nvrhi::Format::RGBA32_FLOAT, "hit A");
+            view.hitB = target(nvrhi::Format::RGBA32_UINT, "hit B");
+            view.hitC = target(nvrhi::Format::RGBA32_UINT, "hit C");
+            if (!view.hitA || !view.hitB || !view.hitC)
+            {
+                Log(name + ": hit record textures failed, single pass instead");
+                view.hitA = view.hitB = view.hitC = nullptr;
+            }
+            view.splitBindings = nullptr;
+        }
+        else if (!split && view.hitA)
+        {
+            g_device->waitForIdle(); // may still be in use
+            view.hitA = view.hitB = view.hitC = nullptr;
+            view.splitBindings = nullptr;
         }
 
         constants.width = view.traceWidth;
@@ -4545,9 +4619,9 @@ namespace
         for (int kind = 0; kind < 2; kind++)
         {
         GIView& giView = *giViewOf[kind];
-        if (giOf[kind] && (!giView.bindings || giView.boundVersion != g_bindingsVersion))
+        if (giOf[kind] && (!giView.bindings || giView.boundVersion != g_bindingsVersion || (giView.hitA && !giView.splitBindings)))
         {
-            giView.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+            auto desc = nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(0, view.input.texture))
                 .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
@@ -4561,8 +4635,16 @@ namespace
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, giView.scale > 1 ? giView.low.Get() : giView.output.texture.Get()))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(1, giView.relaxIn0))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(2, giView.relaxIn1))
-                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIConstants))),
-                g_giLayout);
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(GIConstants)));
+            giView.bindings = g_device->createBindingSet(desc, g_giLayout);
+            giView.splitBindings = nullptr;
+            if (giView.hitA)
+            {
+                desc.addItem(nvrhi::BindingSetItem::Texture_UAV(3, giView.hitA))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(4, giView.hitB))
+                    .addItem(nvrhi::BindingSetItem::Texture_UAV(5, giView.hitC));
+                giView.splitBindings = g_device->createBindingSet(desc, g_giSplitLayout);
+            }
             giView.boundVersion = g_bindingsVersion;
         }
         giOf[kind] = giOf[kind] && giView.bindings;
@@ -4680,6 +4762,7 @@ namespace
         // (KSPRT_SetReflectionDenoiser stores the specular modes already)
         const GIDenoiserSettings* denoiserOf[2] = { &giDenoiser, &reflectionDenoiser };
         bool giDenoiseOf[2] = {};
+        bool splitOf[2] = {};
         for (int kind = 0; kind < 2; kind++)
         {
             if (!giOf[kind]) continue;
@@ -4696,12 +4779,42 @@ namespace
             giConstants.rayMask = camera.rayMask;
             memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
 
-            const GpuSection section = kind == 1 ? GpuReflections : GpuGI;
-            BeginSection(section);
-            g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIVariantOf(kind == 1, giConstants.mode != 0)]).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
-            g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
-            g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
-            EndSection(section);
+            // Split (the trace pass fills the hit record, the shade pass lights it): both kinds' traces first, one barrier,
+            // then both shade passes (below), so the two traces overlap and so do the two shade passes
+            splitOf[kind] = giView.splitBindings && giConstants.mode == 0 && g_giPipeline[GITraceVariant(kind == 1)] && g_giPipeline[GIShadeVariant(kind == 1)];
+            if (splitOf[kind])
+            {
+                const GpuSection trace = kind == 1 ? GpuReflectionsTrace : GpuGITrace;
+                BeginSection(trace);
+                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GITraceVariant(kind == 1)]).addBindingSet(giView.splitBindings).addBindingSet(g_textureTable));
+                g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+                g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                EndSection(trace);
+            }
+            else
+            {
+                const GpuSection section = kind == 1 ? GpuReflections : GpuGI;
+                BeginSection(section);
+                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIVariantOf(kind == 1, giConstants.mode != 0)]).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
+                g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+                g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                EndSection(section);
+            }
+        }
+        if (splitOf[0] || splitOf[1])
+        {
+            GlobalUavBarrier();
+            for (int kind = 0; kind < 2; kind++)
+            {
+                if (!splitOf[kind]) continue;
+                const GIConstants& giConstants = giConstantsOf[kind];
+                const GpuSection shade = kind == 1 ? GpuReflectionsShade : GpuGIShade;
+                BeginSection(shade);
+                g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIShadeVariant(kind == 1)]).addBindingSet(giViewOf[kind]->splitBindings).addBindingSet(g_textureTable));
+                g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
+                g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                EndSection(shade);
+            }
         }
 
         if (denoise && !guidesDebug)
@@ -4950,6 +5063,10 @@ namespace
             { "IndirectRaysSpecular", g_IndirectRaysSpecularCS, sizeof(g_IndirectRaysSpecularCS), std::addressof(g_giShader[GISpecular]), std::addressof(g_giPipeline[GISpecular]), g_giLayout, true },
             { "IndirectRaysSpecularDebug", g_IndirectRaysSpecularDebugCS, sizeof(g_IndirectRaysSpecularDebugCS), std::addressof(g_giShader[GISpecularDebug]), std::addressof(g_giPipeline[GISpecularDebug]), g_giLayout, true },
             { "IndirectRaysMirror", g_IndirectRaysMirrorCS, sizeof(g_IndirectRaysMirrorCS), std::addressof(g_giShader[GIMirror]), std::addressof(g_giPipeline[GIMirror]), g_giLayout, true },
+            { "IndirectTraceDiffuse", g_IndirectTraceDiffuseCS, sizeof(g_IndirectTraceDiffuseCS), std::addressof(g_giShader[GITraceDiffuse]), std::addressof(g_giPipeline[GITraceDiffuse]), g_giSplitLayout, true },
+            { "IndirectShadeDiffuse", g_IndirectShadeDiffuseCS, sizeof(g_IndirectShadeDiffuseCS), std::addressof(g_giShader[GIShadeDiffuse]), std::addressof(g_giPipeline[GIShadeDiffuse]), g_giSplitLayout, true },
+            { "IndirectTraceSpecular", g_IndirectTraceSpecularCS, sizeof(g_IndirectTraceSpecularCS), std::addressof(g_giShader[GITraceSpecular]), std::addressof(g_giPipeline[GITraceSpecular]), g_giSplitLayout, true },
+            { "IndirectShadeSpecular", g_IndirectShadeSpecularCS, sizeof(g_IndirectShadeSpecularCS), std::addressof(g_giShader[GIShadeSpecular]), std::addressof(g_giPipeline[GIShadeSpecular]), g_giSplitLayout, true },
             { "Skinning", g_SkinningCS, sizeof(g_SkinningCS), std::addressof(g_skinningShader), std::addressof(g_skinningPipeline), g_skinningLayout, false },
             { "Guides", g_GuidesCS, sizeof(g_GuidesCS), std::addressof(g_guidesShader), std::addressof(g_guidesPipeline), g_guidesLayout, true },
             { "SigmaResolve", g_SigmaResolveCS, sizeof(g_SigmaResolveCS), std::addressof(g_resolveShader), std::addressof(g_resolvePipeline), g_resolveLayout, false },
@@ -5452,6 +5569,12 @@ KSPRT_EXPORT void KSPRT_SetGIScale(int gi, int reflections)
 {
     g_giScale.store(std::clamp(gi, 1, MaxGIScale));
     g_reflectionScale.store(std::clamp(reflections, 1, MaxGIScale));
+}
+
+// The RTGI and reflections as two dispatches (trace, then shade the hits) or the single pass, to compare (on by default)
+KSPRT_EXPORT void KSPRT_SetSplitIndirect(int enabled)
+{
+    g_splitIndirect.store(enabled != 0);
 }
 
 // Specular highlights (sun and lights) at the GI rays' hits, on by default

@@ -56,6 +56,7 @@ namespace KSPRaytracing
             // GPU time per stage, last frame
             public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs, gpuGIUpsampleMs;
             public float gpuReflectionsMs, gpuReflectionsDenoiseMs, gpuReflectionsUpsampleMs, gpuGlassMs;
+            public float gpuGITraceMs, gpuGIShadeMs, gpuReflectionsTraceMs, gpuReflectionsShadeMs; // split passes (the single pass: gpuGIMs, gpuReflectionsMs)
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -159,6 +160,7 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+        delegate void SetSplitIndirectFn(int enabled);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetRelaxAntilagFn(int gi, int reflections);
@@ -229,6 +231,7 @@ namespace KSPRaytracing
         static SetRelaxAntilagFn setRelaxAntilag;
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
+        static SetSplitIndirectFn setSplitIndirect;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
         static readonly float[] debugProjection = new float[4], debugCameraPos = new float[4], debugCameraToWorld = new float[9];
@@ -328,6 +331,7 @@ namespace KSPRaytracing
             setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
@@ -520,6 +524,12 @@ namespace KSPRaytracing
         public static void SetGISpecular(bool enabled)
         {
             if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);
+        }
+
+        // RTGI and RT reflections as two dispatches (trace, then shade the hits) or the single pass
+        public static void SetSplitIndirect(bool enabled)
+        {
+            if (Initialized && setSplitIndirect != null) setSplitIndirect(enabled ? 1 : 0);
         }
 
         // RTGI and RT reflections resolutions: render pixels per traced pixel, per axis (1 full resolution)

@@ -20,11 +20,16 @@
 // instead, in linear (KSP's values are gamma space: averaging them there would darken the sparse bright hits),
 // GIResolve.hlsl writes Output afterwards. Output's w tells it which pixels were traced: 1, 2 on the water (SPECULAR),
 // 0 on sky.
+// Split (PASS_TRACE then PASS_SHADE, with DIFFUSE or SPECULAR): the same rays and lighting in two dispatches, the
+// trace pass's hits through the hit record (HitA to HitC), for the screen space trace to come.
 // Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
 // (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
 
 #if defined(DIFFUSE) + defined(SPECULAR) + defined(MIRROR) != 1
 #error IndirectRays.hlsl: define one of DIFFUSE, SPECULAR or MIRROR
+#endif
+#if (defined(PASS_TRACE) || defined(PASS_SHADE)) && (defined(MIRROR) || defined(DEBUG))
+#error IndirectRays.hlsl: the split passes are for DIFFUSE and SPECULAR, without DEBUG
 #endif
 #ifndef DEBUG
 #define DEBUG 0
@@ -47,6 +52,9 @@ Texture2D<float4> Environment : register(t7);   // lat-long, u = atan2(x, z), v 
 RWTexture2D<float4> Output : register(u0);
 RWTexture2D<float4> RelaxIn0 : register(u1);    // IN_DIFF/SPEC_RADIANCE_HITDIST, or IN_DIFF/SPEC_SH0 (FlagSh): ReLAX or ReBLUR
 RWTexture2D<float4> RelaxIn1 : register(u2);    // IN_DIFF/SPEC_SH1 (FlagSh)
+RWTexture2D<float4> HitA : register(u3);        // the split pipeline's hit record (PASS_TRACE, PASS_SHADE)
+RWTexture2D<uint4> HitB : register(u4);
+RWTexture2D<uint4> HitC : register(u5);
 
 struct Constants
 {
@@ -195,6 +203,148 @@ float Smoothness(float3 surface, float4 guide)
     return s_water ? 1.0 : saturate(guide.w - 1.0);
 }
 
+// The pixel's blue noise shifted along the R2 sequence by frame (reflections: another part of the tile, so they don't
+// follow the GI's pattern). The sequence loops over 32 frames, about ReLAX's history (NRD's recommendation).
+float2 PixelNoise(uint2 id)
+{
+#ifdef SPECULAR
+    uint2 noisePixel = id + uint2(32, 17);
+#else
+    uint2 noisePixel = id;
+#endif
+    return frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 31));
+}
+
+// The traced pixel's source in the render resolution inputs: its block's center (GIUpsample.hlsl's convention)
+uint2 TraceSource(uint2 id)
+{
+    uint2 inputSize;
+    Input.GetDimensions(inputSize.x, inputSize.y);
+    return min(id * g_Constants.scale + g_Constants.scale / 2, inputSize - 1);
+}
+
+// The light a hit sends back along the ray: the sun (ray traced shadow) plus its emission, one of the lights and the
+// environment's prefiltered levels. origin, direction: the ray's; t: the hit's distance; u: the pixel's noise.
+float3 ShadeHit(Surface surface, float3 origin, float3 direction, float t, float2 u)
+{
+    // The hit's roughness at least the pixel's (SPECULAR: a rough surface's reflection doesn't need, and shouldn't show,
+    // sharper highlights than its own lobe), and at least GIMinRoughness (fireflies)
+#if defined(SPECULAR) || defined(MIRROR)
+    const float minRoughness = max(GIMinRoughness, s_roughness);
+#else
+    const float minRoughness = GIMinRoughness;
+#endif
+    const bool specularOn = (g_Constants.flags & FlagSpecular) != 0;
+#if DEBUG
+    const uint mode = g_Constants.mode;
+#endif
+
+    float3 sun = 0.0;
+    float nDotL = dot(surface.normal, g_Constants.lightDir);
+    if (nDotL > 0.0 && any(g_Constants.sunColor > 0.0))
+    {
+        // Sun visibility from the hit, pulled back along the ray and off the surface
+        RayDesc shadowRay;
+        shadowRay.Origin = origin + direction * (t - max(t * 1e-4, 0.005)) + surface.normal * max(t * 1e-4, 0.005);
+        shadowRay.Direction = g_Constants.lightDir;
+        shadowRay.TMin = 0.0;
+        shadowRay.TMax = g_Constants.shadowMaxDistance;
+
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
+        shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay); // as ShadowRays
+        PROCEED_WITH_ALPHA_TEST(shadowQuery)
+        if (shadowQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            sun = g_Constants.sunColor * nDotL * HitBrdf(surface, -direction, g_Constants.lightDir, specularOn, minRoughness);
+    }
+
+    // The lights: another random number for the pick (the pixel's blue noise along another R2 offset)
+    float3 lights = 0.0;
+#if DEBUG
+    if (g_Constants.lightCount > 0 && (mode == ModeResult || mode == ModeHitSun))
+#else
+    if (g_Constants.lightCount > 0)
+#endif
+    {
+        float3 hit = origin + direction * (t - max(t * 1e-4, 0.005));
+#ifdef MIRROR
+        lights = AllLights(hit, surface, -direction, g_Constants.lightCount, specularOn, minRoughness); // not denoised: exact
+#else
+        float pick = frac(u.x * 0.6180339887 + u.y + 0.3141592);
+        lights = SampleLights(hit, surface, -direction, specularOn, minRoughness, pick, g_Constants.lightCount);
+#endif
+    }
+
+    // The sky and reflection probe at the hit (the environment's prefiltered tiles, no occlusion): its diffuse along
+    // the normal (the roughest level: about the cosine lobe), and with the specular highlights its reflection, at
+    // the hit's roughness, times the environment BRDF (Unity's split sum)
+    float3 ambient = surface.albedo * SampleEnvironmentTile(surface.normal, EnvironmentLevel(1.0));
+    if (specularOn && any(surface.specular > 0.0))
+    {
+        float perceptual = max(1.0 - surface.smoothness, minRoughness);
+        float nDotV = saturate(dot(surface.normal, -direction));
+        ambient += EnvironmentBrdf(surface.specular, perceptual, nDotV) *
+                   SampleEnvironmentTile(reflect(direction, surface.normal), EnvironmentLevel(perceptual));
+    }
+
+#if DEBUG
+    return mode == ModeHitAlbedo ? surface.albedo : mode == ModeHitSun ? sun + lights : mode == ModeHitEmission ? surface.emissive
+         : mode == ModeHitAmbient ? ambient : sun + lights + surface.emissive + ambient;
+#else
+    return sun + lights + surface.emissive + ambient;
+#endif
+}
+
+// The split pipeline (PASS_TRACE then PASS_SHADE, RaytracedShadows.SplitIndirect): the trace pass stores what it found
+// per traced pixel in the hit record, the shade pass lights it. HitA: the ray's direction, w = the hit's distance
+// (HitMiss: missed, HitNone: nothing traced, the pixel already written). HitB, HitC: the hit's surface, halves.
+static const float HitMiss = -1.0;
+static const float HitNone = -2.0;
+
+uint PackHalves(float a, float b)
+{
+    return f32tof16(clamp(a, -65000.0, 65000.0)) | (f32tof16(clamp(b, -65000.0, 65000.0)) << 16);
+}
+float2 UnpackHalves(uint v)
+{
+    return float2(f16tof32(v & 0xFFFF), f16tof32(v >> 16));
+}
+
+#if defined(PASS_TRACE) || defined(PASS_SHADE)
+// The pixel's own state (s_roughness, s_water) goes with the record: the shade pass doesn't redo the water test
+void StoreHit(uint2 pixel, float3 direction, float t, Surface s)
+{
+    HitA[pixel] = float4(direction, t);
+    float pixelInfo = s_roughness + (s_water ? 2.0 : 0.0);
+    HitB[pixel] = uint4(PackHalves(s.normal.x, s.normal.y), PackHalves(s.normal.z, s.smoothness),
+                        PackHalves(s.albedo.r, s.albedo.g), PackHalves(s.albedo.b, pixelInfo));
+    HitC[pixel] = uint4(PackHalves(s.specular.r, s.specular.g), PackHalves(s.specular.b, s.emissive.r),
+                        PackHalves(s.emissive.g, s.emissive.b), 0);
+}
+
+Surface LoadHit(uint2 pixel)
+{
+    uint4 b = HitB[pixel];
+    uint4 c = HitC[pixel];
+    float2 b0 = UnpackHalves(b.x), b1 = UnpackHalves(b.y), b2 = UnpackHalves(b.z), b3 = UnpackHalves(b.w);
+    float2 c0 = UnpackHalves(c.x), c1 = UnpackHalves(c.y), c2 = UnpackHalves(c.z);
+    Surface s;
+    s.hasData = false;
+    s.uv = 0.0;
+    s.uv1 = 0.0;
+    s.normal = normalize(float3(b0, b1.x));
+    s.smoothness = b1.y;
+    s.albedo = float3(b2, b3.x);
+    s.alpha = 1.0;
+    s.specular = float3(c0, c1.x);
+    s.emissive = float3(c1.y, c2);
+    s_water = b3.y >= 1.5;
+    s_roughness = b3.y - (s_water ? 2.0 : 0.0);
+    return s;
+}
+#endif
+
+#ifdef PASS_SHADE
+// Lights the trace pass's hits (and the environment of its misses), writes the result as the fused pass does
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -202,15 +352,50 @@ void main(uint3 id : SV_DispatchThreadID)
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
-    // The traced pixel's source in the render resolution inputs: its block's center (GIUpsample.hlsl's convention)
-    uint2 inputSize;
-    Input.GetDimensions(inputSize.x, inputSize.y);
-    uint2 source = min(id.xy * g_Constants.scale + g_Constants.scale / 2, inputSize - 1);
+    float4 a = HitA[id.xy];
+    if (a.w < HitMiss - 0.5)
+        return; // sky: written by the trace pass
+
+    float4 input = Input[TraceSource(id.xy)];
+    s_viewZ = input.w;
+    float3 direction = a.xyz;
+    float3 radiance;
+    float hitDist;
+    if (a.w < 0.0)
+    {
+        // The pixel's state without a surface: the record's B still holds it
+        float2 info = UnpackHalves(HitB[id.xy].w);
+        s_water = info.y >= 1.5;
+        s_roughness = info.y - (s_water ? 2.0 : 0.0);
+        radiance = SampleEnvironment(direction);
+        hitDist = g_Constants.maxDistance;
+    }
+    else
+    {
+        Surface surface = LoadHit(id.xy);
+        radiance = ShadeHit(surface, input.xyz, direction, a.w, PixelNoise(id.xy));
+        hitDist = a.w;
+    }
+    Write(id.xy, radiance, hitDist, direction, true);
+}
+#else
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
+    if (id.x >= g_Constants.width || id.y >= g_Constants.height)
+        return;
+
+    uint2 source = TraceSource(id.xy);
     float4 input = Input[source];
     float4 guide = Guide[source];
     if (input.w <= 0.0 || guide.w <= 0.0 || dot(guide.xyz, guide.xyz) < 1e-6)
     {
         Write(id.xy, 0.0, 0.0, float3(0.0, 0.0, 1.0), false);
+#ifdef PASS_TRACE
+        HitA[id.xy] = float4(0.0, 0.0, 1.0, HitNone);
+#endif
         return;
     }
     float3 normal = normalize(guide.xyz);
@@ -231,14 +416,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 #endif
 
-    // The pixel's blue noise shifted along the R2 sequence by frame (reflections: another part of the tile, so they
-    // don't follow the GI's pattern). The sequence loops over 32 frames, about ReLAX's history (NRD's recommendation).
-#ifdef SPECULAR
-    uint2 noisePixel = id.xy + uint2(32, 17);
-#else
-    uint2 noisePixel = id.xy;
-#endif
-    float2 u = frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 31));
+    float2 u = PixelNoise(id.xy);
 
 #if defined(SPECULAR)
     // GGX lobe (Sampling.hlsli): Unity's roughness from the smoothness, around the view's reflection
@@ -271,11 +449,22 @@ void main(uint3 id : SV_DispatchThreadID)
     query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
     PROCEED_WITH_ALPHA_TEST(query)
 
-    float3 radiance;
     const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     float oceanT;
     const bool oceanHit = OceanHit(g_Constants.ocean, ray.Origin, direction, sceneHit ? query.CommittedRayT() : g_Constants.maxDistance, oceanT);
     float hitDist = oceanHit ? oceanT : sceneHit ? query.CommittedRayT() : g_Constants.maxDistance;
+
+#ifdef PASS_TRACE
+    if (!sceneHit && !oceanHit)
+    {
+        // No surface: B keeps the pixel's state for the shade pass
+        HitA[id.xy] = float4(direction, HitMiss);
+        HitB[id.xy] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
+        return;
+    }
+#endif
+
+    float3 radiance;
     if (!sceneHit && !oceanHit)
     {
 #if DEBUG
@@ -302,70 +491,14 @@ void main(uint3 id : SV_DispatchThreadID)
                                  (float3x3)query.CommittedWorldToObject3x4(), direction,
                                  query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
                                  t * coneAngle);
-
-        // The hit's roughness at least the pixel's (SPECULAR: a rough surface's reflection doesn't need, and shouldn't show,
-        // sharper highlights than its own lobe), and at least GIMinRoughness (fireflies)
-#if defined(SPECULAR) || defined(MIRROR)
-        const float minRoughness = max(GIMinRoughness, s_roughness);
+#ifdef PASS_TRACE
+        StoreHit(id.xy, direction, t, surface);
+        return;
 #else
-        const float minRoughness = GIMinRoughness;
-#endif
-        const bool specularOn = (g_Constants.flags & FlagSpecular) != 0;
-
-        float3 sun = 0.0;
-        float nDotL = dot(surface.normal, g_Constants.lightDir);
-        if (nDotL > 0.0 && any(g_Constants.sunColor > 0.0))
-        {
-            // Sun visibility from the hit, pulled back along the ray and off the surface
-            RayDesc shadowRay;
-            shadowRay.Origin = ray.Origin + direction * (t - max(t * 1e-4, 0.005)) + surface.normal * max(t * 1e-4, 0.005);
-            shadowRay.Direction = g_Constants.lightDir;
-            shadowRay.TMin = 0.0;
-            shadowRay.TMax = g_Constants.shadowMaxDistance;
-
-            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
-            shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay); // as ShadowRays
-            PROCEED_WITH_ALPHA_TEST(shadowQuery)
-            if (shadowQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-                sun = g_Constants.sunColor * nDotL * HitBrdf(surface, -direction, g_Constants.lightDir, specularOn, minRoughness);
-        }
-
-        // The lights: another random number for the pick (the pixel's blue noise along another R2 offset)
-        float3 lights = 0.0;
-#if DEBUG
-        if (g_Constants.lightCount > 0 && (mode == ModeResult || mode == ModeHitSun))
-#else
-        if (g_Constants.lightCount > 0)
-#endif
-        {
-            float3 hit = ray.Origin + direction * (t - max(t * 1e-4, 0.005));
-#ifdef MIRROR
-            lights = AllLights(hit, surface, -direction, g_Constants.lightCount, specularOn, minRoughness); // not denoised: exact
-#else
-            float pick = frac(u.x * 0.6180339887 + u.y + 0.3141592);
-            lights = SampleLights(hit, surface, -direction, specularOn, minRoughness, pick, g_Constants.lightCount);
-#endif
-        }
-
-        // The sky and reflection probe at the hit (the environment's prefiltered tiles, no occlusion): its diffuse along
-        // the normal (the roughest level: about the cosine lobe), and with the specular highlights its reflection, at
-        // the hit's roughness, times the environment BRDF (Unity's split sum)
-        float3 ambient = surface.albedo * SampleEnvironmentTile(surface.normal, EnvironmentLevel(1.0));
-        if (specularOn && any(surface.specular > 0.0))
-        {
-            float perceptual = max(1.0 - surface.smoothness, minRoughness);
-            float nDotV = saturate(dot(surface.normal, -direction));
-            ambient += EnvironmentBrdf(surface.specular, perceptual, nDotV) *
-                       SampleEnvironmentTile(reflect(direction, surface.normal), EnvironmentLevel(perceptual));
-        }
-
-#if DEBUG
-        radiance = mode == ModeHitAlbedo ? surface.albedo : mode == ModeHitSun ? sun + lights : mode == ModeHitEmission ? surface.emissive
-                 : mode == ModeHitAmbient ? ambient : sun + lights + surface.emissive + ambient;
-#else
-        radiance = sun + lights + surface.emissive + ambient;
+        radiance = ShadeHit(surface, ray.Origin, direction, t, u);
 #endif
     }
 
     Write(id.xy, radiance, hitDist, direction, true);
 }
+#endif
