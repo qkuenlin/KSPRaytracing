@@ -11,6 +11,7 @@
 Texture2D<float4> Input : register(t0); // the shadow pass's ray origins (ShadowRays.hlsl), for the shadow caster pick
 RaytracingAccelerationStructure Scene : register(t1);
 #include "Lights.hlsli"
+#include "Ocean.hlsli"
 RWTexture2D<float4> Output : register(u0);
 
 struct Constants
@@ -27,6 +28,10 @@ struct Constants
     uint width;
     uint height;
     uint lightCount;        // point and spot lights (Lights.hlsli)
+    uint rayMask;           // the instances the view's shadow and light rays see (0: all; the camera rays see all)
+    uint2 padding;          // explicit: the float4 below starts a new row anyway (Plugin.cpp's DebugConstants)
+    float4 ocean;           // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
+    float4 oceanColor;      // rgb: the water's albedo
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
@@ -61,6 +66,7 @@ float PickCode(uint instance, uint geometry)
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
+    s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
@@ -80,7 +86,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         // Closest hit (not the first found) with the shadow pass's culling, to name the nearest occluder
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pickQuery;
-        pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, pickRay);
+        pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, pickRay);
         PROCEED_WITH_ALPHA_TEST(pickQuery)
 
         bool hit = input.w > 0.0 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -104,15 +110,19 @@ void main(uint3 id : SV_DispatchThreadID)
     query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
     PROCEED_WITH_ALPHA_TEST(query)
 
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    float oceanT;
+    const bool oceanHit = OceanHit(g_Constants.ocean, ray.Origin, ray.Direction, sceneHit ? query.CommittedRayT() : ray.TMax, oceanT);
+    if (!sceneHit && !oceanHit)
     {
         Output[id.xy] = float4(-1.0, 1.0, 0.0, 0.0);
         return;
     }
 
-    float t = query.CommittedRayT();
-    uint category = query.CommittedInstanceID();
-    uint instance = query.CommittedInstanceIndex();
+    // The ocean (Ocean.hlsli): no instance, category 0
+    float t = oceanHit ? oceanT : query.CommittedRayT();
+    uint category = oceanHit ? 0u : query.CommittedInstanceID();
+    uint instance = oceanHit ? 0xFFFFFFFFu : query.CommittedInstanceIndex();
 
     // Sun visibility from the hit point, pulled slightly back towards the camera
     RayDesc shadowRay;
@@ -122,7 +132,7 @@ void main(uint3 id : SV_DispatchThreadID)
     shadowRay.TMax = g_Constants.shadowMaxDistance;
 
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
-    shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay); // as ShadowRays
+    shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay); // as ShadowRays
     PROCEED_WITH_ALPHA_TEST(shadowQuery)
     float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 
@@ -130,11 +140,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
     if (mode <= ModeSmoothness)
     {
-        Surface surface = GetSurface(instance, query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
-                                     query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
-                                     (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
-                                     query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
-                                     t * 2.0 / (p.y * g_Constants.height)); // a pixel's cone: its angle (from the vertical fov) times the distance
+        Surface surface;
+        if (oceanHit)
+            surface = OceanSurface(g_Constants.ocean, g_Constants.oceanColor.rgb, ray.Origin + ray.Direction * t);
+        else
+            surface = GetSurface(instance, query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
+                                 query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
+                                 (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
+                                 query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
+                                 t * 2.0 / (p.y * g_Constants.height)); // a pixel's cone: its angle (from the vertical fov) times the distance
         float3 color;
         if (mode == ModeAlbedo)
             color = surface.albedo;
@@ -158,6 +172,6 @@ void main(uint3 id : SV_DispatchThreadID)
         info = PackColor(color);
     }
     if ((g_Constants.mode & PickPrimitiveFlag) && id.x == g_Constants.width / 2 && id.y == g_Constants.height / 2)
-        info = (float)query.CommittedPrimitiveIndex();
-    Output[id.xy] = float4(t, visibility, info, PickCode(instance, query.CommittedGeometryIndex()));
+        info = oceanHit ? 0.0 : (float)query.CommittedPrimitiveIndex();
+    Output[id.xy] = float4(t, visibility, info, oceanHit ? 0.0 : PickCode(instance, query.CommittedGeometryIndex()));
 }

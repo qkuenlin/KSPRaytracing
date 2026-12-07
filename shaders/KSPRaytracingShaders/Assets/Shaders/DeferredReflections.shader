@@ -1,7 +1,8 @@
 // KSPRaytracing's deferred reflections pass, installed in place of Deferred's (KSPRaytracing/DeferredLighting.cs) while
 // the ray traced GI is applied to the render. Started as a copy of Deferred's Internal-DeferredReflections (itself a
 // modified Unity built-in shader that adds the diffuse ambient), with the same globals Deferred sets; where the GI is
-// traced (useRTGIOnCurrentCamera) it replaces that ambient.
+// traced (useRTGIOnCurrentCamera) it replaces that ambient, where the reflections are traced
+// (useRTReflectionsOnCurrentCamera) they replace the reflection probe's specular.
 
 Shader "KSPRaytracing/Internal-DeferredReflections" {
 Properties {
@@ -26,6 +27,7 @@ CGPROGRAM
 #include "UnityGBuffer.cginc"
 #include "UnityStandardBRDF.cginc"
 #include "UnityPBSLighting.cginc"
+#include "SmoothnessRemap.cginc"
 
 sampler2D _CameraGBufferTexture0;
 sampler2D _CameraGBufferTexture1;
@@ -49,6 +51,11 @@ float3 legacyAmbientColor;
 sampler2D _RTGITexture;
 int useRTGIOnCurrentCamera;
 
+// Ray traced reflections from KSPRaytracing (rgb = the radiance averaged over the pixel's GGX lobe, the probe's
+// convention, w = 0 where not traced), replacing the probe's specular (Deferred's SSR is off meanwhile)
+sampler2D _RTReflectionTexture;
+int useRTReflectionsOnCurrentCamera;
+
 half4 frag (unity_v2f_deferred i) : SV_Target
 {
     [branch]
@@ -71,6 +78,7 @@ half4 frag (unity_v2f_deferred i) : SV_Target
     half4 gbuffer1 = tex2D (_CameraGBufferTexture1, uv);
     half4 gbuffer2 = tex2D (_CameraGBufferTexture2, uv);
     UnityStandardData data = UnityStandardDataFromGbuffer(gbuffer0, gbuffer1, gbuffer2);
+    data.smoothness = RemapSmoothness(data.smoothness, gbuffer0.rgb);
 
     float3 eyeVec = normalize(worldPos - _WorldSpaceCameraPos);
     half oneMinusReflectivity = 1 - SpecularStrength(data.specularColor);
@@ -129,6 +137,14 @@ half4 frag (unity_v2f_deferred i) : SV_Target
         float4 rtgi = tex2D(_RTGITexture, uv);
         if (rtgi.w > 0.0)
             ind.diffuse = rtgi.rgb; // already occluded by the scene
+    }
+
+    [branch]
+    if (useRTReflectionsOnCurrentCamera != 0)
+    {
+        float4 reflection = tex2D(_RTReflectionTexture, uv);
+        if (reflection.w > 0.0)
+            ind.specular = reflection.rgb; // already occluded by the scene
     }
 
     half3 rgb = UNITY_BRDF_PBS (data.diffuseColor, data.specularColor, oneMinusReflectivity, data.smoothness, data.normalWorld, -eyeVec, light, ind).rgb;

@@ -87,6 +87,7 @@ Shader "KSPRaytracing/WorldDebug"
                         return float4(0.02, 0.03, 0.08, 1.0);
                     float3 dir = RayDir(p);
                     float2 envUv = float2(atan2(dir.x, dir.z) / (2.0 * UNITY_PI) + 0.5, asin(clamp(dir.y, -1.0, 1.0)) / UNITY_PI + 0.5);
+                    envUv.y = min(envUv.y * (8.0 / 9.0), 8.0 / 9.0 - 0.5 / 144.0); // the sharp map of GIDebug.shader pass 1's layout
                     return float4(tex2Dlod(_RTGIEnvironment, float4(envUv, 0.0, 0.0)).rgb, 1.0);
                 }
 

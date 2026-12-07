@@ -55,6 +55,7 @@ namespace KSPRaytracing
         {
             // GPU time per stage, last frame
             public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs, gpuGIUpsampleMs;
+            public float gpuReflectionsMs, gpuReflectionsDenoiseMs, gpuReflectionsUpsampleMs, gpuGlassMs;
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -77,6 +78,7 @@ namespace KSPRaytracing
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetShadowCameraFn(int view, [In] float[] projection, [In] float[] cameraPos, [In] float[] cameraToWorld, [In] float[] viewProj);
+        delegate void SetShadowOceanFn(int view, float centerX, float centerY, float centerZ, float radius, float r, float g, float b);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGuideDebugModeFn(int mode);
@@ -149,9 +151,21 @@ namespace KSPRaytracing
         delegate void SetGIParamsFn(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGlassViewFn(int view, IntPtr outputTexture, IntPtr environmentTexture, IntPtr positionsTexture, IntPtr normalsTexture);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetGlassParamsFn(int view, int enabled, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
-        delegate void SetGIScaleFn(int scale);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetRelaxAntilagFn(int gi, int reflections);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SetNrdValidationFn(int mode);
+        delegate void SetGIScaleFn(int gi, int reflections);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGILightsFn([In] float[] lights, int count);
@@ -174,6 +188,9 @@ namespace KSPRaytracing
         static SetShadowViewFn setShadowView;
         static SetShadowParamsFn setShadowParams;
         static SetShadowCameraFn setShadowCamera;
+        static SetShadowOceanFn setShadowOcean;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowRayMaskFn(int view, int mask);
+        static SetShadowRayMaskFn setShadowRayMask;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CommitShadowFrameFn(int view);
         static CommitShadowFrameFn commitShadowFrame;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowStabilizationFn(int view, int frames);
@@ -204,9 +221,13 @@ namespace KSPRaytracing
         static SetSkinnedPoseFn setSkinnedPose;
         static SetDebugViewFn setDebugView;
         static SetDebugParamsFn setDebugParams;
-        static SetGIViewFn setGIView;
-        static SetGIParamsFn setGIParams;
-        static SetGIDenoiserFn setGIDenoiser;
+        static SetGIViewFn setGIView, setReflectionView;
+        static SetGIParamsFn setGIParams, setReflectionParams;
+        static SetGlassViewFn setGlassView;
+        static SetGlassParamsFn setGlassParams;
+        static SetGIDenoiserFn setGIDenoiser, setReflectionDenoiser;
+        static SetRelaxAntilagFn setRelaxAntilag;
+        static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
@@ -221,6 +242,7 @@ namespace KSPRaytracing
         public const int RenderEventShadows = 2; // with data: shadow view index
         public const int RenderEventShutdown = 3;
         public const int RenderEventReloadShaders = 4;
+        public const int RenderEventGlass = 5; // with data: shadow view index (after its shadow event)
 
         // Reads the native shaders again (PluginData/Shaders/*.cso, embedded copies otherwise) on the render thread
         public static void ReloadShaders()
@@ -271,6 +293,8 @@ namespace KSPRaytracing
             setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
+            setShadowOcean = GetExport<SetShadowOceanFn>(module, "KSPRT_SetShadowOcean");
+            setShadowRayMask = GetExport<SetShadowRayMaskFn>(module, "KSPRT_SetShadowRayMask");
             commitShadowFrame = GetExport<CommitShadowFrameFn>(module, "KSPRT_CommitShadowFrame");
             setShadowStabilization = GetExport<SetShadowStabilizationFn>(module, "KSPRT_SetShadowStabilization");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
@@ -295,7 +319,14 @@ namespace KSPRaytracing
             setDebugParams = GetExport<SetDebugParamsFn>(module, "KSPRT_SetDebugParams");
             setGIView = GetExport<SetGIViewFn>(module, "KSPRT_SetGIView");
             setGIParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetGIParams");
+            setReflectionView = GetExport<SetGIViewFn>(module, "KSPRT_SetReflectionView");
+            setReflectionParams = GetExport<SetGIParamsFn>(module, "KSPRT_SetReflectionParams");
+            setGlassView = GetExport<SetGlassViewFn>(module, "KSPRT_SetGlassView");
+            setGlassParams = GetExport<SetGlassParamsFn>(module, "KSPRT_SetGlassParams");
             setGIDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetGIDenoiser");
+            setReflectionDenoiser = GetExport<SetGIDenoiserFn>(module, "KSPRT_SetReflectionDenoiser");
+            setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
+            setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
@@ -397,6 +428,8 @@ namespace KSPRaytracing
             SetShadowView(view, null, null, null);
             SetDebugView(view, null);
             SetGIView(view, null, null);
+            SetReflectionView(view, null, null);
+            SetGlassView(view, null, null, null, null);
             shadowViewsUsed[view] = false;
         }
 
@@ -430,6 +463,53 @@ namespace KSPRaytracing
             if (Initialized) setGIParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
         }
 
+        // RT reflections of a shadow view, as its GI view (same sizes and formats): rgb = the radiance averaged over the
+        // pixel's GGX lobe, w = 1, 0 on sky
+        public static void SetReflectionView(int view, RenderTexture output, RenderTexture environment)
+        {
+            if (Initialized && setReflectionView != null)
+                setReflectionView(view, output != null ? output.GetNativeTexturePtr() : IntPtr.Zero,
+                                  environment != null ? environment.GetNativeTexturePtr() : IntPtr.Zero);
+        }
+
+        public static void SetReflectionParams(int view, bool enabled, int mode, Color sun, float maxDistance, float shadowMaxDistance)
+        {
+            if (Initialized && setReflectionParams != null) setReflectionParams(view, enabled ? 1 : 0, mode, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
+        }
+
+        static IntPtr NativeTexture(RenderTexture texture) => texture != null ? texture.GetNativeTexturePtr() : IntPtr.Zero;
+
+        // Glass mirror reflections of a view (KSPRT_SetGlassView): output (ARGBHalf), the reflections' sharp environment,
+        // the glass G-buffer (positions ARGBFloat, normals ARGBHalf), all but the environment the same size
+        public static void SetGlassView(int view, RenderTexture output, RenderTexture environment, RenderTexture positions, RenderTexture normals)
+        {
+            if (Initialized && setGlassView != null)
+                setGlassView(view, NativeTexture(output), NativeTexture(environment), NativeTexture(positions), NativeTexture(normals));
+        }
+
+        public static void SetGlassParams(int view, bool enabled, Color sun, float maxDistance, float shadowMaxDistance)
+        {
+            if (Initialized && setGlassParams != null) setGlassParams(view, enabled ? 1 : 0, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
+        }
+
+        // ReLAX's antilag for the RTGI and the reflections (off: NRD's recommendation to start with)
+        public static void SetRelaxAntilag(bool gi, bool reflections)
+        {
+            if (Initialized && setRelaxAntilag != null) setRelaxAntilag(gi ? 1 : 0, reflections ? 1 : 0);
+        }
+
+        // NRD's validation overlay over a GI output: 0 off, 1 the RTGI's ReLAX, 2 the reflections'
+        public static void SetNrdValidation(int mode)
+        {
+            if (Initialized && setNrdValidation != null) setNrdValidation(mode);
+        }
+
+        // RT reflections' denoiser, every view: 0 off, 1 ReLAX specular, 2 ReLAX specular SH
+        public static void SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
+        {
+            if (Initialized && setReflectionDenoiser != null) setReflectionDenoiser(mode, maxAccumulatedFrames, prepassBlurRadius);
+        }
+
         // GI denoiser (NRD ReLAX), every view: 0 off, 1 ReLAX diffuse, 2 ReLAX diffuse SH
         public static void SetGIDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
         {
@@ -442,10 +522,10 @@ namespace KSPRaytracing
             if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);
         }
 
-        // RTGI resolution: render pixels per traced pixel, per axis (1 full resolution)
-        public static void SetGIScale(int scale)
+        // RTGI and RT reflections resolutions: render pixels per traced pixel, per axis (1 full resolution)
+        public static void SetGIScale(int gi, int reflections)
         {
-            if (Initialized && setGIScale != null) setGIScale(scale);
+            if (Initialized && setGIScale != null) setGIScale(gi, reflections);
         }
 
         // Point and spot lights for the GI hits, 12 floats each (see GILights)
@@ -483,6 +563,21 @@ namespace KSPRaytracing
         {
             int slot = Initialized && commitShadowFrame != null ? commitShadowFrame(view) : -1;
             return (System.IntPtr)(view + (slot >= 0 ? (slot + 1) << 8 : 0));
+        }
+
+        // Scatterer's ocean hit by the view's rays (Ocean.hlsli): the body's center in the ray traced world, the sea level
+        // radius (0: none), the water's albedo (gamma space)
+        // The instances the view's rays see (RaytracingScene.Mask*), 0xFF everything
+        public static void SetShadowRayMask(int view, uint mask)
+        {
+            if (!Initialized || setShadowRayMask == null) return;
+            setShadowRayMask(view, (int)(mask & 0xFF));
+        }
+
+        public static void SetShadowOcean(int view, Vector3 center, float radius, Color albedo)
+        {
+            if (!Initialized || setShadowOcean == null) return;
+            setShadowOcean(view, center.x, center.y, center.z, radius, albedo.r, albedo.g, albedo.b);
         }
 
         // spaceToWorld: from the camera's space to the world (IVA: KSP's internal space), identity otherwise

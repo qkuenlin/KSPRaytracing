@@ -27,7 +27,7 @@ namespace KSPRaytracing
             commandBuffer.Clear();
 
             // Only when a flight camera traced the view this frame
-            if (RaytracedShadows.Enabled && RaytracedShadows.WorldDebugView &&
+            if (RaytracedShadows.Active && RaytracedShadows.WorldDebugView &&
                 RaytracedShadows.LatestDebugMaterial != null && RaytracedShadows.LatestDebugFrame == Time.frameCount)
             {
                 commandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, RaytracedShadows.LatestDebugMaterial, 0);

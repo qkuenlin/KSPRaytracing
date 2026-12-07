@@ -37,7 +37,7 @@ struct Constants
     uint width;
     uint height;
     uint hasPrev;          // 0: no previous frame (motion 0)
-    uint padding;
+    uint rayMask;          // the instances the view's rays see (0: all)
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
@@ -84,16 +84,25 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMax = distance * 1.02 + 0.1;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
-    PROCEED_WITH_ALPHA_TEST(query)
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF, ray);
+    PROCEED_WITH_ALPHA_TEST_SOLID_WATER(query) // the water Unity drew, not what the semi transparent RT water lets through
 
     bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    bool water = hit && (query.CommittedInstanceID() & CategoryWater) != 0;
     float3 prevWorld = surface; // nothing traced there: assumed static in the world
     if (hit)
     {
         float3 hitPos = ray.Origin + ray.Direction * query.CommittedRayT();
-        float3 objectPos = mul(query.CommittedWorldToObject3x4(), float4(hitPos, 1.0));
+        float4 position = float4(mul(query.CommittedWorldToObject3x4(), float4(hitPos, 1.0)), 1.0);
         uint instance = query.CommittedInstanceIndex();
+
+        // Only the change of the point's world position is computed: (previous - current transform) * point, plus the
+        // skinned deformation. Through object space and back (planets' surfaces: large object coordinates) the point
+        // would lose centimeters at random, a pixel of motion on still terrain and water; a still instance's
+        // transforms are equal, its motion exactly 0. The offset to the surface Unity drew stays out of it too.
+        float3x4 current = query.CommittedObjectToWorld3x4();
+        float4 prev0 = PrevTransforms[instance * 3 + 0], prev1 = PrevTransforms[instance * 3 + 1], prev2 = PrevTransforms[instance * 3 + 2];
+        float3 change = float3(dot(prev0 - current[0], position), dot(prev1 - current[1], position), dot(prev2 - current[2], position));
 
         GeometryInfo g = Geometries[query.CommittedInstanceContributionToHitGroupIndex() + query.CommittedGeometryIndex()];
         if (g.dataStart != NoSlot && ((g.dataLayout >> 8) & VertexHasMotion))
@@ -104,16 +113,11 @@ void main(uint3 id : SV_DispatchThreadID)
             float3 m1 = float3(UnpackHalf2(VertexData[t.motion + 2]), f16tof32(VertexData[t.motion + 3]));
             float3 m2 = float3(UnpackHalf2(VertexData[t.motion + 4]), f16tof32(VertexData[t.motion + 5]));
             float3 deformation = m0 * (1.0 - b.x - b.y) + m1 * b.x + m2 * b.y;
-            if (all(isfinite(deformation))) objectPos += deformation;
+            if (all(isfinite(deformation)))
+                change += float3(dot(prev0.xyz, deformation), dot(prev1.xyz, deformation), dot(prev2.xyz, deformation));
         }
 
-        float4 position = float4(objectPos, 1.0);
-        prevWorld = float3(dot(PrevTransforms[instance * 3 + 0], position),
-                           dot(PrevTransforms[instance * 3 + 1], position),
-                           dot(PrevTransforms[instance * 3 + 2], position));
-
-        // The hit can be slightly off the surface Unity drew: keep the offset, so a static point gets no motion
-        prevWorld += surface - hitPos;
+        prevWorld = surface + change;
     }
 
     float3 motion = 0.0;
@@ -128,7 +132,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 normal = guide.w > 0.0 ? normalize(guide.xyz) : -ray.Direction;
 
     OutViewZ[pixel] = eyeDepth;
-    OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, 1.0, 0.0);
+    // ShadowInputs' guide w = 1 + smoothness: NRD's linear roughness is Unity's perceptual roughness (1 - smoothness)
+    // Water: fully smooth (WaterSurfaceAt, AlphaTest.hlsli: its G-buffer smoothness is the one below it)
+    float roughness = water ? 0.0 : guide.w > 0.0 ? saturate(2.0 - guide.w) : 1.0;
+    OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, roughness, 0.0);
     OutMotion[pixel] = float4(motion, 0.0);
 
     if (g_Constants.debugMode == 1) Mask[pixel] = saturate(length(motion.xy * float2(g_Constants.width, g_Constants.height)) / 32.0);

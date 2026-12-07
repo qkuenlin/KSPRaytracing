@@ -19,8 +19,8 @@ namespace KSPRaytracing
     {
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
-        // Test: the oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
-        public static bool IncludeWater = false;
+        // The oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
+        public static bool IncludeWater = true;
 
         // Stats for the debug window: CPU cost of the per-frame update (instances, poses) and of the last full scan
         public static double LastUpdateMs { get; private set; }
@@ -360,6 +360,64 @@ namespace KSPRaytracing
         static int users, lastUpdateFrame = -1, lastScanFrame = -1000, lastLogFrame = -1000, scanCount, nextMeshId = 1;
         static readonly System.Diagnostics.Stopwatch stopwatch = new System.Diagnostics.Stopwatch();
 
+        // Glass (transparent: not traced), drawn into RT glass reflections' own G-buffer (RaytracedShadows), from the
+        // candidates of each finished scan: renderers with at least one material of a glass shader (GlassShaders)
+        public static readonly List<Renderer> GlassRenderers = new List<Renderer>();
+        // (Settings.glassShaders: KSP's translucent ones, Unity's Standard of the kerbals' visors, the legacy transparent ones of
+        // mods' IVA windows), not the flags and decals that share them
+        public static readonly HashSet<string> GlassShaders = new HashSet<string>();
+        static readonly HashSet<string> transparentShadersSeen = new HashSet<string>();
+
+        // Glass: a transparent material of a glass shader, or named as glass (its material or renderer: the IVA windows of
+        // generic shaders, Unity's Unlit/Transparent "Glass" of the Mk1 cockpit), not additive effects
+        public static bool IsGlassMaterial(Material material, Renderer renderer)
+        {
+            if (material == null || material.shader == null || material.renderQueue <= (int)UnityEngine.Rendering.RenderQueue.GeometryLast)
+                return false;
+            if (IsFlagOrDecal(material.name)) return false;
+            string shader = material.shader.name;
+            if (GlassShaders.Contains(shader) || shader == DeferredLighting.GlassShader) return true;
+            if (shader.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0 || shader.IndexOf("Particle", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+            return IsGlassName(material.name) || (renderer != null && IsGlassName(renderer.name));
+        }
+
+        static readonly string[] GlassNames = { "glass", "window", "canopy", "visor" };
+
+        static bool IsGlassName(string name)
+        {
+            foreach (string glass in GlassNames)
+                if (name.IndexOf(glass, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        static bool IsFlagOrDecal(string name) =>
+            name.IndexOf("flag", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("decal", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        static void AddGlass(Renderer renderer)
+        {
+            if (renderer == null) return;
+            bool glass = false;
+            foreach (Material material in renderer.sharedMaterials)
+            {
+                if (material == null || material.shader == null) continue;
+                if (IsGlassMaterial(material, renderer)) glass = true;
+                else if (material.renderQueue > (int)UnityEngine.Rendering.RenderQueue.GeometryLast && transparentShadersSeen.Add(material.shader.name))
+                    Debug.Log($"[KSPRaytracing] Transparent shader not taken as glass: {material.shader.name} ({renderer.name}, {material.name})");
+            }
+            if (glass && !IsFlagOrDecal(renderer.name)) GlassRenderers.Add(renderer);
+        }
+
+        static void CollectGlass()
+        {
+            int previous = GlassRenderers.Count;
+            GlassRenderers.Clear();
+            foreach (MeshRenderer renderer in scanCandidates) AddGlass(renderer);
+            foreach (SkinnedMeshRenderer renderer in scanSkinnedCandidates) AddGlass(renderer);
+            if (GlassRenderers.Count != previous)
+                Debug.Log($"[KSPRaytracing] {GlassRenderers.Count} glass renderers");
+        }
+
         // Scan in progress
         static bool scanning;
         static readonly List<MeshRenderer> scanCandidates = new List<MeshRenderer>();
@@ -574,7 +632,11 @@ namespace KSPRaytracing
 
                 int a = indices[primitive * 3], b = indices[primitive * 3 + 1], c = indices[primitive * 3 + 2];
                 Vector3[] vertices = mesh.vertices;
+                // In the ray traced world (an interior: through its internal space mapping, as TryGetTransform)
                 Matrix4x4 toWorld = renderer.localToWorldMatrix;
+                InternalModel interior = renderer.GetComponentInParent<InternalModel>();
+                if (interior != null && InternalSpace.Instance != null && FlightGlobals.ActiveVessel != null)
+                    toWorld = InternalToWorld(interior) * toWorld;
                 Vector3 pa = toWorld.MultiplyPoint3x4(vertices[a]), pb = toWorld.MultiplyPoint3x4(vertices[b]), pc = toWorld.MultiplyPoint3x4(vertices[c]);
                 Vector3 normal = Vector3.Cross(pb - pa, pc - pa);
                 string text = $"\ntriangle {primitive} of {triangles} (vertices {a}, {b}, {c}), area {normal.magnitude * 0.5f:F2} m², " +
@@ -749,8 +811,10 @@ namespace KSPRaytracing
                 return false;
             }
 
+            // The renderer's exact matrix in internal space (as the IVA camera draws it): a TRS of lossyScale loses mirrored
+            // and skewed (non-uniform scale under a rotation) hierarchies, the traced interior then apart from the drawn one
             Transform t = source.renderer.transform;
-            Matrix4x4 local = Matrix4x4.TRS(t.position, t.rotation, skinned ? Vector3.one : t.lossyScale);
+            Matrix4x4 local = skinned ? Matrix4x4.TRS(t.position, t.rotation, Vector3.one) : source.renderer.localToWorldMatrix;
 
             if (!source.internalModelChecked)
             {
@@ -890,6 +954,7 @@ namespace KSPRaytracing
                     maxScanFrameMs = 0;
                 }
 
+                CollectGlass();
                 scanCandidates.Clear();
                 scanSkinnedCandidates.Clear();
             }

@@ -17,16 +17,18 @@ namespace
 {
     constexpr nrd::Identifier SigmaIdentifier = 0;
     constexpr nrd::Identifier RelaxIdentifier = 1;
+    constexpr nrd::Identifier ReblurIdentifier = 2;
     constexpr int MaxViews = 8;
 
     struct ViewInstance
     {
         std::unique_ptr<nrd::Integration> integration;
         uint16_t width = 0, height = 0;
-        int kind = 0; // ReLAX: Denoiser::GIMode
+        int kind = 0; // ReLAX, ReBLUR: Denoiser::GIMode
     };
     ViewInstance g_views[MaxViews];   // SIGMA
-    ViewInstance g_giViews[MaxViews]; // ReLAX
+    ViewInstance g_giViews[MaxViews]; // ReLAX diffuse
+    ViewInstance g_specViews[MaxViews]; // ReLAX specular (reflections)
 
     const char* ResultName(nrd::Result result)
     {
@@ -185,7 +187,10 @@ bool Denoiser::Denoise(int view, ID3D12Device* device, ID3D12CommandQueue* queue
 bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* commandList,
                          const GIFrame& frame, std::string& error)
 {
-    const bool sh = frame.mode == GIRelaxSh;
+    const bool sh = IsSh(frame.mode);
+    const bool specular = IsSpecular(frame.mode);
+    const bool reblur = IsReblur(frame.mode);
+    const nrd::Identifier identifier = reblur ? ReblurIdentifier : RelaxIdentifier;
     if (view < 0 || view >= MaxViews || !frame.viewZ || !frame.normalRoughness || !frame.motion || !frame.in0 || !frame.out0 ||
         (sh && (!frame.in1 || !frame.out1)))
     {
@@ -193,14 +198,20 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
         return false;
     }
 
-    ViewInstance& instance = g_giViews[view];
+    ViewInstance& instance = specular ? g_specViews[view] : g_giViews[view];
     bool created = false;
     if (!instance.integration || instance.width != frame.width || instance.height != frame.height || instance.kind != frame.mode)
     {
         if (instance.integration) instance.integration->Destroy();
         instance = ViewInstance();
-        const nrd::DenoiserDesc denoiser = { RelaxIdentifier, sh ? nrd::Denoiser::RELAX_DIFFUSE_SH : nrd::Denoiser::RELAX_DIFFUSE };
-        if (!CreateInstance(instance, device, queue, frame.width, frame.height, denoiser, sh ? "KSPRaytracing ReLAX SH" : "KSPRaytracing ReLAX", error))
+        const nrd::Denoiser kind = reblur
+            ? (specular ? (sh ? nrd::Denoiser::REBLUR_SPECULAR_SH : nrd::Denoiser::REBLUR_SPECULAR)
+                        : (sh ? nrd::Denoiser::REBLUR_DIFFUSE_SH : nrd::Denoiser::REBLUR_DIFFUSE))
+            : (specular ? (sh ? nrd::Denoiser::RELAX_SPECULAR_SH : nrd::Denoiser::RELAX_SPECULAR)
+                        : (sh ? nrd::Denoiser::RELAX_DIFFUSE_SH : nrd::Denoiser::RELAX_DIFFUSE));
+        const nrd::DenoiserDesc denoiser = { identifier, kind };
+        const std::string name = std::string("KSPRaytracing ") + (reblur ? "ReBLUR" : "ReLAX") + (specular ? " specular" : "") + (sh ? " SH" : "");
+        if (!CreateInstance(instance, device, queue, frame.width, frame.height, denoiser, name.c_str(), error))
             return false;
         instance.kind = frame.mode;
         created = true;
@@ -210,6 +221,7 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
     integration.NewFrame();
 
     nrd::CommonSettings common = CommonSettingsOf(frame, created);
+    common.enableValidation = frame.validation != nullptr;
     nrd::Result result = integration.SetCommonSettings(common);
     if (result != nrd::Result::SUCCESS)
     {
@@ -217,15 +229,42 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
         return false;
     }
 
-    nrd::RelaxSettings relax = {};
-    relax.diffuseMaxAccumulatedFrameNum = std::min(frame.maxAccumulatedFrameNum, nrd::RELAX_MAX_HISTORY_FRAME_NUM);
-    relax.diffuseMaxFastAccumulatedFrameNum = std::min(frame.maxFastAccumulatedFrameNum, relax.diffuseMaxAccumulatedFrameNum);
-    relax.diffusePrepassBlurRadius = frame.prepassBlurRadius;
-    relax.enableAntiFirefly = frame.antiFirefly;
-    result = integration.SetDenoiserSettings(RelaxIdentifier, &relax);
+    if (reblur)
+    {
+        nrd::ReblurSettings reblurSettings = {};
+        reblurSettings.hitDistanceParameters.A = ReblurHitDistA;
+        reblurSettings.hitDistanceParameters.B = ReblurHitDistB;
+        reblurSettings.hitDistanceParameters.C = ReblurHitDistC;
+        reblurSettings.maxAccumulatedFrameNum = std::min(frame.maxAccumulatedFrameNum, nrd::REBLUR_MAX_HISTORY_FRAME_NUM);
+        reblurSettings.maxFastAccumulatedFrameNum = std::min(frame.maxFastAccumulatedFrameNum, reblurSettings.maxAccumulatedFrameNum);
+        reblurSettings.maxStabilizedFrameNum = reblurSettings.maxAccumulatedFrameNum;
+        reblurSettings.historyFixFrameNum = std::min(reblurSettings.historyFixFrameNum,
+                                                     reblurSettings.maxFastAccumulatedFrameNum > 0 ? reblurSettings.maxFastAccumulatedFrameNum - 1 : 0u);
+        reblurSettings.diffusePrepassBlurRadius = frame.prepassBlurRadius;
+        reblurSettings.specularPrepassBlurRadius = frame.prepassBlurRadius;
+        reblurSettings.enableAntiFirefly = frame.antiFirefly;
+        result = integration.SetDenoiserSettings(ReblurIdentifier, &reblurSettings);
+    }
+    else
+    {
+        nrd::RelaxSettings relax = {};
+        relax.diffuseMaxAccumulatedFrameNum = std::min(frame.maxAccumulatedFrameNum, nrd::RELAX_MAX_HISTORY_FRAME_NUM);
+        relax.diffuseMaxFastAccumulatedFrameNum = std::min(frame.maxFastAccumulatedFrameNum, relax.diffuseMaxAccumulatedFrameNum);
+        relax.diffusePrepassBlurRadius = frame.prepassBlurRadius;
+        relax.specularMaxAccumulatedFrameNum = relax.diffuseMaxAccumulatedFrameNum;
+        relax.specularMaxFastAccumulatedFrameNum = relax.diffuseMaxFastAccumulatedFrameNum;
+        relax.specularPrepassBlurRadius = frame.prepassBlurRadius;
+        relax.enableAntiFirefly = frame.antiFirefly;
+        if (!frame.antilag)
+        {
+            relax.antilagSettings.accelerationAmount = 0.0f;
+            relax.antilagSettings.resetAmount = 0.0f;
+        }
+        result = integration.SetDenoiserSettings(RelaxIdentifier, &relax);
+    }
     if (result != nrd::Result::SUCCESS)
     {
-        error = std::string("NRD ReLAX settings: ") + ResultName(result);
+        error = std::string(reblur ? "NRD ReBLUR settings: " : "NRD ReLAX settings: ") + ResultName(result);
         return false;
     }
 
@@ -234,7 +273,19 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
     SetResource(snapshot, nrd::ResourceType::IN_VIEWZ, frame.viewZ);
     SetResource(snapshot, nrd::ResourceType::IN_NORMAL_ROUGHNESS, frame.normalRoughness);
     SetResource(snapshot, nrd::ResourceType::IN_MV, frame.motion);
-    if (sh)
+    if (specular && sh)
+    {
+        SetResource(snapshot, nrd::ResourceType::IN_SPEC_SH0, frame.in0);
+        SetResource(snapshot, nrd::ResourceType::IN_SPEC_SH1, frame.in1);
+        SetResource(snapshot, nrd::ResourceType::OUT_SPEC_SH0, frame.out0);
+        SetResource(snapshot, nrd::ResourceType::OUT_SPEC_SH1, frame.out1);
+    }
+    else if (specular)
+    {
+        SetResource(snapshot, nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, frame.in0);
+        SetResource(snapshot, nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, frame.out0);
+    }
+    else if (sh)
     {
         SetResource(snapshot, nrd::ResourceType::IN_DIFF_SH0, frame.in0);
         SetResource(snapshot, nrd::ResourceType::IN_DIFF_SH1, frame.in1);
@@ -247,9 +298,11 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
         SetResource(snapshot, nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, frame.out0);
     }
 
+    if (frame.validation) SetResource(snapshot, nrd::ResourceType::OUT_VALIDATION, frame.validation);
+
     nri::CommandBufferD3D12Desc commandBuffer = {};
     commandBuffer.d3d12CommandList = reinterpret_cast<ID3D12CommandList*>(commandList);
-    integration.DenoiseD3D12(&RelaxIdentifier, 1, commandBuffer, snapshot);
+    integration.DenoiseD3D12(&identifier, 1, commandBuffer, snapshot);
     return true;
 }
 
@@ -262,5 +315,7 @@ void Denoiser::Destroy(int view)
         g_views[i] = ViewInstance();
         if (g_giViews[i].integration) g_giViews[i].integration->Destroy();
         g_giViews[i] = ViewInstance();
+        if (g_specViews[i].integration) g_specViews[i].integration->Destroy();
+        g_specViews[i] = ViewInstance();
     }
 }

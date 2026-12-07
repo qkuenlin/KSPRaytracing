@@ -8,6 +8,9 @@
 #include "AlphaTest.hlsli"
 #include "Surface.hlsli" // InstanceEmissive: w = minus the instance's owner
 
+// The instances the view's light rays see (its constants' rayMask, set by the including shader's main; 0xFF all)
+static uint s_rayMask = 0xFF;
+
 // Point and spot lights (KSPRT_SetGILights), world space
 struct GILight
 {
@@ -57,9 +60,11 @@ float3 HitBrdf(Surface s, float3 view, float3 toLight, bool specularOn, float mi
     float3 result = s.albedo;
     if (specularOn && any(s.specular > 0.0))
     {
+        // |n.v| as Unity's BRDF (DeferredShading.shader): normals facing away from the view at grazing angles keep
+        // their specular
         float nDotL = saturate(dot(s.normal, toLight));
-        float nDotV = saturate(dot(s.normal, view));
-        if (nDotL <= 0.0 || nDotV <= 0.0)
+        float nDotV = max(abs(dot(s.normal, view)), 1e-4);
+        if (nDotL <= 0.0)
             return result;
 
         float3 h = normalize(toLight + view);
@@ -92,13 +97,13 @@ bool LightVisible(float3 position, float3 normal, float3 toLight, float distance
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     if (owner <= 0.0)
     {
-        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay);
+        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay);
         PROCEED_WITH_ALPHA_TEST(query)
         return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
     }
 
     // Every triangle as a candidate: the owner's instances are skipped, the others alpha tested
-    query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE, 0xFF, shadowRay);
+    query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE, s_rayMask, shadowRay);
     while (query.Proceed())
     {
         if (InstanceEmissive[query.CandidateInstanceIndex()].w == -owner)
@@ -110,8 +115,8 @@ bool LightVisible(float3 position, float3 normal, float3 toLight, float distance
 }
 
 // One of the lights, picked with a probability following its unshadowed light (luminance), visibility by a shadow ray,
-// divided by that probability: the light of all of them on average, shaded (HitBrdf) towards view
-float3 SampleLights(float3 position, Surface s, float3 view, bool specularOn, float u, uint count)
+// divided by that probability: the light of all of them on average, shaded (HitBrdf, minRoughness) towards view
+float3 SampleLights(float3 position, Surface s, float3 view, bool specularOn, float minRoughness, float u, uint count)
 {
     float3 normal = s.normal;
     count = min(count, 64u);
@@ -134,13 +139,13 @@ float3 SampleLights(float3 position, Surface s, float3 view, bool specularOn, fl
         if (weight <= 0.0 || (sum < target && j + 1 < count))
             continue;
 
-        return LightVisible(position, normal, toLight, distance, Lights[j].owner) ? light * HitBrdf(s, view, toLight, specularOn, GIMinRoughness) * (total / weight) : 0.0;
+        return LightVisible(position, normal, toLight, distance, Lights[j].owner) ? light * HitBrdf(s, view, toLight, specularOn, minRoughness) * (total / weight) : 0.0;
     }
     return 0.0;
 }
 
-// Every light with its own shadow ray: exact, no noise (the world debug view)
-float3 AllLights(float3 position, Surface s, float3 view, uint count)
+// Every light with its own shadow ray: exact, no noise (the world debug view, the glass mirrors)
+float3 AllLights(float3 position, Surface s, float3 view, uint count, bool specularOn = true, float minRoughness = DebugMinRoughness)
 {
     float3 normal = s.normal;
     float3 sum = 0.0;
@@ -149,7 +154,7 @@ float3 AllLights(float3 position, Surface s, float3 view, uint count)
         float3 toLight; float distance;
         float3 light = LightContribution(Lights[i], position, normal, toLight, distance);
         if (any(light > 0.0) && LightVisible(position, normal, toLight, distance, Lights[i].owner))
-            sum += light * HitBrdf(s, view, toLight, true, DebugMinRoughness);
+            sum += light * HitBrdf(s, view, toLight, specularOn, minRoughness);
     }
     return sum;
 }
