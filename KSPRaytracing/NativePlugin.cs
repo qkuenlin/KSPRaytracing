@@ -189,6 +189,8 @@ namespace KSPRaytracing
         static SetShadowParamsFn setShadowParams;
         static SetShadowCameraFn setShadowCamera;
         static SetShadowOceanFn setShadowOcean;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowRayMaskFn(int view, int mask);
+        static SetShadowRayMaskFn setShadowRayMask;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CommitShadowFrameFn(int view);
         static CommitShadowFrameFn commitShadowFrame;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowStabilizationFn(int view, int frames);
@@ -292,6 +294,7 @@ namespace KSPRaytracing
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
             setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
             setShadowOcean = GetExport<SetShadowOceanFn>(module, "KSPRT_SetShadowOcean");
+            setShadowRayMask = GetExport<SetShadowRayMaskFn>(module, "KSPRT_SetShadowRayMask");
             commitShadowFrame = GetExport<CommitShadowFrameFn>(module, "KSPRT_CommitShadowFrame");
             setShadowStabilization = GetExport<SetShadowStabilizationFn>(module, "KSPRT_SetShadowStabilization");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
@@ -564,6 +567,13 @@ namespace KSPRaytracing
 
         // Scatterer's ocean hit by the view's rays (Ocean.hlsli): the body's center in the ray traced world, the sea level
         // radius (0: none), the water's albedo (gamma space)
+        // The instances the view's rays see (RaytracingScene.Mask*), 0xFF everything
+        public static void SetShadowRayMask(int view, uint mask)
+        {
+            if (!Initialized || setShadowRayMask == null) return;
+            setShadowRayMask(view, (int)(mask & 0xFF));
+        }
+
         public static void SetShadowOcean(int view, Vector3 center, float radius, Color albedo)
         {
             if (!Initialized || setShadowOcean == null) return;

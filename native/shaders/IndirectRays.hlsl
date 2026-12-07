@@ -61,7 +61,7 @@ struct Constants
     uint flags;         // Flag*
     uint lightCount;
     uint scale;         // render pixels per traced pixel, per axis (1: full resolution)
-    uint padding;
+    uint rayMask;       // the instances the view's rays see (0: all)
     float3 cameraPos;   // world space (SPECULAR's view direction)
     float padding2;
     float4 ocean;       // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
@@ -198,6 +198,7 @@ float Smoothness(float3 surface, float4 guide)
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
+    s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
@@ -267,7 +268,7 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMax = g_Constants.maxDistance;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
     PROCEED_WITH_ALPHA_TEST(query)
 
     float3 radiance;
@@ -323,7 +324,7 @@ void main(uint3 id : SV_DispatchThreadID)
             shadowRay.TMax = g_Constants.shadowMaxDistance;
 
             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
-            shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay); // as ShadowRays
+            shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay); // as ShadowRays
             PROCEED_WITH_ALPHA_TEST(shadowQuery)
             if (shadowQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
                 sun = g_Constants.sunColor * nDotL * HitBrdf(surface, -direction, g_Constants.lightDir, specularOn, minRoughness);

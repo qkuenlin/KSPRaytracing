@@ -155,10 +155,10 @@ namespace KSPRaytracing
 
             // Our deferred reflections pass (the ray traced GI and reflections in the render) while they're applied, and
             // Deferred's SSR off while the flight camera's reflections are traced
-            DeferredLighting.Update(RaytracedShadows.Enabled && RaytracedShadows.NativeMode &&
+            DeferredLighting.Update(RaytracedShadows.Active && RaytracedShadows.NativeMode &&
                                     (RaytracedShadows.ApplyGI || RaytracedShadows.ApplyReflections));
             DeferredSSR.Update(DeferredLighting.Installed && RaytracedShadows.ReflectionsAppliedFrame[0] >= Time.frameCount - 2);
-            bool rtWater = RaytracedShadows.Enabled && !RaytracedShadows.Suspended && RaytracedShadows.SurfaceModesAvailable &&
+            bool rtWater = RaytracedShadows.Active && RaytracedShadows.SurfaceModesAvailable &&
                            RaytracedShadows.OceanReflections;
             ScattererOcean.Update(rtWater || DeferredSSR.Off, rtWater);
             IVALightmap.Update();

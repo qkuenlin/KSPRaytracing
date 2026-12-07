@@ -15,7 +15,15 @@ namespace KSPRaytracing
     // Also hosts the ray tracing world debug view (primary rays from the camera into the ray tracing world).
     public class RaytracedShadows : MonoBehaviour
     {
+        // The ray traced sun shadows (the shadow rays, Unity's cascades replaced); the rest runs without them
         public static bool Enabled = true;
+
+        // Anything ray traced wanted: the cameras' pipeline runs (the scene, the shadow event the GI, the reflections and
+        // the debug views ride on), the shadow rays only with Enabled
+        public static bool AnyWanted => Enabled || (NativeMode && (ApplyGI || ApplyReflections || GIDebugView || ReflectionsDebugView ||
+                                                                  WorldDebugView || GlassReflections || OceanReflections ||
+                                                                  NrdValidation != NrdValidationMode.Off));
+        public static bool Active => AnyWanted && !Suspended;
 
         // Master switch off (debug window): nothing traced, nothing updated, the native device released
         public static bool Suspended = false;
@@ -176,6 +184,7 @@ namespace KSPRaytracing
         public static bool PickShadowRequested; // the object casting the sun shadow at the center instead
         public static string LastPick = "";
         static bool pickingShadow;
+        static int ivaViewFrame = -100; // the IVA camera traced its shadows (its shadow caster pick then its own)
         const int PickShadowCasterFlag = 256; // WorldDebugRays.hlsl
         const int PickPrimitiveFlag = 512; // WorldDebugRays.hlsl: the center pixel's z is the triangle hit
 
@@ -587,7 +596,7 @@ namespace KSPRaytracing
             RefreshShaders();
             UpdateCameraEvents();
 
-            Light light = Enabled && !Suspended ? FindMainLight() : null;
+            Light light = Active ? FindMainLight() : null;
             if (internalSpace && (!NativeMode || InternalSpace.Instance == null || FlightGlobals.ActiveVessel == null || sunLight == null))
                 light = null;
 
@@ -682,9 +691,10 @@ namespace KSPRaytracing
                 Vector3 cameraPosition = spaceToWorld.MultiplyPoint3x4(targetCamera.transform.position);
                 float angularRadius = ComputeSunAngularRadius(cameraPosition);
                 if (!internalSpace) SunAngularRadius = angularRadius;
-                NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance, angularRadius * SunSizeScale, ShadowSamples);
+                NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance, angularRadius * SunSizeScale, Enabled ? ShadowSamples : 0);
                 NativePlugin.SetShadowCamera(nativeView, targetCamera, spaceToWorld);
                 SetOcean();
+                SetRayMask();
                 NativePlugin.SetShadowStabilization(nativeView, StabilizedFrames(lightDir));
                 if (WorldDebugView && !internalSpace) GILights.Update(cameraPosition, light); // its Lit mode shows them too
                 bool glassVisible = GlassReflections && FindVisibleGlass();
@@ -708,7 +718,7 @@ namespace KSPRaytracing
                 }
                 ReflectionsAppliedFrame[internalSpace ? 1 : 0] = reflectionsApplied ? Time.frameCount : -1;
             }
-            else
+            else if (Enabled)
             {
                 shadowCommandBuffer.SetRayTracingShaderPass(rayTracingShader, "KSPRaytracing");
                 BindStructures(shadowCommandBuffer);
@@ -719,7 +729,7 @@ namespace KSPRaytracing
                 shadowCommandBuffer.DispatchRays(rayTracingShader, ShadowRayGenName, (uint)shadowMask.width, (uint)shadowMask.height, 1, targetCamera);
             }
 
-            ShadowMaskInjector.Activate(light, shadowMask);
+            if (Enabled) ShadowMaskInjector.Activate(light, shadowMask);
 
             if (!loggedCameraInfo)
             {
@@ -732,9 +742,12 @@ namespace KSPRaytracing
             if (ShowRawMask)
                 debugCommandBuffer.Blit(shadowMask, BuiltinRenderTextureType.CameraTarget);
 
-            // The IVA camera shows the flight camera's view (RTWorldDebugOverlay), traced from the same place
-            if (WorldDebugView && debugMaterial != null && !internalSpace)
-                RecordWorldDebugView(lightDir);
+            // The IVA camera shows the flight camera's view (RTWorldDebugOverlay), traced from the same place. Its shadow
+            // caster pick is its own: from its shadow rays' origins (the flight camera's are the outside behind the cockpit)
+            bool ivaShadowPick = internalSpace && PickShadowRequested && NativeMode && debugMaterial != null;
+            if (internalSpace && NativeMode) ivaViewFrame = Time.frameCount;
+            if ((WorldDebugView && debugMaterial != null && !internalSpace) || ivaShadowPick)
+                RecordWorldDebugView(lightDir, ivaShadowPick);
             else if (NativeMode)
                 NativePlugin.SetDebugParams(nativeView, false, 0, Vector4.zero, Vector4.zero, Matrix4x4.identity, Vector3.zero, 0f, 0f);
         }
@@ -816,6 +829,15 @@ namespace KSPRaytracing
 
         // The ray traced world's ocean for this view's frame (NativePlugin.SetShadowOcean): Scatterer's, while it draws
         // it for the flight camera, at the body's radius, in its upwelling color
+        // The instances this view's rays see: the flight cameras leave the interiors out (traced at their place inside
+        // their parts, they poke through the hulls: shadows on the outside), unless the parts around the interior are
+        // hidden (IVA view: the interior stands in for them); the IVA camera sees everything
+        void SetRayMask()
+        {
+            uint mask = internalSpace || SceneSources.HideIvaShells ? 0xFFu : 0xFFu & ~RaytracingScene.MaskIVA;
+            NativePlugin.SetShadowRayMask(nativeView, mask);
+        }
+
         void SetOcean()
         {
             CelestialBody body = FlightGlobals.currentMainBody;
@@ -1164,7 +1186,8 @@ namespace KSPRaytracing
             cmd.SetRayTracingFloatParam(rayTracingShader, RTShadowHasDynamicProperty, dynamic != null ? 1f : 0f);
         }
 
-        void RecordWorldDebugView(Vector3 lightDir)
+        // pickOnly: the IVA camera's shadow caster pick (not shown)
+        void RecordWorldDebugView(Vector3 lightDir, bool pickOnly = false)
         {
             Utils.GetCameraRenderDimensions(targetCamera, out int width, out int height);
 
@@ -1176,9 +1199,10 @@ namespace KSPRaytracing
 
             Matrix4x4 proj = targetCamera.projectionMatrix;
             var projParams = new Vector4(proj[0, 0], proj[1, 1], proj[0, 2], proj[1, 2]);
-            Vector3 camPos = targetCamera.transform.position;
+            Matrix4x4 spaceToWorld = SpaceToWorld;
+            Vector3 camPos = spaceToWorld.MultiplyPoint3x4(targetCamera.transform.position);
             var camPosParam = new Vector4(camPos.x, camPos.y, camPos.z, targetCamera.nearClipPlane);
-            Matrix4x4 cameraToWorld = targetCamera.cameraToWorldMatrix;
+            Matrix4x4 cameraToWorld = spaceToWorld * targetCamera.cameraToWorldMatrix;
 
             if (NativeMode)
             {
@@ -1189,7 +1213,7 @@ namespace KSPRaytracing
                     nativeDebug = debugTexture;
                 }
 
-                pickingShadow = PickShadowRequested && NativeMode;
+                pickingShadow = PickShadowRequested && NativeMode && (internalSpace || Time.frameCount - ivaViewFrame > 1);
                 NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
             }
             else
@@ -1217,7 +1241,8 @@ namespace KSPRaytracing
             debugMaterial.SetFloat(RTDebugHasEnvironmentProperty, environment ? 1f : 0f);
             debugMaterial.SetVector(RTShadowLightDirProperty, lightDir);
 
-            debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, debugMaterial, 0);
+            if (!pickOnly)
+                debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, debugMaterial, 0);
 
             // The debug texture's w is the TLAS instance index + 1 of the hit (native backend)
             if ((PickRequested || pickingShadow) && NativeMode)
@@ -1229,6 +1254,7 @@ namespace KSPRaytracing
                                                         r => OnPickReadback(r, shadow, ray));
             }
 
+            if (pickOnly) return;
             LatestDebugMaterial = debugMaterial;
             LatestDebugFrame = Time.frameCount;
         }

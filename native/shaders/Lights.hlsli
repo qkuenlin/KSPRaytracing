@@ -8,6 +8,9 @@
 #include "AlphaTest.hlsli"
 #include "Surface.hlsli" // InstanceEmissive: w = minus the instance's owner
 
+// The instances the view's light rays see (its constants' rayMask, set by the including shader's main; 0xFF all)
+static uint s_rayMask = 0xFF;
+
 // Point and spot lights (KSPRT_SetGILights), world space
 struct GILight
 {
@@ -94,13 +97,13 @@ bool LightVisible(float3 position, float3 normal, float3 toLight, float distance
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     if (owner <= 0.0)
     {
-        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay);
+        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay);
         PROCEED_WITH_ALPHA_TEST(query)
         return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
     }
 
     // Every triangle as a candidate: the owner's instances are skipped, the others alpha tested
-    query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE, 0xFF, shadowRay);
+    query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE, s_rayMask, shadowRay);
     while (query.Proceed())
     {
         if (InstanceEmissive[query.CandidateInstanceIndex()].w == -owner)

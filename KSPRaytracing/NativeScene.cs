@@ -632,7 +632,11 @@ namespace KSPRaytracing
 
                 int a = indices[primitive * 3], b = indices[primitive * 3 + 1], c = indices[primitive * 3 + 2];
                 Vector3[] vertices = mesh.vertices;
+                // In the ray traced world (an interior: through its internal space mapping, as TryGetTransform)
                 Matrix4x4 toWorld = renderer.localToWorldMatrix;
+                InternalModel interior = renderer.GetComponentInParent<InternalModel>();
+                if (interior != null && InternalSpace.Instance != null && FlightGlobals.ActiveVessel != null)
+                    toWorld = InternalToWorld(interior) * toWorld;
                 Vector3 pa = toWorld.MultiplyPoint3x4(vertices[a]), pb = toWorld.MultiplyPoint3x4(vertices[b]), pc = toWorld.MultiplyPoint3x4(vertices[c]);
                 Vector3 normal = Vector3.Cross(pb - pa, pc - pa);
                 string text = $"\ntriangle {primitive} of {triangles} (vertices {a}, {b}, {c}), area {normal.magnitude * 0.5f:F2} m², " +
@@ -807,8 +811,10 @@ namespace KSPRaytracing
                 return false;
             }
 
+            // The renderer's exact matrix in internal space (as the IVA camera draws it): a TRS of lossyScale loses mirrored
+            // and skewed (non-uniform scale under a rotation) hierarchies, the traced interior then apart from the drawn one
             Transform t = source.renderer.transform;
-            Matrix4x4 local = Matrix4x4.TRS(t.position, t.rotation, skinned ? Vector3.one : t.lossyScale);
+            Matrix4x4 local = skinned ? Matrix4x4.TRS(t.position, t.rotation, Vector3.one) : source.renderer.localToWorldMatrix;
 
             if (!source.internalModelChecked)
             {

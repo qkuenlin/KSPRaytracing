@@ -125,7 +125,7 @@ namespace KSPRaytracing
             if (frame == Time.frameCount) return;
             frame = Time.frameCount;
             reflections.Update(want);
-            bool ggx = GGXLights && RaytracedShadows.Enabled && !RaytracedShadows.Suspended;
+            bool ggx = GGXLights && RaytracedShadows.Active;
             shading.Update(ggx);
             UpdateGlass(ggx);
         }

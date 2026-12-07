@@ -37,7 +37,7 @@ struct Constants
     uint width;
     uint height;
     uint hasPrev;          // 0: no previous frame (motion 0)
-    uint padding;
+    uint rayMask;          // the instances the view's rays see (0: all)
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
@@ -84,7 +84,7 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMax = distance * 1.02 + 0.1;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF, ray);
     PROCEED_WITH_ALPHA_TEST_SOLID_WATER(query) // the water Unity drew, not what the semi transparent RT water lets through
 
     bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;

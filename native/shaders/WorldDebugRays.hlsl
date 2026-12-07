@@ -28,7 +28,8 @@ struct Constants
     uint width;
     uint height;
     uint lightCount;        // point and spot lights (Lights.hlsli)
-    uint3 padding;          // explicit: the float4 below starts a new row anyway (Plugin.cpp's DebugConstants)
+    uint rayMask;           // the instances the view's shadow and light rays see (0: all; the camera rays see all)
+    uint2 padding;          // explicit: the float4 below starts a new row anyway (Plugin.cpp's DebugConstants)
     float4 ocean;           // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
     float4 oceanColor;      // rgb: the water's albedo
 };
@@ -65,6 +66,7 @@ float PickCode(uint instance, uint geometry)
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
+    s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 
@@ -84,7 +86,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         // Closest hit (not the first found) with the shadow pass's culling, to name the nearest occluder
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pickQuery;
-        pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, pickRay);
+        pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, pickRay);
         PROCEED_WITH_ALPHA_TEST(pickQuery)
 
         bool hit = input.w > 0.0 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -130,7 +132,7 @@ void main(uint3 id : SV_DispatchThreadID)
     shadowRay.TMax = g_Constants.shadowMaxDistance;
 
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
-    shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, shadowRay); // as ShadowRays
+    shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay); // as ShadowRays
     PROCEED_WITH_ALPHA_TEST(shadowQuery)
     float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 

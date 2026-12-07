@@ -33,10 +33,13 @@ struct Constants
     uint samples;       // rays per pixel
     uint frame;         // varies the random pattern
     uint flags;         // Flag*
-    uint2 padding;
+    uint rayMask;       // the instances the view's rays see (0: all)
+    uint padding;
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
+
+uint RayMask() { return g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF; }
 
 // Orthonormal basis around n (Duff et al. 2017)
 void Basis(float3 n, out float3 t, out float3 b)
@@ -106,7 +109,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
         // Closest occluder: its distance sets the penumbra size
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
-        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, ray);
+        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RayMask(), ray);
         PROCEED_WITH_ALPHA_TEST(query)
 
         bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -131,7 +134,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // Any hit is enough, alpha cut materials are tested. Back faces are culled where culling is enabled, terrain
         // only: both faces of everything else occlude
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
-        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, ray);
+        query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RayMask(), ray);
         PROCEED_WITH_ALPHA_TEST(query)
 
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) lit++;

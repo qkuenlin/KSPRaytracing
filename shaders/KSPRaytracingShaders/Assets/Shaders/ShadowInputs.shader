@@ -113,10 +113,19 @@ Shader "KSPRaytracing/ShadowInputs"
                 return float4(SurfaceNormal(i.uv, viewPos), 1.0 + smoothness);
             }
 
+            // The cockpit drawn at uv: its depth, and in deferred its G-buffer too (glass and other forward objects reach the
+            // depth texture through their shadow caster pass while the outside shows through them: not covered)
+            bool Covered(float2 uv)
+            {
+                if (IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv)))
+                    return false;
+                return _RTShadowUseGBufferNormals < 0.5 || dot(tex2Dlod(_CameraGBufferTexture2, float4(uv, 0.0, 0.0)).rgb, 1.0) > 0.01;
+            }
+
             float fragCoverage (v2f_img i) : SV_Target
             {
                 float2 texel = _CameraDepthTexture_TexelSize.xy * _RTIVAMaskErode;
-                if (IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv)))
+                if (!Covered(i.uv))
                     return 0.0;
                 [unroll]
                 for (int k = 0; k < 8; k++)
@@ -125,7 +134,7 @@ Shader "KSPRaytracing/ShadowInputs"
                     for (int r = 1; r <= 2; r++)
                     {
                         float2 uv = saturate(i.uv + float2(cos(angle), sin(angle)) * texel * (r * 0.5));
-                        if (IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv)))
+                        if (!Covered(uv))
                             return 0.0;
                     }
                 }
@@ -136,7 +145,7 @@ Shader "KSPRaytracing/ShadowInputs"
             {
                 if (tex2D(_RTIVAMask, i.uv).r > 0.5)
                     return float4(1.0, 0.0, 0.0, 0.4);
-                if (!IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv)))
+                if (Covered(i.uv))
                     return float4(1.0, 0.9, 0.0, 0.4);
                 return 0.0;
             }

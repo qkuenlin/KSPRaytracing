@@ -152,7 +152,8 @@ namespace
         uint32_t samples;
         uint32_t frame;
         uint32_t flags; // ShadowRays.hlsl Flag*
-        uint32_t padding[2];
+        uint32_t rayMask; // the view's instance mask (KSPRT_SetShadowRayMask)
+        uint32_t padding;
     };
 
     struct ShadowView
@@ -203,6 +204,9 @@ namespace
         // Scatterer's ocean of the frame (Ocean.hlsli, KSPRT_SetShadowOcean): center xyz, radius w (0: none); color rgb
         float ocean[4] = {};
         float oceanColor[4] = {};
+
+        // The instances its rays see (KSPRT_SetShadowRayMask)
+        uint32_t rayMask = 0xFF;
     };
 
     // Keep in sync with Guides.hlsl
@@ -214,7 +218,7 @@ namespace
         float prevViewProj[16];
         float lightDir[3];
         uint32_t debugMode;
-        uint32_t width, height, hasPrev, padding;
+        uint32_t width, height, hasPrev, rayMask;
     };
 
     // World debug view, per shadow view: primary rays from the camera into the scene, written to Unity's ARGBFloat
@@ -232,7 +236,8 @@ namespace
         uint32_t width;
         uint32_t height;
         uint32_t lightCount; // GI lights (KSPRT_SetGILights), set at the event
-        uint32_t padding[3]; // HLSL's packing: a float4 starts a 16 byte row
+        uint32_t rayMask;    // the view's instance mask for its shadow and light rays (its camera rays see everything)
+        uint32_t padding[2]; // HLSL's packing: a float4 starts a 16 byte row
         float ocean[4];      // Ocean.hlsli, set at the event
         float oceanColor[4];
     };
@@ -268,7 +273,7 @@ namespace
         uint32_t flags; // IndirectRays.hlsl Flag*
         uint32_t lightCount; // point and spot lights in the light buffer (KSPRT_SetGILights)
         uint32_t scale;      // render pixels per traced pixel, per axis (KSPRT_SetGIScale)
-        uint32_t padding;
+        uint32_t rayMask;    // the view's instance mask, set at the event
         float cameraPos[3];  // world space, set at the event (reflections' view direction)
         float padding2;
         float ocean[4];      // Ocean.hlsli: the body's center (world), the sea level radius (0: no ocean), set at the event
@@ -343,6 +348,7 @@ namespace
         bool valid = false;
         float projection[4], cameraPos[4], cameraToWorld[12], viewProj[16];
         float ocean[4] = {}, oceanColor[4] = {};
+        uint32_t rayMask = 0xFF;
         int stabilizedFrames = -1;
     };
     FrameCamera g_frameCameras[MaxShadowViews];
@@ -1780,10 +1786,12 @@ namespace
             memcpy(camera.viewProj, params.viewProj, sizeof(camera.viewProj));
             memcpy(camera.ocean, params.ocean, sizeof(camera.ocean));
             memcpy(camera.oceanColor, params.oceanColor, sizeof(camera.oceanColor));
+            camera.rayMask = params.rayMask;
+            constants.rayMask = params.rayMask;
             camera.stabilizedFrames = params.stabilizedFrames;
             g_frameInstancesWanted = slot >= 0 ? params.instancesGeneration : 0;
             constants.cosSunRadius = params.sunRadius > 0.0f ? std::cos(std::min(params.sunRadius, 0.5f)) : 1.0f;
-            constants.samples = static_cast<uint32_t>(std::clamp(params.samples, 1, 64));
+            constants.samples = static_cast<uint32_t>(std::clamp(params.samples, 0, 64)); // 0: no shadow rays (shadows off)
             static uint32_t frame = 0;
             constants.frame = frame++;
         }
@@ -4617,6 +4625,7 @@ namespace
                 guide.width = constants.width;
                 guide.height = constants.height;
                 guide.hasPrev = view.hasPrev ? 1u : 0u;
+                guide.rayMask = camera.rayMask;
                 g_commandList->writeBuffer(g_guidesConstants, &guide, sizeof(guide));
 
                 g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_guidesPipeline).addBindingSet(view.guideBindings).addBindingSet(g_textureTable));
@@ -4630,11 +4639,12 @@ namespace
         }
 
         // SIGMA denoises the single ray: the shadow rays leave the mask to SigmaResolve.hlsl
-        const bool denoise = (constants.flags & 1u) && !(constants.flags & 2u) && guidesRan && view.sigmaOutput &&
+        const bool shadowRays = constants.samples > 0;
+        const bool denoise = shadowRays && (constants.flags & 1u) && !(constants.flags & 2u) && guidesRan && view.sigmaOutput &&
                              g_resolvePipeline && !view.sigmaFailed;
         if (denoise) constants.flags |= 4u; // FlagNoMask
 
-        if (!guidesDebug)
+        if (!guidesDebug && shadowRays)
         {
             BeginSection(GpuShadows);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(view.bindings).addBindingSet(g_textureTable));
@@ -4647,6 +4657,7 @@ namespace
         {
             memcpy(debugConstants.ocean, camera.ocean, sizeof(debugConstants.ocean));
             memcpy(debugConstants.oceanColor, camera.oceanColor, sizeof(debugConstants.oceanColor));
+            debugConstants.rayMask = camera.rayMask;
             BeginSection(GpuDebug);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_debugPipeline).addBindingSet(debugView.bindings).addBindingSet(g_textureTable));
             g_commandList->setPushConstants(&debugConstants, sizeof(debugConstants));
@@ -4682,6 +4693,7 @@ namespace
             memcpy(giConstants.cameraPos, camera.cameraPos, sizeof(giConstants.cameraPos));
             memcpy(giConstants.ocean, camera.ocean, sizeof(giConstants.ocean));
             memcpy(giConstants.oceanColor, camera.oceanColor, sizeof(giConstants.oceanColor));
+            giConstants.rayMask = camera.rayMask;
             memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
 
             const GpuSection section = kind == 1 ? GpuReflections : GpuGI;
@@ -4893,6 +4905,7 @@ namespace
             memcpy(glassConstants.cameraPos, camera.cameraPos, sizeof(glassConstants.cameraPos));
             memcpy(glassConstants.ocean, camera.ocean, sizeof(glassConstants.ocean));
             memcpy(glassConstants.oceanColor, camera.oceanColor, sizeof(glassConstants.oceanColor));
+            glassConstants.rayMask = camera.rayMask;
             memcpy(glassConstants.lightDir, g_glassLightDir[index], sizeof(glassConstants.lightDir));
             BeginSection(GpuGlass);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIMirror]).addBindingSet(glassView.bindings).addBindingSet(g_textureTable));
@@ -5152,6 +5165,15 @@ KSPRT_EXPORT void KSPRT_SetShadowOcean(int view, float centerX, float centerY, f
     const float color[4] = { r, g, b, 0.0f };
     memcpy(request.ocean, ocean, sizeof(request.ocean));
     memcpy(request.oceanColor, color, sizeof(request.oceanColor));
+}
+
+// The instances the view's rays see (main thread, before KSPRT_CommitShadowFrame): an instance mask (NativeScene's
+// categories), 0xFF everything. The flight cameras leave the interiors out (they poke through their parts' hulls).
+KSPRT_EXPORT void KSPRT_SetShadowRayMask(int view, int mask)
+{
+    if (view < 0 || view >= MaxShadowViews) return;
+    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    g_shadowRequests[view].rayMask = static_cast<uint32_t>(mask) & 0xFF;
 }
 
 // Snapshots the view's current parameters and camera for this frame's render event, returns the slot to pass with it
