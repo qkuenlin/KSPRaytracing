@@ -48,7 +48,7 @@ Shader "KSPRaytracing/GlassComposite"
                 {
                     float3 up = normalize(position - _RTOceanPlanetCenter.xyz);
                     float sigmaV = sqrt(max(normal.w - 2.0, 0.0));
-                    float mean = MeanFresnel(saturate(dot(view, up)), sigmaV);
+                    float mean = MeanFresnel(abs(dot(view, up)), sigmaV); // from under the water too (its underside)
                     float water = saturate(_RTWaterReflectance + (1.0 - _RTWaterReflectance) * mean);
                     return float4(max(reflection.rgb, 0.0) * water, water);
                 }
