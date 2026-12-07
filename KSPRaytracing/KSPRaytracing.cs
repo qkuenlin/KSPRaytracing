@@ -650,14 +650,23 @@ namespace KSPRaytracing
             RaytracedShadows.Enabled = Toggle("Ray traced shadows", RaytracedShadows.Enabled);
             ShadowMaskInjector.Replace = Toggle("Replace the shadow cascades (off: combined with them)", ShadowMaskInjector.Replace);
 
-            if (!RaytracedShadows.NativeMode)
-                return;
+            if (RaytracedShadows.NativeMode)
+            {
+                Section("Denoiser");
+                bool sigma = Toggle("SIGMA denoiser (one ray per pixel)", NativePlugin.Sigma);
+                if (sigma != NativePlugin.Sigma) NativePlugin.Sigma = sigma;
 
-            Section("Denoiser");
-            bool sigma = Toggle("SIGMA denoiser (one ray per pixel)", NativePlugin.Sigma);
-            if (sigma != NativePlugin.Sigma) NativePlugin.Sigma = sigma;
+                DrawSoftShadowSettings();
+            }
 
-            DrawSoftShadowSettings();
+            Section("Debug");
+            RaytracedShadows.ShowRawMask = Toggle("Raw RT shadow mask", RaytracedShadows.ShowRawMask);
+            if (RaytracedShadows.NativeMode)
+            {
+                string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
+                int guides = CycleIndex("Denoiser guides", guideViews, NativePlugin.GuideDebugMode);
+                if (guides != NativePlugin.GuideDebugMode) NativePlugin.GuideDebugMode = guides;
+            }
         }
 
         void DrawRTGITab()
@@ -757,6 +766,7 @@ namespace KSPRaytracing
             }
             if (RaytracedShadows.GlassReflections || RaytracedShadows.OceanReflections)
             {
+                RaytracedShadows.GlassResolution = Cycle("Glass and water resolution (traced)", RaytracedShadows.GlassResolution);
                 bool glassDebug = Toggle("Show the glass and water reflections alone", RaytracedShadows.GlassDebugView);
                 if (glassDebug && !RaytracedShadows.GlassDebugView) RaytracedShadows.GIDebugView = RaytracedShadows.ReflectionsDebugView = false; // one at a time
                 RaytracedShadows.GlassDebugView = glassDebug;
@@ -814,20 +824,8 @@ namespace KSPRaytracing
                 }
             }
 
-            Section("Shadows");
-            RaytracedShadows.ShowRawMask = Toggle("Raw RT shadow mask", RaytracedShadows.ShowRawMask);
-            if (RaytracedShadows.NativeMode)
-            {
-                string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
-                int guides = CycleIndex("Denoiser guides", guideViews, NativePlugin.GuideDebugMode);
-                if (guides != NativePlugin.GuideDebugMode) NativePlugin.GuideDebugMode = guides;
-            }
-
-            if (RaytracedShadows.NativeMode)
-            {
-                Section("GI");
-                GUILayout.Label("The GI debug view is in the RTGI tab");
-            }
+            Section("Shadows, GI, reflections");
+            GUILayout.Label("Their debug views are in their own tabs");
 
             if (NativePlugin.Initialized)
             {

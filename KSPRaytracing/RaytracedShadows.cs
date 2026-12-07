@@ -97,7 +97,10 @@ namespace KSPRaytracing
         // RTGI resolution: the value is render pixels per traced pixel, per axis (KSPRT_SetGIScale, any integer up to 8)
         public enum GIResolutionMode { Full = 1, Quarter = 2, Sixteenth = 4 }
         public static GIResolutionMode GIResolution = GIResolutionMode.Quarter;
-        public static GIResolutionMode ReflectionsResolution = GIResolutionMode.Full; // the RT reflections' own
+        public static GIResolutionMode ReflectionsResolution = GIResolutionMode.Quarter; // the RT reflections' own
+        // The glass and water mirror rays' own (RecordGlass: traced at this scale from the full resolution glass G-buffer,
+        // GlassComposite.shader upsamples)
+        public static GIResolutionMode GlassResolution = GIResolutionMode.Quarter;
         public static GIDenoiserMode GIDenoiser = GIDenoiserMode.ReBLURSH;
         public static int GIAccumulatedFrames = 30;
         public static float GIPrepassBlur = 30f;
@@ -837,7 +840,10 @@ namespace KSPRaytracing
 
             UpdateEnvironment(true); // done already when RecordGI traced something this frame
             int width = inputTexture.width, height = inputTexture.height;
-            if (glassOutput == null || glassOutput.width != width || glassOutput.height != height)
+            int glassScale = Mathf.Max((int)GlassResolution, 1);
+            int traceWidth = (width + glassScale - 1) / glassScale, traceHeight = (height + glassScale - 1) / glassScale;
+            if (glassOutput == null || glassPositions.width != width || glassPositions.height != height ||
+                glassOutput.width != traceWidth || glassOutput.height != traceHeight)
             {
                 Utils.ReleaseRenderTexture(ref glassPositions);
                 Utils.ReleaseRenderTexture(ref glassNormals);
@@ -845,7 +851,8 @@ namespace KSPRaytracing
                 Utils.ReleaseRenderTexture(ref glassOutput);
                 glassPositions = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBFloat, false);
                 glassNormals = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBHalf, false);
-                glassOutput = Utils.CreateRenderTexture(width, height, RenderTextureFormat.ARGBHalf, true);
+                glassOutput = Utils.CreateRenderTexture(traceWidth, traceHeight, RenderTextureFormat.ARGBHalf, true);
+                glassOutput.filterMode = FilterMode.Bilinear; // the composite's upsampling (coverage weighted)
                 glassDepth = new RenderTexture(width, height, 24, RenderTextureFormat.Depth) { antiAliasing = 1 };
                 glassDepth.Create();
             }

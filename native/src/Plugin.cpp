@@ -369,6 +369,7 @@ namespace
         SharedTexture output, environment, positions, normals;
         nvrhi::BindingSetHandle bindings;
         uint32_t boundVersion = 0;
+        uint32_t scale = 1; // G-buffer pixels per traced pixel, per axis (RaytracedShadows.GlassResolution)
     };
 
     struct GlassViewRequest
@@ -4081,15 +4082,20 @@ namespace
                 CreateSharedTexture(adopted.positions, false, name + " positions", view.positions) &&
                 CreateSharedTexture(adopted.normals, false, name + " normals", view.normals))
             {
-                if (view.positions.width != view.output.width || view.positions.height != view.output.height ||
-                    view.normals.width != view.output.width || view.normals.height != view.output.height)
+                // The output at the G-buffer's size divided by an integer scale (rounded up): the trace's resolution
+                const uint32_t scale = std::max<uint32_t>(1, view.output.width ? view.positions.width / view.output.width : 1);
+                if (view.normals.width != view.positions.width || view.normals.height != view.positions.height ||
+                    (view.positions.width + scale - 1) / scale != view.output.width ||
+                    (view.positions.height + scale - 1) / scale != view.output.height)
                 {
-                    Log(name + ": the positions, normals and output differ in size, not traced");
+                    Log(name + ": the positions, normals and output sizes don't match, not traced");
                     view = GlassView();
                 }
                 else
                 {
-                    Log(name + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " textures created");
+                    view.scale = scale;
+                    Log(name + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) +
+                        " textures created (1/" + std::to_string(scale) + " of the G-buffer per axis)");
                 }
             }
             else
@@ -4104,7 +4110,7 @@ namespace
 
         constants.width = view.output.width;
         constants.height = view.output.height;
-        constants.scale = 1;
+        constants.scale = view.scale;
         constants.mode = 0;
         constants.flags = 0;
         static uint32_t frames[MaxShadowViews] = {};
