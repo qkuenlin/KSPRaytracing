@@ -2,6 +2,11 @@
 // surface normal and towards the light to avoid self-intersection, w = linear view depth (0 on sky).
 // Pass 1, guides for the native passes (NRD, RTGI, RT reflections): world space normal, w = 1 + smoothness (0 on sky;
 // smoothness from the gbuffer in deferred rendering, 0 in forward).
+// Pass 2, the IVA camera's coverage (RaytracedShadows.MaskBehindIVA): 1 where the cockpit covers the pixel and every
+// pixel within _RTIVAMaskErode of it (a margin for the head moving: read by the flight cameras the next frame), else 0.
+// The flight cameras read it as sky (_RTIVAMaskOn): no shadow, GI or reflection rays, skipped by the denoisers.
+// Pass 3, pass 2's debug view (RaytracedShadows.ShowIVAMask), over the IVA camera's image: red where the outside isn't
+// traced, yellow on the cockpit's margin (the outside traced behind it), the windows untinted.
 // Normals come from the gbuffer in deferred rendering (rotated from the camera's space: internal space for the IVA
 // camera), and are reconstructed from neighbouring depths in forward.
 Shader "KSPRaytracing/ShadowInputs"
@@ -22,6 +27,9 @@ Shader "KSPRaytracing/ShadowInputs"
             float4 _RTShadowBias;             // x = constant normal bias, y = normal bias per meter of depth, z = light bias per meter of depth
             float _RTShadowUseGBufferNormals; // 1 in deferred, 0 in forward
             float4x4 _RTShadowNormalToWorld;  // the gbuffer's space to world (identity, or internal space to world)
+            sampler2D _RTIVAMask;             // pass 2's output, the previous frame's
+            float _RTIVAMaskOn;               // 1: covered pixels read as sky (the flight cameras in IVA)
+            float _RTIVAMaskErode;            // pass 2's margin, pixels
 
             bool IsSky(float zdepth)
             {
@@ -36,7 +44,7 @@ Shader "KSPRaytracing/ShadowInputs"
             float3 ViewPos(float2 uv, out float eyeDepth, out bool sky)
             {
                 float zdepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
-                sky = IsSky(zdepth);
+                sky = IsSky(zdepth) || (_RTIVAMaskOn > 0.5 && tex2D(_RTIVAMask, uv).r > 0.5);
                 eyeDepth = LinearEyeDepth(zdepth);
 
                 float2 ndc = uv * 2.0 - 1.0;
@@ -104,6 +112,34 @@ Shader "KSPRaytracing/ShadowInputs"
                     ? RemapSmoothness(tex2D(_CameraGBufferTexture1, i.uv).a, tex2D(_CameraGBufferTexture0, i.uv).rgb) : 0.0;
                 return float4(SurfaceNormal(i.uv, viewPos), 1.0 + smoothness);
             }
+
+            float fragCoverage (v2f_img i) : SV_Target
+            {
+                float2 texel = _CameraDepthTexture_TexelSize.xy * _RTIVAMaskErode;
+                if (IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv)))
+                    return 0.0;
+                [unroll]
+                for (int k = 0; k < 8; k++)
+                {
+                    float angle = k * (UNITY_PI / 4.0);
+                    for (int r = 1; r <= 2; r++)
+                    {
+                        float2 uv = saturate(i.uv + float2(cos(angle), sin(angle)) * texel * (r * 0.5));
+                        if (IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv)))
+                            return 0.0;
+                    }
+                }
+                return 1.0;
+            }
+
+            float4 fragCoverageDebug (v2f_img i) : SV_Target
+            {
+                if (tex2D(_RTIVAMask, i.uv).r > 0.5)
+                    return float4(1.0, 0.0, 0.0, 0.4);
+                if (!IsSky(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv)))
+                    return float4(1.0, 0.9, 0.0, 0.4);
+                return 0.0;
+            }
     ENDCG
 
     SubShader
@@ -128,6 +164,31 @@ Shader "KSPRaytracing/ShadowInputs"
             CGPROGRAM
             #pragma vertex vert_img
             #pragma fragment fragGuide
+            #pragma target 5.0
+            ENDCG
+        }
+
+        // Pass 2: the IVA camera's coverage (see the top)
+        Pass
+        {
+            ZTest Always Cull Off ZWrite Off
+
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment fragCoverage
+            #pragma target 5.0
+            ENDCG
+        }
+
+        // Pass 3: pass 2's debug view (see the top)
+        Pass
+        {
+            ZTest Always Cull Off ZWrite Off
+            Blend SrcAlpha OneMinusSrcAlpha
+
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment fragCoverageDebug
             #pragma target 5.0
             ENDCG
         }

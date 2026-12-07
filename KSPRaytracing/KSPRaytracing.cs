@@ -652,6 +652,14 @@ namespace KSPRaytracing
 
             if (RaytracedShadows.NativeMode)
             {
+                RaytracedShadows.MaskBehindIVA = Toggle("IVA: skip the outside behind the cockpit (all RT passes)", RaytracedShadows.MaskBehindIVA);
+                if (RaytracedShadows.MaskBehindIVA)
+                {
+                    if (RaytracedShadows.IVAMaskActive)
+                        GUILayout.Label("Masked this frame");
+                    RaytracedShadows.ShowIVAMask = Toggle("Show the IVA mask (red: outside skipped, yellow: margin)", RaytracedShadows.ShowIVAMask);
+                }
+
                 Section("Denoiser");
                 bool sigma = Toggle("SIGMA denoiser (one ray per pixel)", NativePlugin.Sigma);
                 if (sigma != NativePlugin.Sigma) NativePlugin.Sigma = sigma;

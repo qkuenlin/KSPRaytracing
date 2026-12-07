@@ -100,6 +100,18 @@ namespace KSPRaytracing
         public static GIResolutionMode ReflectionsResolution = GIResolutionMode.Quarter; // the RT reflections' own
         // The glass and water mirror rays' own (RecordGlass: traced at this scale from the full resolution glass G-buffer,
         // GlassComposite.shader upsamples)
+        // IVA: the flight cameras' pixels the cockpit covers (the IVA camera's coverage, the previous frame's, with a margin:
+        // ShadowInputs.shader pass 2) read as sky: no shadow, GI or reflection rays there, skipped by the denoisers
+        public static bool MaskBehindIVA = true;
+        public static bool ShowIVAMask = false; // its debug view, over the IVA camera's image
+        const float IVAMaskErode = 6f; // pixels
+        static RenderTexture ivaCoverage;
+        static int ivaCoverageFrame = -100;
+        static readonly int RTIVAMaskProperty = Shader.PropertyToID("_RTIVAMask");
+        static readonly int RTIVAMaskOnProperty = Shader.PropertyToID("_RTIVAMaskOn");
+        static readonly int RTIVAMaskErodeProperty = Shader.PropertyToID("_RTIVAMaskErode");
+        public static bool IVAMaskActive { get; private set; }
+
         public static GIResolutionMode GlassResolution = GIResolutionMode.Quarter;
         public static GIDenoiserMode GIDenoiser = GIDenoiserMode.ReBLURSH;
         public static int GIAccumulatedFrames = 30;
@@ -632,9 +644,30 @@ namespace KSPRaytracing
                 // The albedo, for the hull windows (SmoothnessRemap.cginc)
                 shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture0Property, BuiltinRenderTextureType.GBuffer0);
             }
+            bool ivaMask = !internalSpace && MaskBehindIVA && NativeMode && ivaCoverage != null && Time.frameCount - ivaCoverageFrame == 1;
+            if (!internalSpace) IVAMaskActive = ivaMask;
+            if (ivaMask) shadowCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
+            shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, ivaMask ? 1f : 0f);
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
+            shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, 0f);
+            if (internalSpace && MaskBehindIVA && NativeMode && inputsMaterial.passCount > 2)
+            {
+                if (ivaCoverage == null || ivaCoverage.width != inputTexture.width || ivaCoverage.height != inputTexture.height)
+                {
+                    Utils.ReleaseRenderTexture(ref ivaCoverage);
+                    ivaCoverage = Utils.CreateRenderTexture(inputTexture.width, inputTexture.height, RenderTextureFormat.R8, false);
+                }
+                shadowCommandBuffer.SetGlobalFloat(RTIVAMaskErodeProperty, IVAMaskErode);
+                shadowCommandBuffer.Blit(null, ivaCoverage, inputsMaterial, 2);
+                ivaCoverageFrame = Time.frameCount;
+                if (ShowIVAMask && inputsMaterial.passCount > 3)
+                {
+                    debugCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
+                    debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, inputsMaterial, 3);
+                }
+            }
 
             if (NativeMode)
             {
@@ -1234,7 +1267,10 @@ namespace KSPRaytracing
             }
 
             if (--activeComponents == 0)
+            {
                 ShadowMaskInjector.Release();
+                Utils.ReleaseRenderTexture(ref ivaCoverage);
+            }
 
             Utils.ReleaseRenderTexture(ref inputTexture);
             Utils.ReleaseRenderTexture(ref shadowMask);
