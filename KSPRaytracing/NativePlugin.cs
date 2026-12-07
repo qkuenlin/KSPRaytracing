@@ -162,6 +162,7 @@ namespace KSPRaytracing
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
         delegate void SetSplitIndirectFn(int enabled);
+        delegate void SetGICheckerboardFn(int mask);
         delegate void SetScreenTraceFn(int enabled, int steps, float maxDistance, float thickness, int emission);
         delegate void SetScreenMaterialFn(int view, IntPtr albedoTexture, IntPtr specularTexture);
 
@@ -235,6 +236,7 @@ namespace KSPRaytracing
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
         static SetSplitIndirectFn setSplitIndirect;
+        static SetGICheckerboardFn setGICheckerboard;
         static SetScreenTraceFn setScreenTrace;
         static SetScreenMaterialFn setScreenMaterial;
         static SetGIScaleFn setGIScale;
@@ -337,6 +339,7 @@ namespace KSPRaytracing
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
+            setGICheckerboard = GetExport<SetGICheckerboardFn>(module, "KSPRT_SetGICheckerboard");
             setScreenTrace = GetExport<SetScreenTraceFn>(module, "KSPRT_SetScreenTrace");
             setScreenMaterial = GetExport<SetScreenMaterialFn>(module, "KSPRT_SetScreenMaterial");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
@@ -537,6 +540,12 @@ namespace KSPRaytracing
         public static void SetSplitIndirect(bool enabled)
         {
             if (Initialized && setSplitIndirect != null) setSplitIndirect(enabled ? 1 : 0);
+        }
+
+        // Checkerboard rays (denoised only): half the pixels traced each frame, NRD reconstructs the others
+        public static void SetGICheckerboard(bool gi, bool reflections)
+        {
+            if (Initialized && setGICheckerboard != null) setGICheckerboard((gi ? 1 : 0) | (reflections ? 2 : 0));
         }
 
         // Screen space trace before the ray tracing (the split trace pass)

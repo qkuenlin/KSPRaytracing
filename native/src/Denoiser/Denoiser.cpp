@@ -243,6 +243,7 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
         reblurSettings.diffusePrepassBlurRadius = frame.prepassBlurRadius;
         reblurSettings.specularPrepassBlurRadius = frame.prepassBlurRadius;
         reblurSettings.enableAntiFirefly = frame.antiFirefly;
+        reblurSettings.checkerboardMode = frame.checkerboard ? nrd::CheckerboardMode::BLACK : nrd::CheckerboardMode::OFF;
         result = integration.SetDenoiserSettings(ReblurIdentifier, &reblurSettings);
     }
     else
@@ -255,6 +256,7 @@ bool Denoiser::DenoiseGI(int view, ID3D12Device* device, ID3D12CommandQueue* que
         relax.specularMaxFastAccumulatedFrameNum = relax.diffuseMaxFastAccumulatedFrameNum;
         relax.specularPrepassBlurRadius = frame.prepassBlurRadius;
         relax.enableAntiFirefly = frame.antiFirefly;
+        relax.checkerboardMode = frame.checkerboard ? nrd::CheckerboardMode::BLACK : nrd::CheckerboardMode::OFF;
         if (!frame.antilag)
         {
             relax.antilagSettings.accelerationAmount = 0.0f;

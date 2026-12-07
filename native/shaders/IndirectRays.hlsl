@@ -26,6 +26,8 @@
 // dispatch, PASS_TRACE ray traces the queued rays only.
 // Below the render resolution (scale > 1): one ray per scale x scale block, from the block's center pixel
 // (TraceSource), everything written at the trace resolution, GIUpsample.hlsl brings it to the render resolution.
+// Checkerboard (checkerboard, denoised only): one pixel of each horizontal pair traced per frame (CheckerPixel), the
+// denoiser's inputs packed into its left half (NRD's checkerboardMode), NRD reconstructs the others.
 
 #if defined(DIFFUSE) + defined(SPECULAR) + defined(MIRROR) != 1
 #error IndirectRays.hlsl: define one of DIFFUSE, SPECULAR or MIRROR
@@ -94,6 +96,8 @@ struct Constants
     uint ssSteps;        // its samples along the ray
     float ssThickness;   // a hit: at most this fraction of the depth behind the depth buffer
     uint ssFlags;        // Ss*: PASS_TRACE's screen space trace (0: off)
+    uint checkerboard;   // 0: every pixel; else 1 | (the traced column's parity on even rows) << 1 (CheckerPixel)
+    uint3 padding3;
 };
 
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
@@ -125,6 +129,20 @@ static const uint ModeHitAmbient = 8;  // the sky and reflection probe on the su
 #endif
 
 ConstantBuffer<Constants> g_Constants : register(b0);
+
+// Checkerboard (denoised only, NRD's checkerboardMode): half the pixels traced each frame, one per horizontal pair,
+// alternating between rows and frames. The dispatch covers the pairs (a cell: x = the pair), the noisy inputs and the
+// hit record are packed per cell (NRD: the left half), the rest (Input, Output, the noise) per pixel.
+uint2 CheckerPixel(uint2 cell)
+{
+    if ((g_Constants.checkerboard & 1) == 0)
+        return cell;
+    return uint2(cell.x * 2 + ((cell.y ^ (g_Constants.checkerboard >> 1)) & 1), cell.y);
+}
+uint2 Cell(uint2 pixel)
+{
+    return (g_Constants.checkerboard & 1) != 0 ? uint2(pixel.x >> 1, pixel.y) : pixel;
+}
 
 static bool s_water = false;     // the pixel is on the water (SPECULAR, ModeSmoothness), for Write
 static float s_viewZ = 0.0;      // the pixel's linear view depth, for Write (ReBLUR's hit distance normalization)
@@ -186,6 +204,14 @@ float3 EnvironmentBrdf(float3 specular, float perceptualRoughness, float nDotV)
     return specular * ab.x + ab.y;
 }
 
+// The traced pixel's source in the render resolution inputs: its block's center (GIUpsample.hlsl's convention)
+uint2 TraceSource(uint2 id)
+{
+    uint2 inputSize;
+    Input.GetDimensions(inputSize.x, inputSize.y);
+    return min(id * g_Constants.scale + g_Constants.scale / 2, inputSize - 1);
+}
+
 void Write(uint2 pixel, float3 radiance, float hitDist, float3 direction, bool valid)
 {
     if ((g_Constants.flags & FlagDenoise) == 0)
@@ -201,6 +227,18 @@ void Write(uint2 pixel, float3 radiance, float hitDist, float3 direction, bool v
 
     // The traced pixels (and the water) for GIResolve.hlsl (the color is left as it was: shown if the denoiser fails)
     Output[pixel] = float4(Output[pixel].rgb, valid ? (s_water ? 2.0 : 1.0) : 0.0);
+    if (g_Constants.checkerboard & 1)
+    {
+        // The pair's other pixel (not traced this frame, NRD fills it in): its sky test, the water flag of this one
+        uint2 other = uint2(pixel.x ^ 1, pixel.y);
+        if (other.x < g_Constants.width)
+        {
+            uint2 source = TraceSource(other);
+            float4 guide = Guide[source];
+            bool otherValid = Input[source].w > 0.0 && guide.w > 0.0 && dot(guide.xyz, guide.xyz) >= 1e-6;
+            Output[other] = float4(Output[other].rgb, otherValid ? (s_water ? 2.0 : 1.0) : 0.0);
+        }
+    }
 
     // Sky pixels: ignored by the denoiser (view depth beyond its range)
     float3 linearRadiance = valid ? pow(max(radiance, 0.0), 2.2) : 0.0;
@@ -209,15 +247,15 @@ void Write(uint2 pixel, float3 radiance, float hitDist, float3 direction, bool v
     if (g_Constants.flags & FlagReblur)
     {
         float normHitDist = valid ? REBLUR_FrontEnd_GetNormHitDist(hitDist, s_viewZ, ReblurHitDistParams, s_roughness) : 0.0;
-        RelaxIn0[pixel] = sh ? REBLUR_FrontEnd_PackSh(linearRadiance, normHitDist, direction, sh1, true)
+        RelaxIn0[Cell(pixel)] = sh ? REBLUR_FrontEnd_PackSh(linearRadiance, normHitDist, direction, sh1, true)
                              : REBLUR_FrontEnd_PackRadianceAndNormHitDist(linearRadiance, normHitDist, true);
     }
     else
     {
-        RelaxIn0[pixel] = sh ? RELAX_FrontEnd_PackSh(linearRadiance, hitDist, direction, sh1, true)
+        RelaxIn0[Cell(pixel)] = sh ? RELAX_FrontEnd_PackSh(linearRadiance, hitDist, direction, sh1, true)
                              : RELAX_FrontEnd_PackRadianceAndHitDist(linearRadiance, hitDist, true);
     }
-    if (sh) RelaxIn1[pixel] = sh1;
+    if (sh) RelaxIn1[Cell(pixel)] = sh1;
 }
 
 // The pixel's smoothness: the G-buffer's, 1 on the water (its G-buffer smoothness is the one below it; sets s_water)
@@ -241,13 +279,6 @@ float2 PixelNoise(uint2 id)
     return frac(BlueNoise[noisePixel & 63] + R2Step * (float)(g_Constants.frame & 31));
 }
 
-// The traced pixel's source in the render resolution inputs: its block's center (GIUpsample.hlsl's convention)
-uint2 TraceSource(uint2 id)
-{
-    uint2 inputSize;
-    Input.GetDimensions(inputSize.x, inputSize.y);
-    return min(id * g_Constants.scale + g_Constants.scale / 2, inputSize - 1);
-}
 
 // The light a hit sends back along the ray: the sun (ray traced shadow) plus its emission, one of the lights and the
 // environment's prefiltered levels. origin, direction: the ray's; t: the hit's distance; u: the pixel's noise.
@@ -344,18 +375,18 @@ static const uint HitSourceFallback = 2; // ray traced after the screen trace ga
 
 void StoreHit(uint2 pixel, float3 direction, float t, Surface s, uint source)
 {
-    HitA[pixel] = float4(direction, t);
+    HitA[Cell(pixel)] = float4(direction, t);
     float pixelInfo = s_roughness + (s_water ? 2.0 : 0.0);
-    HitB[pixel] = uint4(PackHalves(s.normal.x, s.normal.y), PackHalves(s.normal.z, s.smoothness),
+    HitB[Cell(pixel)] = uint4(PackHalves(s.normal.x, s.normal.y), PackHalves(s.normal.z, s.smoothness),
                         PackHalves(s.albedo.r, s.albedo.g), PackHalves(s.albedo.b, pixelInfo));
-    HitC[pixel] = uint4(PackHalves(s.specular.r, s.specular.g), PackHalves(s.specular.b, s.emissive.r),
+    HitC[Cell(pixel)] = uint4(PackHalves(s.specular.r, s.specular.g), PackHalves(s.specular.b, s.emissive.r),
                         PackHalves(s.emissive.g, s.emissive.b), source);
 }
 
 Surface LoadHit(uint2 pixel)
 {
-    uint4 b = HitB[pixel];
-    uint4 c = HitC[pixel];
+    uint4 b = HitB[Cell(pixel)];
+    uint4 c = HitC[Cell(pixel)];
     float2 b0 = UnpackHalves(b.x), b1 = UnpackHalves(b.y), b2 = UnpackHalves(b.z), b3 = UnpackHalves(b.w);
     float2 c0 = UnpackHalves(c.x), c1 = UnpackHalves(c.y), c2 = UnpackHalves(c.z);
     Surface s;
@@ -390,14 +421,15 @@ void main()
 void main(uint3 id : SV_DispatchThreadID)
 {
     s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
-    if (id.x >= g_Constants.width || id.y >= g_Constants.height)
+    const uint2 pixel = CheckerPixel(id.xy);
+    if (pixel.x >= g_Constants.width || pixel.y >= g_Constants.height)
         return;
 
-    float4 a = HitA[id.xy];
+    float4 a = HitA[Cell(pixel)];
     if (a.w < HitMiss - 0.5)
         return; // sky: written by the trace pass
 
-    float4 input = Input[TraceSource(id.xy)];
+    float4 input = Input[TraceSource(pixel)];
     s_viewZ = input.w;
     float3 direction = a.xyz;
     float3 radiance;
@@ -406,18 +438,18 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         // Screen hit: green, ray traced after the screen trace: orange, ray traced alone: red, missed: blue (darker
         // after the screen trace)
-        uint source = HitC[id.xy].w;
+        uint source = HitC[Cell(pixel)].w;
         float3 color = a.w < 0.0 ? (source == HitSourceFallback ? float3(0.0, 0.0, 0.5) : float3(0.0, 0.3, 1.0))
                      : source == HitSourceScreen ? float3(0.1, 1.0, 0.1) : source == HitSourceFallback ? float3(1.0, 0.5, 0.0) : float3(1.0, 0.0, 0.0);
         s_water = false;
         s_roughness = 1.0;
-        Write(id.xy, color, max(a.w, 0.0), direction, true);
+        Write(pixel, color, max(a.w, 0.0), direction, true);
         return;
     }
     if (a.w < 0.0)
     {
         // The pixel's state without a surface: the record's B still holds it
-        float2 info = UnpackHalves(HitB[id.xy].w);
+        float2 info = UnpackHalves(HitB[Cell(pixel)].w);
         s_water = info.y >= 1.5;
         s_roughness = info.y - (s_water ? 2.0 : 0.0);
         radiance = SampleEnvironment(direction);
@@ -425,11 +457,11 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        Surface surface = LoadHit(id.xy);
-        radiance = ShadeHit(surface, input.xyz, direction, a.w, PixelNoise(id.xy));
+        Surface surface = LoadHit(pixel);
+        radiance = ShadeHit(surface, input.xyz, direction, a.w, PixelNoise(pixel));
         hitDist = a.w;
     }
-    Write(id.xy, radiance, hitDist, direction, true);
+    Write(pixel, radiance, hitDist, direction, true);
 }
 #else
 
@@ -583,8 +615,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
 {
     s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
 
-    // The pixel: the dispatch's, or with the screen trace on, the trace pass's queued ray (and where it starts)
-    uint2 pixel = id.xy;
+    // The pixel: the dispatch's (CheckerPixel), or with the screen trace on, the trace pass's queued ray (and where it starts)
+    uint2 pixel = CheckerPixel(id.xy);
 #ifdef PASS_TRACE
     const bool queued = (g_Constants.ssFlags & SsEnabled) != 0;
     float tStart = 0.0;
@@ -599,7 +631,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
     }
     else
 #endif
-    if (id.x >= g_Constants.width || id.y >= g_Constants.height)
+    if (pixel.x >= g_Constants.width || pixel.y >= g_Constants.height)
         return;
 
     uint2 source = TraceSource(pixel);
@@ -609,7 +641,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
     {
         Write(pixel, 0.0, 0.0, float3(0.0, 0.0, 1.0), false);
 #if defined(PASS_SCREEN) || defined(PASS_TRACE)
-        HitA[pixel] = float4(0.0, 0.0, 1.0, HitNone);
+        HitA[Cell(pixel)] = float4(0.0, 0.0, 1.0, HitNone);
 #endif
         return;
     }
@@ -638,8 +670,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
     if (queued)
     {
         // The screen pass's ray and pixel state (HitA, HitB w)
-        direction = HitA[pixel].xyz;
-        float info = UnpackHalves(HitB[pixel].w).y;
+        direction = HitA[Cell(pixel)].xyz;
+        float info = UnpackHalves(HitB[Cell(pixel)].w).y;
         s_water = info >= 1.5;
         s_roughness = info - (s_water ? 2.0 : 0.0);
         origin = input.xyz;
@@ -697,8 +729,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
             rayStart = 0.0;
 
         // The ray and the pixel's state for the trace pass, then the queue (one atomic per wave)
-        HitA[pixel] = float4(direction, HitMiss);
-        HitB[pixel] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
+        HitA[Cell(pixel)] = float4(direction, HitMiss);
+        HitB[Cell(pixel)] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
         uint count = WaveActiveCountBits(true);
         uint base = 0;
         if (WaveIsFirstLane())
@@ -726,9 +758,9 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
     if (!sceneHit && !oceanHit)
     {
         // No surface: B keeps the pixel's state for the shade pass
-        HitA[pixel] = float4(direction, HitMiss);
-        HitB[pixel] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
-        HitC[pixel] = uint4(0, 0, 0, hitSource);
+        HitA[Cell(pixel)] = float4(direction, HitMiss);
+        HitB[Cell(pixel)] = uint4(0, 0, 0, PackHalves(0.0, s_roughness + (s_water ? 2.0 : 0.0)));
+        HitC[Cell(pixel)] = uint4(0, 0, 0, hitSource);
         return;
     }
 #endif

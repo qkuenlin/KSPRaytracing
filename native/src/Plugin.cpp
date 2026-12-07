@@ -291,6 +291,8 @@ namespace
         uint32_t ssSteps;
         float ssThickness;
         uint32_t ssFlags;    // IndirectRays.hlsl Ss*, 0: off
+        uint32_t checkerboard; // IndirectRays.hlsl's checkerboard: 0 off, 1 | (the first column's parity on even rows) << 1
+        uint32_t padding3[3];
     };
 
     // GIResolve.hlsl
@@ -348,6 +350,8 @@ namespace
         int relaxMode = 0;         // of the history, 0: none
         uint64_t lastShadowEvent = 0; // the view's shadow event it last ran in: a gap (turned off meanwhile) restarts the history
         bool relaxFailed = false;
+        bool checkerboard = false;      // this frame's rays (KSPRT_SetGICheckerboard), NRD's checkerboardMode
+        bool relaxCheckerboard = false; // of the history
         float relaxPrevViewToClip[16] = {}, relaxPrevWorldToView[16] = {};
     };
 
@@ -450,6 +454,9 @@ namespace
     // The RTGI and reflections as two dispatches (trace, then shade the hits) instead of one (KSPRT_SetSplitIndirect).
     // The GI debug views stay on the single pass.
     std::atomic<bool> g_splitIndirect { true };
+    // Checkerboard rays (KSPRT_SetGICheckerboard): bit 0 the RTGI, bit 1 the reflections. Half the pixels traced each
+    // frame, alternating, NRD (checkerboardMode BLACK) fills in the others. Denoised only.
+    std::atomic<uint32_t> g_giCheckerboard { 0 };
     // The split passes' layout: g_giLayout's plus the hit record (u3 to u5) and the screen material (t9, t10)
     nvrhi::BindingLayoutHandle g_giSplitLayout;
 
@@ -4503,11 +4510,12 @@ namespace
         frame.height = static_cast<uint16_t>(height);
         frame.mode = settings.mode;
         NrdMatrices(camera, frame.viewToClip, frame.worldToView);
-        const bool history = giView.relaxMode == settings.mode;
+        const bool history = giView.relaxMode == settings.mode && giView.relaxCheckerboard == giView.checkerboard;
         memcpy(frame.viewToClipPrev, history ? giView.relaxPrevViewToClip : frame.viewToClip, sizeof(frame.viewToClipPrev));
         memcpy(frame.worldToViewPrev, history ? giView.relaxPrevWorldToView : frame.worldToView, sizeof(frame.worldToViewPrev));
         frame.frameIndex = giView.relaxFrame++;
         frame.restart = !history;
+        frame.checkerboard = giView.checkerboard;
         frame.maxAccumulatedFrameNum = settings.maxAccumulatedFrameNum;
         frame.maxFastAccumulatedFrameNum = std::max(1u, settings.maxAccumulatedFrameNum / 5);
         frame.prepassBlurRadius = settings.prepassBlurRadius;
@@ -4580,6 +4588,7 @@ namespace
             memcpy(giView.relaxPrevViewToClip, frame.viewToClip, sizeof(giView.relaxPrevViewToClip));
             memcpy(giView.relaxPrevWorldToView, frame.worldToView, sizeof(giView.relaxPrevWorldToView));
             giView.relaxMode = settings.mode;
+            giView.relaxCheckerboard = giView.checkerboard;
         }
         else
         {
@@ -4899,6 +4908,8 @@ namespace
         const GIDenoiserSettings* denoiserOf[2] = { &giDenoiser, &reflectionDenoiser };
         bool giDenoiseOf[2] = {};
         bool splitOf[2] = {};
+        // The rays' thread groups along x: half the pixels with the checkerboard
+        auto groupsX = [](const GIConstants& c) { return ((c.checkerboard ? (c.width + 1) / 2 : c.width) + 7) / 8; };
         for (int kind = 0; kind < 2; kind++)
         {
             if (!giOf[kind]) continue;
@@ -4909,6 +4920,10 @@ namespace
             if (giDenoiseOf[kind])
                 giConstants.flags = 1u | (Denoiser::IsSh(mode) ? 2u : 0u) | (Denoiser::IsReblur(mode) ? 16u : 0u); // FlagDenoise, FlagSh, FlagReblur
             if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
+            // Checkerboard: NRD's valid pixels (BLACK: the diffuse instance's where (x ^ y ^ frameIndex) is even, the
+            // specular's where odd), frameIndex the one DenoiseGI passes (relaxFrame before it counts this frame)
+            giView.checkerboard = giDenoiseOf[kind] && giConstants.mode == 0 && (g_giCheckerboard.load() & (1u << kind)) != 0;
+            giConstants.checkerboard = giView.checkerboard ? 1u | (((giView.relaxFrame ^ (kind == 1 ? 1u : 0u)) & 1u) << 1) : 0u;
             memcpy(giConstants.cameraPos, camera.cameraPos, sizeof(giConstants.cameraPos));
             memcpy(giConstants.ocean, camera.ocean, sizeof(giConstants.ocean));
             memcpy(giConstants.oceanColor, camera.oceanColor, sizeof(giConstants.oceanColor));
@@ -4934,7 +4949,7 @@ namespace
                 BeginSection(section);
                 g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIVariantOf(kind == 1, giConstants.mode != 0)]).addBindingSet(giView.bindings).addBindingSet(g_textureTable));
                 g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
-                g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                g_commandList->dispatch(groupsX(giConstants), (giConstants.height + 7) / 8);
                 EndSection(section);
             }
         }
@@ -4963,7 +4978,7 @@ namespace
                     BeginSection(screen);
                     g_commandList->setComputeState(computeState(kind, GIScreenVariant(kind == 1)));
                     g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
-                    g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                    g_commandList->dispatch(groupsX(giConstants), (giConstants.height + 7) / 8);
                     EndSection(screen);
                 }
                 GlobalUavBarrier();
@@ -4997,7 +5012,7 @@ namespace
                 {
                     g_commandList->setComputeState(computeState(kind, GITraceVariant(kind == 1)));
                     g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
-                    g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                    g_commandList->dispatch(groupsX(giConstants), (giConstants.height + 7) / 8);
                 }
                 EndSection(trace);
             }
@@ -5013,7 +5028,7 @@ namespace
                 BeginSection(shade);
                 g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIShadeVariant(kind == 1)]).addBindingSet(giViewOf[kind]->splitBindings).addBindingSet(g_textureTable));
                 g_commandList->setPushConstants(&giConstants, sizeof(giConstants));
-                g_commandList->dispatch((giConstants.width + 7) / 8, (giConstants.height + 7) / 8);
+                g_commandList->dispatch(groupsX(giConstants), (giConstants.height + 7) / 8);
                 EndSection(shade);
             }
         }
@@ -5779,6 +5794,13 @@ KSPRT_EXPORT void KSPRT_SetGIScale(int gi, int reflections)
 KSPRT_EXPORT void KSPRT_SetSplitIndirect(int enabled)
 {
     g_splitIndirect.store(enabled != 0);
+}
+
+// Checkerboard rays, denoised only: half the pixels traced each frame, NRD reconstructs the others. Bit 0 the RTGI,
+// bit 1 the reflections.
+KSPRT_EXPORT void KSPRT_SetGICheckerboard(int mask)
+{
+    g_giCheckerboard.store(static_cast<uint32_t>(mask) & 3u);
 }
 
 // Screen space trace before the ray tracing (the split trace pass): on, its samples, its reach in meters, the hits'

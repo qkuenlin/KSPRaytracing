@@ -68,6 +68,7 @@ namespace Denoiser
         uint32_t frameIndex = 0;
         bool restart = false;
         int mode = GIRelax; // a change recreates the instance
+        bool checkerboard = false; // checkerboardMode BLACK: the noisy inputs packed in the left half (IndirectRays.hlsl)
 
         // Tuning (NRD's defaults, anti-firefly on: one ray per pixel finds the sun and emissives)
         uint32_t maxAccumulatedFrameNum = 30;

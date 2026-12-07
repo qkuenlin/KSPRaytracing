@@ -730,6 +730,7 @@ namespace KSPRaytracing
                 }
             }
             RaytracedShadows.GIResolution = Cycle("RTGI resolution (traced, denoised)", RaytracedShadows.GIResolution);
+            RaytracedShadows.GICheckerboard = Toggle("RTGI checkerboard (half the rays, needs the denoiser)", RaytracedShadows.GICheckerboard);
 
             Section("Denoiser");
             RaytracedShadows.GIDenoiser = Cycle("Denoiser", RaytracedShadows.GIDenoiser);
@@ -772,6 +773,7 @@ namespace KSPRaytracing
             if (DeferredSSR.Off)
                 GUILayout.Label("Deferred's SSR is off meanwhile");
             RaytracedShadows.ReflectionsResolution = Cycle("Resolution (traced, denoised)", RaytracedShadows.ReflectionsResolution);
+            RaytracedShadows.ReflectionsCheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracedShadows.ReflectionsCheckerboard);
             GUILayout.Label("Sky, lights and highlights at hits: the RTGI tab's Rays");
             DeferredLighting.GGXLights = Toggle("GGX lights in the render (the rays' shading)", DeferredLighting.GGXLights);
             if (DeferredLighting.GGXLights && !DeferredLighting.ShadingInstalled)

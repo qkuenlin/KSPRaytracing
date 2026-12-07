@@ -107,6 +107,10 @@ namespace KSPRaytracing
         public enum GIResolutionMode { Full = 1, Quarter = 2, Sixteenth = 4 }
         public static GIResolutionMode GIResolution = GIResolutionMode.Quarter;
         public static GIResolutionMode ReflectionsResolution = GIResolutionMode.Quarter; // the RT reflections' own
+        // Checkerboard rays (denoised only): half the traced pixels each frame, alternating, the denoiser (NRD's
+        // checkerboard mode) reconstructs the others. On top of the resolution above.
+        public static bool GICheckerboard = true;
+        public static bool ReflectionsCheckerboard = true;
         // The glass and water mirror rays' own (RecordGlass: traced at this scale from the full resolution glass G-buffer,
         // GlassComposite.shader upsamples)
         // IVA: the flight cameras' pixels the cockpit covers (the IVA camera's coverage, the previous frame's, with a margin:
@@ -140,7 +144,7 @@ namespace KSPRaytracing
         // buffer takes the G-buffer's surface (the emission from a short ray at it, ScreenTraceEmission) and skips the
         // ray tracing; anything uncertain (behind something, off screen, sky) is ray traced from the last point known to
         // be in front of the depth buffer
-        public static bool ScreenTrace = true;
+        public static bool ScreenTrace = false; // measured slower: the rays it settles are the cheap ones
         public static int ScreenTraceSteps = 24;
         public static float ScreenTraceMaxDistance = 100f; // meters along the ray
         public static float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
@@ -851,6 +855,7 @@ namespace KSPRaytracing
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
             NativePlugin.SetSplitIndirect(SplitIndirect);
+            NativePlugin.SetGICheckerboard(GICheckerboard, ReflectionsCheckerboard);
             NativePlugin.SetScreenTrace(ScreenTrace, ScreenTraceSteps, ScreenTraceMaxDistance, ScreenTraceThickness, ScreenTraceEmission);
             NativePlugin.SetGIScale(scale, reflectionScale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
