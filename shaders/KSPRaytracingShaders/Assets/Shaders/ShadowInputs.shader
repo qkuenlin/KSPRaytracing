@@ -30,6 +30,8 @@ Shader "KSPRaytracing/ShadowInputs"
             sampler2D _RTIVAMask;             // pass 2's output, the previous frame's
             float _RTIVAMaskOn;               // 1: covered pixels read as sky (the flight cameras in IVA)
             float _RTIVAMaskErode;            // pass 2's margin, pixels
+            float4x4 _RTIVAMaskReproject;     // this camera's space (directions) to the IVA camera's clip space when it
+                                              // made the mask: the head turned since is followed, the margin is for its moves
 
             bool IsSky(float zdepth)
             {
@@ -44,7 +46,6 @@ Shader "KSPRaytracing/ShadowInputs"
             float3 ViewPos(float2 uv, out float eyeDepth, out bool sky)
             {
                 float zdepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
-                sky = IsSky(zdepth) || (_RTIVAMaskOn > 0.5 && tex2D(_RTIVAMask, uv).r > 0.5);
                 eyeDepth = LinearEyeDepth(zdepth);
 
                 float2 ndc = uv * 2.0 - 1.0;
@@ -52,6 +53,15 @@ Shader "KSPRaytracing/ShadowInputs"
                 viewPos.x = (ndc.x + _RTShadowProjection[0][2]) * eyeDepth / _RTShadowProjection[0][0];
                 viewPos.y = (ndc.y + _RTShadowProjection[1][2]) * eyeDepth / _RTShadowProjection[1][1];
                 viewPos.z = -eyeDepth;
+
+                sky = IsSky(zdepth);
+                if (!sky && _RTIVAMaskOn > 0.5)
+                {
+                    // The previous frame's mask where this pixel's direction was then (off it: not covered)
+                    float4 clip = mul(_RTIVAMaskReproject, float4(viewPos, 0.0));
+                    float2 maskUv = clip.xy / clip.w * 0.5 + 0.5;
+                    sky = clip.w > 0.0 && all(maskUv >= 0.0) && all(maskUv <= 1.0) && tex2Dlod(_RTIVAMask, float4(maskUv, 0.0, 0.0)).r > 0.5;
+                }
                 return viewPos;
             }
 

@@ -120,6 +120,8 @@ namespace KSPRaytracing
         const float IVAMaskErode = 6f; // pixels
         static RenderTexture ivaCoverage;
         static int ivaCoverageFrame = -100;
+        static Matrix4x4 ivaCoverageViewProj; // the IVA camera's projection * internal space to its space, when it made the mask
+        static readonly int RTIVAMaskReprojectProperty = Shader.PropertyToID("_RTIVAMaskReproject");
         static readonly int RTIVAMaskProperty = Shader.PropertyToID("_RTIVAMask");
         static readonly int RTIVAMaskOnProperty = Shader.PropertyToID("_RTIVAMaskOn");
         static readonly int RTIVAMaskErodeProperty = Shader.PropertyToID("_RTIVAMaskErode");
@@ -683,7 +685,14 @@ namespace KSPRaytracing
             }
             bool ivaMask = !internalSpace && MaskBehindIVA && NativeMode && ivaCoverage != null && Time.frameCount - ivaCoverageFrame == 1;
             if (!internalSpace) IVAMaskActive = ivaMask;
-            if (ivaMask) shadowCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
+            if (ivaMask)
+            {
+                shadowCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
+                // This camera's directions into the mask's view: through the interior's space now (the cockpit moves with
+                // the vessel), into the IVA camera as it was then
+                shadowCommandBuffer.SetGlobalMatrix(RTIVAMaskReprojectProperty,
+                    ivaCoverageViewProj * InternalToWorld().inverse * targetCamera.cameraToWorldMatrix);
+            }
             shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, ivaMask ? 1f : 0f);
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
@@ -706,6 +715,7 @@ namespace KSPRaytracing
                 shadowCommandBuffer.SetGlobalFloat(RTIVAMaskErodeProperty, IVAMaskErode);
                 shadowCommandBuffer.Blit(null, ivaCoverage, inputsMaterial, 2);
                 ivaCoverageFrame = Time.frameCount;
+                ivaCoverageViewProj = targetCamera.projectionMatrix * targetCamera.worldToCameraMatrix;
                 if (ShowIVAMask && inputsMaterial.passCount > 3)
                 {
                     debugCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
