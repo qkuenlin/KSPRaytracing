@@ -95,6 +95,18 @@ namespace KSPRaytracing
         // probes don't see the sky without Scatterer)
         public enum GISkySource { Sky, Ambient, ReflectionProbe }
         public static GISkySource GISky = GISkySource.Sky;
+        // A grey (gamma space) added to what the RTGI's and reflections' misses bring back, so space or a dark night
+        // isn't pitch black (0: off)
+        public static float GIMissAmbient = 0.02f;
+        // The ray traced effects (shadows, GI, reflections, glass and water) fade out towards the RT world's range (the
+        // shadow rays' maxDistance, as far as it has terrain), from this fraction of it on; beyond, nothing is traced and
+        // Unity's lighting stays (the planet seen from space). 0: off.
+        public static float RangeFadeStart = 0.75f;
+        static readonly int RTRangeProperty = Shader.PropertyToID("_RTRange");
+        // Plus KSP's "Ambient Light Boost" (GameSettings.AMBIENTLIGHT_BOOSTFACTOR, 0 to 1) times this: the game's slider
+        // brightens the misses too
+        public static float GIMissAmbientBoostScale = 0.2f;
+        public static float MissAmbient => GIMissAmbient + Mathf.Clamp01(GameSettings.AMBIENTLIGHT_BOOSTFACTOR) * GIMissAmbientBoostScale;
 
         // The IVA's baked lightmap (Deferred's KSP/InternalSpace emission) while RTGI lights the IVA: it outshines the
         // traced bounce light. 1 = as baked.
@@ -614,6 +626,9 @@ namespace KSPRaytracing
             debugCommandBuffer.Clear();
             glassCommandBuffer.Clear();
             Shader.SetGlobalInt(RTGlassAppliedProperty, 0);
+            // This camera's range of the ray traced effects (RTRange.cginc; the IVA's internal space: none)
+            Shader.SetGlobalVector(RTRangeProperty, RangeFadeStart > 0f && !internalSpace
+                ? new Vector4(maxDistance * Mathf.Clamp01(RangeFadeStart), maxDistance, 0f, 0f) : Vector4.zero);
             // The smoothness as our passes read it (SmoothnessRemap.cginc: the guides, the lighting and the reflections
             // passes), the G-buffer left as it is. Before this camera renders, its deferred passes read them.
             Shader.SetGlobalFloat(RTRoughnessCurveProperty, RoughnessCurve);
@@ -864,6 +879,7 @@ namespace KSPRaytracing
             NativePlugin.SetNrdValidation((int)NrdValidation);
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
+            NativePlugin.SetMissAmbient(MissAmbient);
             NativePlugin.SetSplitIndirect(SplitIndirect);
             NativePlugin.SetGICheckerboard(GICheckerboard, ReflectionsCheckerboard);
             NativePlugin.SetScreenTrace(ScreenTrace, ScreenTraceSteps, ScreenTraceMaxDistance, ScreenTraceThickness, ScreenTraceEmission);

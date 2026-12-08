@@ -161,6 +161,7 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+        delegate void SetMissAmbientFn(float ambient);
         delegate void SetSplitIndirectFn(int enabled);
         delegate void SetGICheckerboardFn(int mask);
         delegate void SetScreenTraceFn(int enabled, int steps, float maxDistance, float thickness, int emission);
@@ -235,6 +236,7 @@ namespace KSPRaytracing
         static SetRelaxAntilagFn setRelaxAntilag;
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
+        static SetMissAmbientFn setMissAmbient;
         static SetSplitIndirectFn setSplitIndirect;
         static SetGICheckerboardFn setGICheckerboard;
         static SetScreenTraceFn setScreenTrace;
@@ -338,6 +340,7 @@ namespace KSPRaytracing
             setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setMissAmbient = GetExport<SetMissAmbientFn>(module, "KSPRT_SetMissAmbient");
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
             setGICheckerboard = GetExport<SetGICheckerboardFn>(module, "KSPRT_SetGICheckerboard");
             setScreenTrace = GetExport<SetScreenTraceFn>(module, "KSPRT_SetScreenTrace");
@@ -531,6 +534,12 @@ namespace KSPRaytracing
         }
 
         // Specular highlights (sun and lights) at the GI hits
+        // A grey added to the RTGI's and reflections' misses (gamma space, 0: off)
+        public static void SetMissAmbient(float ambient)
+        {
+            if (Initialized && setMissAmbient != null) setMissAmbient(ambient);
+        }
+
         public static void SetGISpecular(bool enabled)
         {
             if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);

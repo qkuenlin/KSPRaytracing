@@ -85,6 +85,7 @@ Shader "KSPRaytracing/GlassInputs"
             #pragma fragment frag
             #pragma target 5.0
             #include "UnityCG.cginc"
+            #include "RTRange.cginc"
 
             sampler2D oceanGbufferDepth;
             sampler2D oceanGbufferNormalsAndSigma;
@@ -134,6 +135,8 @@ Shader "KSPRaytracing/GlassInputs"
 #endif
                     discard;
                 float eyeDepth = LinearEyeDepth(oceanDepth);
+                if (RTRangeWeight(eyeDepth) <= 0.0)
+                    discard; // beyond the RT world's range: Scatterer's own reflections
                 float3 world = _RTOceanCameraWorld.xyz + dir * (eyeDepth / max(dot(dir, _RTOceanCameraForward.xyz), 1e-4));
 
                 float4 packed = tex2Dlod(oceanGbufferNormalsAndSigma, float4(uv, 0.0, 0.0));

@@ -710,9 +710,13 @@ namespace KSPRaytracing
             if (RaytracedShadows.ApplyGI && !DeferredLighting.Installed)
                 GUILayout.Label("Needs Deferred (its reflections pass)");
             RaytracedShadows.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracedShadows.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracedShadows.RangeFadeStart = Stepper("RT effects fade out from (of the RT world's range, 0: never)", RaytracedShadows.RangeFadeStart, 0.05f, 0f, 0.95f, "{0:P0}");
 
             Section("Rays (also the reflections')");
             RaytracedShadows.GISky = Cycle("Sky (rays that miss)", RaytracedShadows.GISky);
+            RaytracedShadows.GIMissAmbient = Stepper("Ambient added to misses", RaytracedShadows.GIMissAmbient, 0.01f, 0f, 0.5f, "{0:F2}");
+            RaytracedShadows.GIMissAmbientBoostScale = Stepper("Plus KSP's ambient light boost times", RaytracedShadows.GIMissAmbientBoostScale, 0.05f, 0f, 1f, "{0:F2}");
+            GUILayout.Label($"Misses' ambient now: {RaytracedShadows.MissAmbient:F3} (ambient light boost {GameSettings.AMBIENTLIGHT_BOOSTFACTOR:P0})");
             RaytracedShadows.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracedShadows.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
             GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
             RaytracedShadows.GISpecular = Toggle("Specular highlights at hits", RaytracedShadows.GISpecular);

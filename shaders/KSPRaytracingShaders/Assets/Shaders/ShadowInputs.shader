@@ -14,6 +14,7 @@ Shader "KSPRaytracing/ShadowInputs"
     CGINCLUDE
             #include "UnityCG.cginc"
             #include "SmoothnessRemap.cginc"
+            #include "RTRange.cginc"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             float4 _CameraDepthTexture_TexelSize;
@@ -54,7 +55,7 @@ Shader "KSPRaytracing/ShadowInputs"
                 viewPos.y = (ndc.y + _RTShadowProjection[1][2]) * eyeDepth / _RTShadowProjection[1][1];
                 viewPos.z = -eyeDepth;
 
-                sky = IsSky(zdepth);
+                sky = IsSky(zdepth) || RTRangeWeight(eyeDepth) <= 0.0; // beyond the RT world's range: not traced
                 if (!sky && _RTIVAMaskOn > 0.5)
                 {
                     // The previous frame's mask where this pixel's direction was then (off it: not covered)

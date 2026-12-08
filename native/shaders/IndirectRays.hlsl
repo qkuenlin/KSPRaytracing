@@ -88,7 +88,7 @@ struct Constants
     uint scale;         // render pixels per traced pixel, per axis (1: full resolution)
     uint rayMask;       // the instances the view's rays see (0: all)
     float3 cameraPos;   // world space (SPECULAR's view direction)
-    float padding2;
+    float missAmbient;  // added to the misses' environment (gamma space, grey): never pitch black in space or at night
     float4 ocean;       // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
     float4 oceanColor;  // rgb: the water's albedo
     row_major float4x4 viewProj; // the camera's projection * world to camera (Unity's GL convention): the screen trace
@@ -168,6 +168,12 @@ float3 SampleEnvironment(float3 direction)
     float2 uv = LatLong(direction);
     uv.y = min(uv.y * EnvironmentSharp, EnvironmentSharp - 0.5 / size.y); // no bleeding from the tiles
     return Environment.SampleLevel(AlphaSampler, uv, 0).rgb;
+}
+
+// What a ray that hits nothing brings back: the environment plus the miss ambient (KSPRT_SetMissAmbient)
+float3 MissRadiance(float3 direction)
+{
+    return SampleEnvironment(direction) + g_Constants.missAmbient;
 }
 
 // The prefiltered environment along direction at a level (0 to EnvironmentTiles - 1, fractional: two tiles blended),
@@ -452,7 +458,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float2 info = UnpackHalves(HitB[Cell(pixel)].w);
         s_water = info.y >= 1.5;
         s_roughness = info.y - (s_water ? 2.0 : 0.0);
-        radiance = SampleEnvironment(direction);
+        radiance = MissRadiance(direction);
         hitDist = g_Constants.maxDistance;
     }
     else
@@ -769,9 +775,9 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
     if (!sceneHit && !oceanHit)
     {
 #if DEBUG
-        radiance = mode == ModeHits ? float3(0.0, 0.0, 1.0) : (mode == ModeResult || mode == ModeEnvironment) ? SampleEnvironment(direction) : 0.0;
+        radiance = mode == ModeHits ? float3(0.0, 0.0, 1.0) : (mode == ModeResult || mode == ModeEnvironment) ? MissRadiance(direction) : 0.0;
 #else
-        radiance = SampleEnvironment(direction);
+        radiance = MissRadiance(direction);
 #endif
     }
 #if DEBUG

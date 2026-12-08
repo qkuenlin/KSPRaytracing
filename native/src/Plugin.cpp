@@ -283,7 +283,7 @@ namespace
         uint32_t scale;      // render pixels per traced pixel, per axis (KSPRT_SetGIScale)
         uint32_t rayMask;    // the view's instance mask, set at the event
         float cameraPos[3];  // world space, set at the event (reflections' view direction)
-        float padding2;
+        float missAmbient;   // added to the misses (KSPRT_SetMissAmbient; the RTGI and reflections, not the glass)
         float ocean[4];      // Ocean.hlsli: the body's center (world), the sea level radius (0: no ocean), set at the event
         float oceanColor[4];
         float viewProj[16];  // the camera's, row major (the screen trace)
@@ -517,6 +517,7 @@ namespace
     GIDenoiserSettings g_giDenoiser;
     GIDenoiserSettings g_reflectionDenoiser; // RT reflections: mode 0 off, else ReLAX specular (KSPRT_SetReflectionDenoiser)
     std::atomic<bool> g_giSpecular { true }; // specular highlights at the GI hits (KSPRT_SetGISpecular)
+    std::atomic<float> g_missAmbient { 0.0f }; // grey added to the RTGI's and reflections' misses (KSPRT_SetMissAmbient)
 
     // NRD's validation overlay (KSPRT_SetNrdValidation): 0 off, 1 the RTGI's ReLAX, 2 the reflections'
     std::atomic<int> g_nrdValidation { 0 };
@@ -4920,6 +4921,7 @@ namespace
             if (giDenoiseOf[kind])
                 giConstants.flags = 1u | (Denoiser::IsSh(mode) ? 2u : 0u) | (Denoiser::IsReblur(mode) ? 16u : 0u); // FlagDenoise, FlagSh, FlagReblur
             if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
+            giConstants.missAmbient = g_missAmbient.load();
             // Checkerboard: NRD's valid pixels (BLACK: the diffuse instance's where (x ^ y ^ frameIndex) is even, the
             // specular's where odd), frameIndex the one DenoiseGI passes (relaxFrame before it counts this frame)
             giView.checkerboard = giDenoiseOf[kind] && giConstants.mode == 0 && (g_giCheckerboard.load() & (1u << kind)) != 0;
@@ -5794,6 +5796,13 @@ KSPRT_EXPORT void KSPRT_SetGIScale(int gi, int reflections)
 KSPRT_EXPORT void KSPRT_SetSplitIndirect(int enabled)
 {
     g_splitIndirect.store(enabled != 0);
+}
+
+// A grey (gamma space, 0 to 1) added to what the RTGI's and reflections' misses bring back: the dark of space or a
+// night isn't pitch black
+KSPRT_EXPORT void KSPRT_SetMissAmbient(float ambient)
+{
+    g_missAmbient.store(std::clamp(ambient, 0.0f, 1.0f));
 }
 
 // Checkerboard rays, denoised only: half the pixels traced each frame, NRD reconstructs the others. Bit 0 the RTGI,

@@ -24,6 +24,7 @@ Shader "KSPRaytracing/GlassComposite"
             float _RTGlassReflectance;  // at normal incidence
             float _RTWaterReflectance;
             float4 _RTOceanPlanetCenter; // the ocean's body (world)
+            #include "RTRange.cginc" // faded out towards the RT world's range
 
             // Bruneton, "Real-time realistic ocean lighting using seamless transitions from geometry to BRDF": the
             // Fresnel factor averaged over the slopes' distribution (as Scatterer's ocean)
@@ -42,7 +43,11 @@ Shader "KSPRaytracing/GlassComposite"
                     return 0.0;
                 reflection.rgb /= reflection.w;
 
-                float3 position = tex2D(_RTGlassPositions, i.uv).xyz;
+                float4 positionDepth = tex2D(_RTGlassPositions, i.uv); // w: eye depth
+                float3 position = positionDepth.xyz;
+                float range = RTRangeWeight(positionDepth.w);
+                if (range <= 0.0)
+                    return 0.0;
                 float3 view = normalize(_RTGlassCameraPos.xyz - position);
                 if (normal.w > 1.5)
                 {
@@ -50,11 +55,12 @@ Shader "KSPRaytracing/GlassComposite"
                     float sigmaV = sqrt(max(normal.w - 2.0, 0.0));
                     float mean = MeanFresnel(abs(dot(view, up)), sigmaV); // from under the water too (its underside)
                     float water = saturate(_RTWaterReflectance + (1.0 - _RTWaterReflectance) * mean);
+                    water *= range;
                     return float4(max(reflection.rgb, 0.0) * water, water);
                 }
                 float nDotV = saturate(dot(normalize(normal.xyz), view));
                 float fresnel = _RTGlassReflectance + (1.0 - _RTGlassReflectance) * pow(1.0 - nDotV, 5.0);
-                return float4(max(reflection.rgb, 0.0) * fresnel, 0.0);
+                return float4(max(reflection.rgb, 0.0) * fresnel * range, 0.0);
             }
             ENDCG
         }
