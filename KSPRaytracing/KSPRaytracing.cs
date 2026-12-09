@@ -136,6 +136,7 @@ namespace KSPRaytracing
             SceneManager.sceneLoaded -= OnSceneLoadedNative;
             GameEvents.OnCameraChange.Remove(OnCameraChange);
             IVALightmap.Restore();
+            SceneryLightmapper.Restore();
             DeferredSSR.Restore();
             ScattererOcean.Restore();
         }
@@ -163,6 +164,9 @@ namespace KSPRaytracing
                            RaytracedShadows.OceanReflections;
             ScattererOcean.Update(rtWater || DeferredSSR.Off, rtWater);
             IVALightmap.Update();
+            // The VAB's and SPH's interiors in the G-buffer while the GI is applied (our reflections pass installed)
+            Shader.SetGlobalFloat("_RTReflectionsPassDebug", RaytracedShadows.ReflectionsPassDebug ? 1f : 0f);
+            SceneryLightmapper.Update(RaytracedShadows.Active && RaytracedShadows.NativeMode && RaytracedShadows.ApplyGI && DeferredLighting.Installed);
         }
 
         void UpdateStats()
@@ -718,9 +722,12 @@ namespace KSPRaytracing
 
             Section("Render");
             RaytracedShadows.ApplyGI = Toggle("RTGI in the render", RaytracedShadows.ApplyGI);
+            RaytracedShadows.ReflectionsPassDebug = Toggle("Debug: reflections pass coverage (red: GI, green: range, blue: albedo)", RaytracedShadows.ReflectionsPassDebug);
             if (RaytracedShadows.ApplyGI && !DeferredLighting.Installed)
                 GUILayout.Label("Needs Deferred (its reflections pass)");
             RaytracedShadows.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracedShadows.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracedShadows.GISceneryLightmap = Stepper($"VAB/SPH baked lightmap kept ({SceneryLightmapper.Count} materials)", RaytracedShadows.GISceneryLightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracedShadows.GISceneryLightmapSources = Stepper("VAB/SPH lightmap kept whole above (windows, lamps)", RaytracedShadows.GISceneryLightmapSources, 0.1f, 0f, 8f, "{0:F1}");
             RaytracedShadows.RangeFadeStart = Stepper("RT effects fade out from (of the RT world's range, 0: never)", RaytracedShadows.RangeFadeStart, 0.05f, 0f, 0.95f, "{0:P0}");
 
             Section("Rays (also the reflections')");

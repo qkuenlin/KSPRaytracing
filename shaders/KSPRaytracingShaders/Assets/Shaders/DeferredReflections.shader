@@ -57,6 +57,10 @@ sampler2D _RTReflectionTexture;
 #include "RTRange.cginc" // faded out towards the RT world's range
 int useRTReflectionsOnCurrentCamera;
 
+// Debug (RaytracedShadows.ReflectionsPassDebug): where this pass runs, red: the GI applied (its w > 0), green: the GI's
+// range weight, blue: the G-buffer's albedo; added over the render
+float _RTReflectionsPassDebug;
+
 half4 frag (unity_v2f_deferred i) : SV_Target
 {
     [branch]
@@ -146,6 +150,13 @@ half4 frag (unity_v2f_deferred i) : SV_Target
         float4 reflection = tex2D(_RTReflectionTexture, uv);
         if (reflection.w > 0.0)
             ind.specular = lerp(ind.specular, reflection.rgb, RTRangeWeight(viewPos.z)); // already occluded by the scene
+    }
+
+    [branch]
+    if (_RTReflectionsPassDebug > 0.5)
+    {
+        float4 rtgiDebug = tex2D(_RTGITexture, uv);
+        return half4(useRTGIOnCurrentCamera != 0 && rtgiDebug.w > 0.0 ? 1.0 : 0.0, RTRangeWeight(viewPos.z), Luminance(data.diffuseColor), 1.0);
     }
 
     half3 rgb = UNITY_BRDF_PBS (data.diffuseColor, data.specularColor, oneMinusReflectivity, data.smoothness, data.normalWorld, -eyeVec, light, ind).rgb;

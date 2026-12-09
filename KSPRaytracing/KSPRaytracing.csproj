@@ -47,6 +47,7 @@
     <Compile Include="DeferredSSR.cs" />
     <Compile Include="GILights.cs" />
     <Compile Include="ScattererOcean.cs" />
+    <Compile Include="SceneryLightmapper.cs" />
     <Compile Include="GIStats.cs" />
     <Compile Include="IVALightmap.cs" />
     <Compile Include="KSPRaytracing.cs" />

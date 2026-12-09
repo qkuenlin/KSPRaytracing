@@ -44,6 +44,10 @@ namespace KSPRaytracing
         // reflections pass (Internal-DeferredReflections reads _RTGITexture where useRTGIOnCurrentCamera is set)
         public static bool ApplyGI = true;
 
+        // Debug: the deferred reflections pass (where the GI and the reflections are applied) adds where it runs, red: the GI
+        // applied, green: the GI's range weight, blue: the G-buffer's albedo (DeferredReflections.shader)
+        public static bool ReflectionsPassDebug = false;
+
         // RT reflections in the final render (native mode, deferred cameras): the RTGI's rays sampled from the GGX lobe of
         // each pixel's view and smoothness, denoised by ReLAX specular, replace the reflection probe's specular in the
         // reflections pass (_RTReflectionTexture where useRTReflectionsOnCurrentCamera is set). Deferred's SSR is turned
@@ -108,6 +112,7 @@ namespace KSPRaytracing
         // Unity's lighting stays (the planet seen from space). 0: off.
         public static float RangeFadeStart = 0.75f;
         static readonly int RTRangeProperty = Shader.PropertyToID("_RTRange");
+        static readonly int RTSceneryLightmapKeptProperty = Shader.PropertyToID("_RTSceneryLightmapKept"); // SceneryLightmapper.shader
         // Plus KSP's "Ambient Light Boost" (GameSettings.AMBIENTLIGHT_BOOSTFACTOR, 0 to 1) times this: the game's slider
         // brightens the misses too
         public static float GIMissAmbientBoostScale = 0.2f;
@@ -116,6 +121,12 @@ namespace KSPRaytracing
         // The IVA's baked lightmap (Deferred's KSP/InternalSpace emission) while RTGI lights the IVA: it outshines the
         // traced bounce light. 1 = as baked.
         public static float GIIVALightmap = 0.25f;
+        // The VAB's and SPH's baked lightmap kept where the GI lights them (SceneryLightmapper.shader)
+        public static float GISceneryLightmap = 0.25f;
+        // Where the baked lightmap is brighter than this (decoded) all of it is kept, fading in over the next half: the
+        // windows and the lamps baked into it (light sources the RT world doesn't have, the rest scaled by the above)
+        public static float GISceneryLightmapSources = 1.5f;
+        static readonly int RTSceneryLightmapSourcesProperty = Shader.PropertyToID("_RTSceneryLightmapSources"); // SceneryLightmapper.shader
 
         // GI denoiser (NRD ReLAX; SH: spherical gaussian resolved per pixel, keeps normal map detail), keep in sync with
         // Denoiser::GIMode
@@ -631,6 +642,7 @@ namespace KSPRaytracing
             debugCommandBuffer.Clear();
             glassCommandBuffer.Clear();
             Shader.SetGlobalInt(RTGlassAppliedProperty, 0);
+            Shader.SetGlobalFloat(RTSceneryLightmapKeptProperty, 1f); // the whole baked lightmap unless the GI lights it (RecordGI)
             // This camera's range of the ray traced effects (RTRange.cginc; the IVA's internal space: none)
             Shader.SetGlobalVector(RTRangeProperty, RangeFadeStart > 0f && !internalSpace
                 ? new Vector4(maxDistance * Mathf.Clamp01(RangeFadeStart), maxDistance, 0f, 0f) : Vector4.zero);
@@ -894,6 +906,8 @@ namespace KSPRaytracing
             GIStats.LightsMs += GIStats.Elapsed(lightsStart);
 
             if (apply && internalSpace) IVALightmap.Apply(GIIVALightmap); // before the IVA's G-buffer pass
+            Shader.SetGlobalFloat(RTSceneryLightmapKeptProperty, apply && !internalSpace ? GISceneryLightmap : 1f); // before the G-buffer pass
+            Shader.SetGlobalFloat(RTSceneryLightmapSourcesProperty, GISceneryLightmapSources);
             if (!debug) return apply;
 
             giMaterial.SetTexture(RTGITextureProperty, debugReflections ? reflectionTexture : giTexture);
