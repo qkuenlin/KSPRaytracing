@@ -344,7 +344,17 @@ namespace KSPRaytracing
                 return;
             }
 
-            if (!GUILayout.Button(RaytracedShadows.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)"))
+            GUILayout.BeginHorizontal();
+            bool clicked = GUILayout.Button(RaytracedShadows.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)");
+            // Instant A/B: every effect out of the render, the device and the scene kept
+            if (!RaytracedShadows.Suspended &&
+                GUILayout.Button(RaytracedShadows.Bypassed ? "Effects: BYPASSED" : "Effects: ON", GUILayout.Width(140f)))
+            {
+                RaytracedShadows.Bypassed = !RaytracedShadows.Bypassed;
+                Debug.Log($"[KSPRaytracing] Effects {(RaytracedShadows.Bypassed ? "bypassed" : "back on")}");
+            }
+            GUILayout.EndHorizontal();
+            if (!clicked)
                 return;
 
             if (!RaytracedShadows.Suspended)

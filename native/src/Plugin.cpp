@@ -137,6 +137,7 @@ namespace
     std::atomic<ID3D11Texture2D*> g_pendingTestTarget { nullptr };
     std::atomic<bool> g_clearTestTarget { false };
     std::atomic<float> g_time { 0.0f };
+    std::atomic<uint64_t> g_frameCount { 0 }; // main thread frames (KSPRT_SetTime)
 
     struct TestPatternConstants
     {
@@ -182,6 +183,7 @@ namespace
         uint32_t sigmaFrame = 0;
         bool sigmaHistory = false, sigmaFailed = false;
         int historyResetLogs = 0;
+        uint64_t lastFrame = 0; // g_frameCount when it last ran: a gap (the debug window's bypass) restarts the histories
         float sigmaPrevViewToClip[16] = {}, sigmaPrevWorldToView[16] = {};
         float prevViewProj[16] = {};
         bool hasPrev = false;
@@ -4622,6 +4624,13 @@ namespace
         static uint64_t shadowEvents[MaxShadowViews] = {};
         const uint64_t shadowEvent = ++shadowEvents[index];
 
+        // Not run for a few frames (nothing traced meanwhile): the denoisers' histories hold what was in view back then.
+        // A margin of frames, the render thread can run a frame behind the main thread's count.
+        const uint64_t frameCount = g_frameCount.load();
+        const bool resumed = view.lastFrame != 0 && frameCount > view.lastFrame + 3;
+        view.lastFrame = frameCount;
+        if (resumed) view.sigmaHistory = false;
+
         if (view.guide) constants.flags |= 8u; // FlagGuide
         if (g_sigma.load())
         {
@@ -4655,7 +4664,7 @@ namespace
             giOf[kind] = gi;
             // Off for a while (the reflections or the GI turned off and on again): the history holds what was in view
             // back then, ghosts of it
-            if (gi && giView.lastShadowEvent + 1 != shadowEvent)
+            if (gi && (resumed || giView.lastShadowEvent + 1 != shadowEvent))
                 giView.relaxMode = 0;
             if (gi) giView.lastShadowEvent = shadowEvent;
         }
@@ -6121,6 +6130,7 @@ KSPRT_EXPORT void KSPRT_SetSkinnedRefit(bool enabled)
 KSPRT_EXPORT void KSPRT_SetTime(float time)
 {
     g_time.store(time);
+    g_frameCount.fetch_add(1); // once per frame (KSPRaytracing.Update)
 }
 
 // For CommandBuffer.IssuePluginEvent: runs on Unity's render thread

@@ -23,10 +23,15 @@ namespace KSPRaytracing
         public static bool AnyWanted => Enabled || (NativeMode && (ApplyGI || ApplyReflections || GIDebugView || ReflectionsDebugView ||
                                                                   WorldDebugView || GlassReflections || OceanReflections ||
                                                                   NrdValidation != NrdValidationMode.Off));
-        public static bool Active => AnyWanted && !Suspended;
+        public static bool Active => AnyWanted && !Suspended && !Bypassed;
 
         // Master switch off (debug window): nothing traced, nothing updated, the native device released
         public static bool Suspended = false;
+
+        // Quick A/B (debug window): as Suspended for the render (no shadow rays, GI, reflections, GGX, Deferred's and
+        // Scatterer's own passes back), but the device and the registered scene are kept, back on at once. The denoisers
+        // restart their histories when the views run again (Plugin.cpp, ShadowView::lastFrame).
+        public static bool Bypassed = false;
 
         // Replaces the screen with primary rays traced from the camera into the ray tracing world
         public static bool WorldDebugView = false;
