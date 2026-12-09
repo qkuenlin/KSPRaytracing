@@ -132,11 +132,21 @@ void main(uint3 id : SV_DispatchThreadID)
     uint category = oceanHit ? 0u : query.CommittedInstanceID();
     uint instance = oceanHit ? 0xFFFFFFFFu : query.CommittedInstanceIndex();
 
+    Surface surface;
+    if (oceanHit)
+        surface = OceanSurface(g_Constants.ocean, g_Constants.oceanColor.rgb, ray.Origin + ray.Direction * t);
+    else
+        surface = GetSurface(instance, query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
+                             query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
+                             (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
+                             query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
+                             t * 2.0 / (p.y * g_Constants.height)); // a pixel's cone: its angle (from the vertical fov) times the distance
+
     // Sun visibility from the hit point, pulled slightly back towards the camera
     RayDesc shadowRay;
-    shadowRay.Origin = ray.Origin + ray.Direction * (t - max(t * 1e-4, 0.005));
+    shadowRay.Origin = ray.Origin + ray.Direction * 0.98*t + surface.normal * 0.01;
     shadowRay.Direction = g_Constants.lightDir;
-    shadowRay.TMin = 0.0;
+    shadowRay.TMin = 0.01;
     shadowRay.TMax = g_Constants.shadowMaxDistance;
 
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
@@ -148,15 +158,6 @@ void main(uint3 id : SV_DispatchThreadID)
     float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
     if (mode <= ModeSmoothness)
     {
-        Surface surface;
-        if (oceanHit)
-            surface = OceanSurface(g_Constants.ocean, g_Constants.oceanColor.rgb, ray.Origin + ray.Direction * t);
-        else
-            surface = GetSurface(instance, query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
-                                 query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
-                                 (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
-                                 query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
-                                 t * 2.0 / (p.y * g_Constants.height)); // a pixel's cone: its angle (from the vertical fov) times the distance
         float3 color;
         if (mode == ModeAlbedo)
             color = surface.albedo;
