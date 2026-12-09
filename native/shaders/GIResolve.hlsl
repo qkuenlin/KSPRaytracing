@@ -58,10 +58,13 @@ ConstantBuffer<Constants> g_Constants : register(b0);
 // The resolved luminance Y back to a color, kept between the denoised value and NRD's floor (c0 / pi): with little
 // history (camera motion, disocclusions) |c1| / c0 is near 1 whatever the light, the axis a few rays' direction, and the
 // resolve would read a sharp light off to the side. specularStrength scales the effect.
-float3 Settle(float Y, NRD_SG sg)
+// Faded out on smooth surfaces as on the water: their denoised value is the mirror reflection already, and their narrow
+// lobe turns the denoised axis' wobble (pixel to pixel, at the denoiser's scale) into blotches.
+float3 Settle(float Y, NRD_SG sg, float roughness)
 {
     float c0 = max(sg.c0, 0.0);
-    Y = lerp(c0, max(Y, c0 / NRD_PI), saturate(g_Constants.specularStrength));
+    float strength = saturate(g_Constants.specularStrength) * smoothstep(0.01, 0.06, roughness);
+    Y = lerp(c0, max(Y, c0 / NRD_PI), strength);
     return _NRD_YCoCgToLinear_Corrected(Y, sg.c0, sg.chroma);
 }
 
@@ -72,7 +75,9 @@ float3 ResolveSpecularSG(NRD_SG sg, float3 N, float3 V, float roughness, bool as
     if (c0 <= 1e-4 || c1 <= 1e-4)
         return _NRD_YCoCgToLinear(float3(c0, sg.chroma));
     float3 lightAxis = sg.c1 / c1;
-    float meanCos = min(c1 / c0, 0.999);
+    // At most 0.99 (sharpness ~100, a lobe of ~6 degrees): the denoised axis isn't much more precise than that, a sharper
+    // light read its error as a light off to the side
+    float meanCos = min(c1 / c0, 0.99);
     float lightSharpness = meanCos * (3.0 - meanCos * meanCos) / (1.0 - meanCos * meanCos);
 
     float alpha = max(roughness * roughness, 0.01); // finite for mirrors and the water
@@ -97,8 +102,8 @@ float3 ResolveSpecularSG(NRD_SG sg, float3 N, float3 V, float roughness, bool as
         float convolvedY = nu * sharpnessY / max(nu + sharpnessY, 1e-4);
         float lx = dot(lightAxis, x), ly = dot(lightAxis, y);
         // (Without the ASG's smooth term, its clamped cosine around z: the rays all come from above the surface, and
-        // with a noisy axis it took pixels to black)
-        return Settle(c0 * saturate(exp(-convolvedX * lx * lx - convolvedY * ly * ly)), sg);
+        // it darkened the reflections too much, even with Settle's floor)
+        return Settle(c0 * saturate(exp(-convolvedX * lx * lx - convolvedY * ly * ly)), sg, roughness);
     }
 
     // Integral of the product of two SGs over the integral with their axes aligned: exp(d - s) (1 - exp(-2d)) / d over
@@ -109,7 +114,7 @@ float3 ResolveSpecularSG(NRD_SG sg, float3 N, float3 V, float roughness, bool as
     float dMinusS = 2.0 * lightSharpness * lobeSharpness * (dot(lightAxis, lobeAxis) - 1.0) / max(d + s, 1e-6);
     float product = exp(dMinusS) * (d < 1e-3 ? 2.0 - 2.0 * d : (1.0 - exp(-2.0 * d)) / d);
     float aligned = s < 1e-3 ? 2.0 - 2.0 * s : (1.0 - exp(-2.0 * s)) / s;
-    return Settle(c0 * saturate(product / aligned), sg);
+    return Settle(c0 * saturate(product / aligned), sg, roughness);
 }
 #endif
 
