@@ -4,7 +4,7 @@ using UnityEngine;
 namespace KSPRaytracing
 {
     // The point and spot lights lighting the RTGI's hits (IndirectRays.hlsl SampleLights): vessel spotlights, cockpit and
-    // cabin lights, lamps. Every frame the nearest ones to the camera (at most 64, within MaxDistance of their range) go
+    // cabin lights, lamps. Every frame the nearest ones to the camera (at most 128, within MaxDistance of their range) go
     // to the plugin in world space: the IVA's lights are in internal space and are placed with their interior, as the
     // traced interiors are (NativeScene.InternalToWorld). The light list itself is refreshed once a second.
     public static class GILights
@@ -12,9 +12,10 @@ namespace KSPRaytracing
         public static bool Enabled = true;
         public static int Count { get; private set; }
 
-        const int Max = 64;
+        const int Max = 128; // Plugin.cpp MaxGILights
         const int Floats = 12; // keep in sync with KSPRT_SetGILights
         const float MaxDistance = 1000f; // beyond the light's range, from the camera
+        const float BakedOnlyPenalty = 1e5f; // sorted after every light Unity renders
         const int RefreshFrames = 60;
         const int InternalLayer = 16, InternalLayer2 = 20;
 
@@ -91,7 +92,11 @@ namespace KSPRaytracing
                 float distance = Vector3.Distance(position, cameraWorld) - light.range;
                 if (distance > MaxDistance) continue;
 
-                candidates.Add(new KeyValuePair<float, int>(distance, positions.Count));
+                // The lights Unity renders first, the baked only ones (the editors' lightmap baking rigs: dozens, dim, in
+                // the lightmap) after them: the realtime ones (the VAB's floodlights) aren't crowded out of the 128
+                LightBakingOutput baking = light.bakingOutput;
+                bool bakedOnly = baking.isBaked && baking.lightmapBakeType == LightmapBakeType.Baked;
+                candidates.Add(new KeyValuePair<float, int>(distance + (bakedOnly ? BakedOnlyPenalty : 0f), positions.Count));
                 positions.Add(position);
                 directions.Add(direction.normalized);
                 passed.Add(light);
@@ -115,7 +120,7 @@ namespace KSPRaytracing
                               $"id {light.GetInstanceID()}), {settings}, " +
                               $"cookie {(light.cookie != null ? light.cookie.name : "default")}, render mode {light.renderMode}, shadows {light.shadows}, culling mask 0x{light.cullingMask:X}, " +
                               $"layer {light.gameObject.layer}, {(interiors.TryGetValue(light, out InternalModel m) && m != null ? "interior " + m.internalName : "world")}, " +
-                              $"{candidates[i].Key + light.range:F1} m from the camera");
+                              $"{Vector3.Distance(position, cameraWorld):F1} m from the camera, baked {light.bakingOutput.lightmapBakeType}{(light.bakingOutput.isBaked ? "" : " (not baked)")}");
                 }
                 Color color = light.color * light.intensity;
                 float halfAngle = light.spotAngle * 0.5f * Mathf.Deg2Rad;

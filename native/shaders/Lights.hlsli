@@ -52,6 +52,7 @@ float3 LightContribution(GILight light, float3 position, float3 normal, out floa
 // (the diffuse has no 1 / pi either). The specular part is capped against fireflies (mirror-like hits of small lights).
 // specularOn: false = diffuse only. minRoughness: perceptual roughness (1 - smoothness) at least this.
 static const float MaxSpecular = 64.0;
+static const uint MaxLights = 128; // Plugin.cpp MaxGILights, GILights.Max
 static const float DebugMinRoughness = 0.045; // the debug view: alpha 0.002, keeps the sharpest highlights finite
 static const float GIMinRoughness = 0.3;      // the GI rays: sharp highlights would be fireflies
 
@@ -119,7 +120,7 @@ bool LightVisible(float3 position, float3 normal, float3 toLight, float distance
 float3 SampleLights(float3 position, Surface s, float3 view, bool specularOn, float minRoughness, float u, uint count)
 {
     float3 normal = s.normal;
-    count = min(count, 64u);
+    count = min(count, MaxLights);
     float total = 0.0;
     for (uint i = 0; i < count; i++)
     {
@@ -149,7 +150,7 @@ float3 AllLights(float3 position, Surface s, float3 view, uint count, bool specu
 {
     float3 normal = s.normal;
     float3 sum = 0.0;
-    for (uint i = 0; i < min(count, 64u); i++)
+    for (uint i = 0; i < min(count, MaxLights); i++)
     {
         float3 toLight; float distance;
         float3 light = LightContribution(Lights[i], position, normal, toLight, distance);

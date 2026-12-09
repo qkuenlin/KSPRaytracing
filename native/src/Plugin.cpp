@@ -529,7 +529,7 @@ namespace
     std::mutex g_giDenoiserMutex;
 
     // Point and spot lights lighting the GI hits (IndirectRays.hlsl GILight, 3 float4 each), the latest set from C#
-    constexpr uint32_t MaxGILights = 64;
+    constexpr uint32_t MaxGILights = 128; // Lights.hlsli MaxLights, GILights.Max
     constexpr uint32_t GILightFloats = 12;
     nvrhi::BufferHandle g_giLightBuffer;
     std::vector<float> g_giLightData; // main thread -> render thread, under the mutex
