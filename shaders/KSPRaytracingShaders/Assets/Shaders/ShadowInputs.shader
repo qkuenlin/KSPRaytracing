@@ -81,17 +81,30 @@ Shader "KSPRaytracing/ShadowInputs"
                 float3 dx = abs(r.z - center.z) < abs(center.z - l.z) ? r - center : center - l;
                 float3 dy = abs(t.z - center.z) < abs(center.z - b.z) ? t - center : center - b;
 
-                float3 viewNormal = normalize(cross(dx, dy));
+                float3 c = cross(dx, dy);
+                float lengthSq = dot(c, c);
+                // Degenerate (equal depths around): facing the camera, never NaN
+                float3 viewNormal = lengthSq > 1e-20 && lengthSq < 1e30 ? c * rsqrt(lengthSq) : -normalize(center);
                 if (dot(viewNormal, center) > 0.0) viewNormal = -viewNormal; // face the camera
 
                 return normalize(mul((float3x3)_RTShadowCameraToWorld, viewNormal));
             }
 
+            // The G-buffer's normal, or the depth's where it has none: forward drawn objects (the VAB's interior) leave the
+            // cleared G-buffer, rgb 0, which decodes to a constant (-1, -1, -1) normal (SIGMA's facing test then shadowed
+            // the whole VAB, the GI's and reflections' rays went down through its floor to the grass). No unit normal
+            // encodes to rgb 0 (Covered's test).
             float3 SurfaceNormal(float2 uv, float3 viewPos)
             {
-                return _RTShadowUseGBufferNormals > 0.5
-                    ? normalize(mul((float3x3)_RTShadowNormalToWorld, tex2D(_CameraGBufferTexture2, uv).xyz * 2.0 - 1.0))
-                    : NormalFromDepth(uv, viewPos);
+                float3 encoded = tex2D(_CameraGBufferTexture2, uv).xyz;
+                if (_RTShadowUseGBufferNormals > 0.5 && dot(encoded, 1.0) > 0.01)
+                {
+                    float3 n = mul((float3x3)_RTShadowNormalToWorld, encoded * 2.0 - 1.0);
+                    float lengthSq = dot(n, n);
+                    if (lengthSq > 1e-4 && lengthSq < 1e4)
+                        return n * rsqrt(lengthSq);
+                }
+                return NormalFromDepth(uv, viewPos);
             }
 
             float4 frag (v2f_img i) : SV_Target
