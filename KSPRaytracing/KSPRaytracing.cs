@@ -682,6 +682,7 @@ namespace KSPRaytracing
             Section("Ray traced shadows");
             RaytracedShadows.Enabled = Toggle("Ray traced shadows", RaytracedShadows.Enabled);
             ShadowMaskInjector.Replace = Toggle("Replace the shadow cascades (off: combined with them)", ShadowMaskInjector.Replace);
+            RaytracedShadows.TerminatorLift = Stepper("Terminator fix: lift off coarse facets (0: off)", RaytracedShadows.TerminatorLift, 0.01f, 0f, 0.5f, "{0:F2} m");
 
             if (RaytracedShadows.NativeMode)
             {

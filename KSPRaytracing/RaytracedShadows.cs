@@ -437,6 +437,9 @@ namespace KSPRaytracing
         int layerMask = Settings.DefaultLayerMask;
         float maxDistance = 10000f;
         Vector4 bias = new Vector4(0.01f, 0.001f, 0.0005f, 0f);
+        // Shadow terminator of coarse curved meshes: the ray origins lifted off their flat triangles near it, about a
+        // facet's half width in meters (ShadowInputs.shader TerminatorLift, 0: off)
+        public static float TerminatorLift = 0.05f;
 
         // The editors (VAB, SPH) keep their props, vehicles and walking kerbals on layer 16, KSP's IVA kerbal layer in flight
         // (handled as IVA there)
@@ -721,7 +724,7 @@ namespace KSPRaytracing
             shadowCommandBuffer.SetGlobalMatrix(RTShadowProjectionProperty, targetCamera.projectionMatrix);
             shadowCommandBuffer.SetGlobalMatrix(RTShadowCameraToWorldProperty, cameraToWorld);
             shadowCommandBuffer.SetGlobalVector(RTShadowLightDirProperty, lightDir);
-            shadowCommandBuffer.SetGlobalVector(RTShadowBiasProperty, bias);
+            shadowCommandBuffer.SetGlobalVector(RTShadowBiasProperty, new Vector4(bias.x, bias.y, bias.z, Mathf.Max(0f, TerminatorLift)));
             // The gbuffer's normals are in the camera's space (internal space for the IVA camera): rotated to the world
             shadowCommandBuffer.SetGlobalFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
             shadowCommandBuffer.SetGlobalMatrix(RTShadowNormalToWorldProperty, spaceToWorld);

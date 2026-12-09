@@ -1,5 +1,6 @@
 // Pass 0, ray origins for the shadow rays: world position reconstructed from the camera depth, pushed along the
-// surface normal and towards the light to avoid self-intersection, w = linear view depth (0 on sky).
+// surface normal and towards the light to avoid self-intersection, w = linear view depth (0 on sky). Near the shadow
+// terminator of coarse curved meshes also lifted off the flat triangle (TerminatorLift below).
 // Pass 1, guides for the native passes (NRD, RTGI, RT reflections): world space normal, w = 1 + smoothness (0 on sky;
 // smoothness from the gbuffer in deferred rendering, 0 in forward).
 // Pass 2, the IVA camera's coverage (RaytracedShadows.MaskBehindIVA): 1 where the cockpit covers the pixel and every
@@ -25,7 +26,8 @@ Shader "KSPRaytracing/ShadowInputs"
             float4x4 _RTShadowProjection;     // camera.projectionMatrix (non-GPU convention)
             float4x4 _RTShadowCameraToWorld;  // camera.cameraToWorldMatrix
             float4 _RTShadowLightDir;         // towards the light
-            float4 _RTShadowBias;             // x = constant normal bias, y = normal bias per meter of depth, z = light bias per meter of depth
+            float4 _RTShadowBias;             // x = constant normal bias, y = normal bias per meter of depth, z = light bias per meter of depth,
+                                              // w = terminator lift (meters, TerminatorLift)
             float _RTShadowUseGBufferNormals; // 1 in deferred, 0 in forward
             float4x4 _RTShadowNormalToWorld;  // the gbuffer's space to world (identity, or internal space to world)
             sampler2D _RTIVAMask;             // pass 2's output, the previous frame's
@@ -107,6 +109,35 @@ Shader "KSPRaytracing/ShadowInputs"
                 return NormalFromDepth(uv, viewPos);
             }
 
+            // The shadow terminator of coarse curved meshes (KSP's low poly parts, smooth normals): near it the smooth normal
+            // still faces the sun, so Unity lights the pixel, while its flat triangle already faces away, and the shadow ray
+            // leaving the triangle goes into the mesh (or what's under it: a panel over a body): shadows in the shape of the
+            // facets. Lifted from the triangle toward the smooth surface its normals describe (Hanika 2021, "Hacking the
+            // shadow terminator"): a convex mesh lies under that surface's tangent planes, so the ray leaves it. Without the
+            // triangle's vertices here, its flat normal comes from the depth and the lift is the angle between the two
+            // normals times _RTShadowBias.w (meters, about a facet's half width: the smooth surface's height over the
+            // triangle grows with both), only where the facet turns from the sun (elsewhere nothing to fix, contact shadows
+            // kept). Forward (depth normals for both): no lift.
+            float TerminatorLift(float2 uv, float3 viewPos, float3 normal)
+            {
+                if (_RTShadowBias.w <= 0.0 || _RTShadowUseGBufferNormals < 0.5)
+                    return 0.0;
+                float3 flat = NormalFromDepth(uv, viewPos);
+                float3 light = _RTShadowLightDir.xyz;
+                float smoothNoL = dot(normal, light);
+                if (smoothNoL <= 0.0) // facing away anyway: shadowed (ShadowRays.hlsl's guide test)
+                    return 0.0;
+                float sinAngle = length(cross(normal, flat));
+                // Only right at the terminator: the facet barely lit to facing away (where it's lit, nothing to fix, and
+                // a lift would start the rays past thin occluders close to the surface)
+                float terminator = saturate((0.05 - dot(flat, light)) / 0.1);
+                // Only curvature's small mismatch (half a facet's angle, under ~10 degrees on KSP's parts): bevels, hard
+                // edges, normal maps and the depth normal's errors at silhouettes differ more, lifting them dropped the
+                // shadows of thin surfaces
+                float curvature = 1.0 - smoothstep(0.15, 0.3, sinAngle);
+                return _RTShadowBias.w * sinAngle * terminator * curvature;
+            }
+
             float4 frag (v2f_img i) : SV_Target
             {
                 float2 uv = i.uv;
@@ -120,6 +151,7 @@ Shader "KSPRaytracing/ShadowInputs"
 
                 float normalBias = _RTShadowBias.x + _RTShadowBias.y * eyeDepth;
                 float lightBias = _RTShadowBias.z * eyeDepth;
+                normalBias += TerminatorLift(uv, viewPos, normal);
 
                 worldPos += normal * normalBias + _RTShadowLightDir.xyz * lightBias;
 
