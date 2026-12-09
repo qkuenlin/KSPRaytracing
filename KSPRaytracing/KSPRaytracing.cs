@@ -303,7 +303,7 @@ namespace KSPRaytracing
                     rows.Add(Stat("Reflection rays", $"{statsReflectionPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s",
                                   RaytracedShadows.ReflectionsResolution + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
                 rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
-                rows.Add(Stat("Sky", RaytracedShadows.GISky.ToString()));
+                rows.Add(Stat("Sky", RaytracedShadows.EffectiveGISky.ToString()));
             }
 
             // CPU: the main thread's work, per frame

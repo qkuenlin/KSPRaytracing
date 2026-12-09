@@ -104,6 +104,10 @@ namespace KSPRaytracing
         // probes don't see the sky without Scatterer)
         public enum GISkySource { Sky, Ambient, ReflectionProbe }
         public static GISkySource GISky = GISkySource.Sky;
+        // The editors have no scaled space to capture (the sky would be Unity's flat grey ambient): Sky uses the reflection
+        // probe there (Deferred's VAB/SPH probe, HDR, cleared to the skybox)
+        public static GISkySource EffectiveGISky =>
+            GISky == GISkySource.Sky && HighLogic.LoadedSceneIsEditor ? GISkySource.ReflectionProbe : GISky;
         // A grey (gamma space) added to what the RTGI's and reflections' misses bring back, so space or a dark night
         // isn't pitch black (0: off)
         public static float GIMissAmbient = 0.02f;
@@ -284,6 +288,11 @@ namespace KSPRaytracing
         static readonly int RTGIExposureProperty = Shader.PropertyToID("_RTGIExposure");
         static readonly int RTGIEnvironmentProperty = Shader.PropertyToID("_RTGIEnvironment");
         static readonly int RTDebugHasEnvironmentProperty = Shader.PropertyToID("_RTDebugHasEnvironment");
+        // The RT world view's sky: the environment's cube itself at full resolution (the GI's map is blurred on purpose)
+        static readonly int RTDebugEnvironmentCubeProperty = Shader.PropertyToID("_RTDebugEnvironmentCube");
+        static readonly int RTDebugEnvironmentCubeScaleProperty = Shader.PropertyToID("_RTDebugEnvironmentCubeScale");
+        static Texture environmentCube; // UpdateEnvironment's: the probe or the captured sky, null for Unity's ambient
+        static float environmentCubeScale = 1f;
         static readonly int UseRTGIProperty = Shader.PropertyToID("useRTGIOnCurrentCamera");
         static readonly int RTReflectionTextureProperty = Shader.PropertyToID("_RTReflectionTexture");
         static readonly int UseRTReflectionsProperty = Shader.PropertyToID("useRTReflectionsOnCurrentCamera");
@@ -1113,9 +1122,12 @@ namespace KSPRaytracing
             // The environment: Unity's ambient, or the most important reflection probe around the camera, else Unity's
             // default (skybox)
             float scale = 1f;
-            Texture cube = GISky == GISkySource.ReflectionProbe ? FindEnvironmentProbe(out scale)
-                         : GISky == GISkySource.Sky ? CaptureSky() : null;
-            if (cube == null && GISky != GISkySource.ReflectionProbe)
+            GISkySource sky = EffectiveGISky;
+            Texture cube = sky == GISkySource.ReflectionProbe ? FindEnvironmentProbe(out scale)
+                         : sky == GISkySource.Sky ? CaptureSky() : null;
+            environmentCube = cube;
+            environmentCubeScale = scale;
+            if (cube == null && sky != GISkySource.ReflectionProbe)
             {
                 SetAmbientSH(shadowCommandBuffer, AmbientSH());
                 if (Time.unscaledTime - lastAmbientLog > 10f)
@@ -1206,9 +1218,13 @@ namespace KSPRaytracing
             {
                 environmentProbeFrame = Time.frameCount;
                 Vector3 position = targetCamera.transform.position;
+                // HDR probes first: in the editors TexturesUnlimited's (TUEditorReflectionProbe, 8 bit, rendered once,
+                // mostly green ground: every ray missing the RT world came back green) wins on importance over
+                // Deferred's HDR VAB/SPH probe
                 environmentProbe = FindObjectsOfType<ReflectionProbe>()
                     .Where(p => p.isActiveAndEnabled && p.texture != null && p.bounds.Contains(position))
-                    .OrderByDescending(p => p.importance)
+                    .OrderByDescending(p => p.hdr)
+                    .ThenByDescending(p => p.importance)
                     .ThenBy(p => p.bounds.size.sqrMagnitude)
                     .FirstOrDefault();
 
@@ -1332,7 +1348,10 @@ namespace KSPRaytracing
             bool environment = NativeMode && giMaterial != null;
             if (environment) UpdateEnvironment(reflectionEnvironment != null); // keeps the reflections' as they are
             debugMaterial.SetTexture(RTGIEnvironmentProperty, environment ? (Texture)giEnvironment : Texture2D.blackTexture);
-            debugMaterial.SetFloat(RTDebugHasEnvironmentProperty, environment ? 1f : 0f);
+            bool cube = environment && environmentCube != null;
+            debugMaterial.SetFloat(RTDebugHasEnvironmentProperty, environment ? (cube ? 2f : 1f) : 0f);
+            if (cube) debugMaterial.SetTexture(RTDebugEnvironmentCubeProperty, environmentCube);
+            debugMaterial.SetFloat(RTDebugEnvironmentCubeScaleProperty, environmentCubeScale);
             debugMaterial.SetVector(RTShadowLightDirProperty, lightDir);
 
             if (!pickOnly)
