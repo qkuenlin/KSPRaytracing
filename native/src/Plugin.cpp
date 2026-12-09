@@ -2974,7 +2974,9 @@ namespace
                 .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
                 .setVertexStride(12)
                 .setVertexCount(mesh.vertexCount);
-            geometries.push_back(nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::Opaque));
+            // Not opaque, as the other meshes': instances without alpha cut materials are forced opaque (InstanceFlagsFor),
+            // the others (DMagic's SIGINT dish, KSP/Alpha/Cutoff) are tested
+            geometries.push_back(nvrhi::rt::GeometryDesc().setTriangles(triangles).setFlags(nvrhi::rt::GeometryFlags::NoDuplicateAnyHitInvocation));
         }
         return geometries;
     }
@@ -3812,11 +3814,10 @@ namespace
                 if (skinned != g_skinnedInstances.end() && skinned->second.built)
                 {
                     blas = skinned->second.blas;
-                    // Its own vertex data (skinned normals) with the renderer's materials; opaque geometries
+                    // Its own vertex data (skinned normals) with the renderer's materials, alpha tested as the others
                     auto data = g_skinnedVertexData.find(instance.meshId);
                     if (data != g_skinnedVertexData.end())
                         GetGeometryBase(instance.meshId, data->second, instance.materialSet, geometryBase, alphaTested);
-                    alphaTested = false;
                 }
             }
 

@@ -1191,6 +1191,10 @@ namespace KSPRaytracing
             if (material == null || material.renderQueue >= 3000) return false;
 
             bool alphaTest = material.renderQueue >= 2400 || material.IsKeywordEnabled("ALPHA_CUTOFF") || material.IsKeywordEnabled("_ALPHATEST_ON");
+            // KSP's fairing shaders (KSP/Specular (Cutoff), KSP/Bumped Specular Opaque (Cutoff)...): no _Cutoff, they clip
+            // on _Opacity (the editor's see-through panels), their texture's alpha is the specular: opaque
+            if (alphaTest && !material.HasProperty("_Cutoff") && !material.HasProperty("_texCutoff") && material.HasProperty("_Opacity"))
+                return false;
             return alphaTest && material.HasProperty("_MainTex") && material.GetTexture("_MainTex") is Texture2D;
         }
 
