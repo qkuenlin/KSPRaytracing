@@ -85,6 +85,7 @@ Shader "KSPRaytracing/GlassInputs"
             #pragma fragment frag
             #pragma target 5.0
             #include "UnityCG.cginc"
+            #include "RTRange.cginc"
 
             sampler2D oceanGbufferDepth;
             sampler2D oceanGbufferNormalsAndSigma;
@@ -134,6 +135,8 @@ Shader "KSPRaytracing/GlassInputs"
 #endif
                     discard;
                 float eyeDepth = LinearEyeDepth(oceanDepth);
+                if (RTRangeWeight(eyeDepth) <= 0.0)
+                    discard; // beyond the RT world's range: Scatterer's own reflections
                 float3 world = _RTOceanCameraWorld.xyz + dir * (eyeDepth / max(dot(dir, _RTOceanCameraForward.xyz), 1e-4));
 
                 float4 packed = tex2Dlod(oceanGbufferNormalsAndSigma, float4(uv, 0.0, 0.0));
@@ -143,9 +146,15 @@ Shader "KSPRaytracing/GlassInputs"
                 normal.z = packed.w > 0.0 ? normal.z : -normal.z;
                 normal = normalize(normal);
 
-                // Mirror rays kept above the water (Deferred's SSR does the same): a wave facing away, or a grazing
-                // reflection into the water, gets the normal of the nearest reflection just over the horizon
+                // Mirror rays kept on the camera's side of the water (Deferred's SSR does the same above it): a wave
+                // facing away, or a grazing reflection through the surface, gets the normal of the nearest reflection
+                // just off it. From under the water, its underside: the normal and "up" flipped (the rays go down).
                 float3 up = normalize(world - _RTOceanPlanetCenter.xyz);
+                if (dot(_RTOceanCameraWorld.xyz - world, up) < 0.0)
+                {
+                    up = -up;
+                    normal = -normal;
+                }
                 float3 r = reflect(dir, normal);
                 const float minUp = 0.02;
                 if (dot(normal, -dir) <= 0.0 || dot(r, up) < minUp)

@@ -30,6 +30,10 @@ namespace KSPRaytracing
         // D3D11 native plugin: skinned meshes (kerbals, flags, launch clamp hoses), skinned on the GPU every frame
         [Persistent] public bool nativeIncludeSkinned = true;
 
+        // D3D11 native plugin, in the VAB and the SPH (crowds of kerbals): skinned poses updated per frame, in turn
+        // (0: no skinned meshes in the editors)
+        [Persistent] public int editorSkinnedPerFrame = 2;
+
         // D3D11 native plugin: skinned BLASes refit every frame (false: fully rebuilt every frame, slower)
         [Persistent] public bool nativeSkinnedRefit = true;
         [Persistent] public float sunSizeScale = 1f;

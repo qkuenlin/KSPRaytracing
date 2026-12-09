@@ -7,7 +7,8 @@
 //   7 SunShadow    ray traced sun visibility at the hit point
 //   8 Categories   instance mask category (RaytracingScene.Mask*), lightly shaded
 //   9 InstanceIds  8-bit instance hash, one color per id, lightly shaded
-// Sky / misses show the GI environment (the selected GI sky, RaytracedShadows.GISky) in native mode, dark blue otherwise.
+// Sky / misses show the GI environment (the selected GI sky, RaytracedShadows.GISky) in native mode, dark blue otherwise:
+// its cube at full resolution (the probe, the captured sky), else the GI's lat-long map (Unity's ambient).
 Shader "KSPRaytracing/WorldDebug"
 {
     SubShader
@@ -31,7 +32,9 @@ Shader "KSPRaytracing/WorldDebug"
             float4 _RTShadowLightDir;
             int _RTDebugMode;
             sampler2D _RTGIEnvironment;          // lat-long, see GIDebug.shader pass 1
-            float _RTDebugHasEnvironment;
+            float _RTDebugHasEnvironment;        // 0: none, 1: the lat-long only (Unity's ambient), 2: the cube below too
+            UNITY_DECLARE_TEXCUBE(_RTDebugEnvironmentCube); // the environment's own cube, full resolution
+            float _RTDebugEnvironmentCubeScale;
 
             float3 RayDir(int2 p)
             {
@@ -86,6 +89,11 @@ Shader "KSPRaytracing/WorldDebug"
                     if (_RTDebugHasEnvironment <= 0.0)
                         return float4(0.02, 0.03, 0.08, 1.0);
                     float3 dir = RayDir(p);
+                    if (_RTDebugHasEnvironment > 1.5)
+                    {
+                        float3 sky = UNITY_SAMPLE_TEXCUBE_LOD(_RTDebugEnvironmentCube, dir, 0.0).rgb * _RTDebugEnvironmentCubeScale;
+                        return float4(all(isfinite(sky)) ? max(sky, 0.0) : 0.0, 1.0);
+                    }
                     float2 envUv = float2(atan2(dir.x, dir.z) / (2.0 * UNITY_PI) + 0.5, asin(clamp(dir.y, -1.0, 1.0)) / UNITY_PI + 0.5);
                     envUv.y = min(envUv.y * (8.0 / 9.0), 8.0 / 9.0 - 0.5 / 144.0); // the sharp map of GIDebug.shader pass 1's layout
                     return float4(tex2Dlod(_RTGIEnvironment, float4(envUv, 0.0, 0.0)).rgb, 1.0);

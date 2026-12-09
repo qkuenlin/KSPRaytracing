@@ -60,6 +60,12 @@ set(SHADERS
     "IndirectRaysDiffuse:IndirectRays:DIFFUSE" "IndirectRaysDiffuseDebug:IndirectRays:DIFFUSE,DEBUG=1"
     "IndirectRaysSpecular:IndirectRays:SPECULAR" "IndirectRaysSpecularDebug:IndirectRays:SPECULAR,DEBUG=1"
     "IndirectRaysMirror:IndirectRays:MIRROR" # glass mirror reflections
+    # The same rays split in two dispatches (the trace, then the lighting of its hits), RaytracedShadows.SplitIndirect
+    "IndirectTraceDiffuse:IndirectRays:DIFFUSE,PASS_TRACE=1" "IndirectShadeDiffuse:IndirectRays:DIFFUSE,PASS_SHADE=1"
+    "IndirectTraceSpecular:IndirectRays:SPECULAR,PASS_TRACE=1" "IndirectShadeSpecular:IndirectRays:SPECULAR,PASS_SHADE=1"
+    # The screen space trace before them (queues the rays it can't settle) and the trace pass's indirect arguments
+    "IndirectScreenDiffuse:IndirectRays:DIFFUSE,PASS_SCREEN=1" "IndirectScreenSpecular:IndirectRays:SPECULAR,PASS_SCREEN=1"
+    "IndirectArgs:IndirectRays:DIFFUSE,PASS_ARGS=1"
     "GIResolveDiffuse:GIResolve:DIFFUSE" "GIResolveSpecular:GIResolve:SPECULAR")
 foreach(ENTRY ${SHADERS})
     string(REPLACE ":" ";" PARTS "${ENTRY}")

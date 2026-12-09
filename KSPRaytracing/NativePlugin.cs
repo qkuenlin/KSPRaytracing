@@ -56,6 +56,8 @@ namespace KSPRaytracing
             // GPU time per stage, last frame
             public float gpuTotalMs, gpuMeshBuildsMs, gpuSkinningMs, gpuTlasMs, gpuShadowsMs, gpuDebugMs, gpuDenoiseMs, gpuGIMs, gpuGIDenoiseMs, gpuGIUpsampleMs;
             public float gpuReflectionsMs, gpuReflectionsDenoiseMs, gpuReflectionsUpsampleMs, gpuGlassMs;
+            public float gpuGITraceMs, gpuGIShadeMs, gpuReflectionsTraceMs, gpuReflectionsShadeMs; // split passes (the single pass: gpuGIMs, gpuReflectionsMs)
+            public float gpuGIScreenMs, gpuReflectionsScreenMs; // the screen trace before the split passes' ray tracing
             public int staticMeshes, skinnedMeshes, skinnedInstances, tlasInstances, missingInstances, pendingReadbacks;
             public int blasBuilds, refits, rebuilds, posed; // last frame
             public long staticGeometryBytes, staticBlasBytes, skinnedBytes, tlasBytes, textureBytes;
@@ -159,6 +161,12 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+        delegate void SetMissAmbientFn(float ambient);
+        delegate void SetSpecularResolveFn(int mode, float strength);
+        delegate void SetSplitIndirectFn(int enabled);
+        delegate void SetGICheckerboardFn(int mask);
+        delegate void SetScreenTraceFn(int enabled, int steps, float maxDistance, float thickness, int emission);
+        delegate void SetScreenMaterialFn(int view, IntPtr albedoTexture, IntPtr specularTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetRelaxAntilagFn(int gi, int reflections);
@@ -229,6 +237,12 @@ namespace KSPRaytracing
         static SetRelaxAntilagFn setRelaxAntilag;
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
+        static SetMissAmbientFn setMissAmbient;
+        static SetSpecularResolveFn setSpecularResolve;
+        static SetSplitIndirectFn setSplitIndirect;
+        static SetGICheckerboardFn setGICheckerboard;
+        static SetScreenTraceFn setScreenTrace;
+        static SetScreenMaterialFn setScreenMaterial;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
         static readonly float[] debugProjection = new float[4], debugCameraPos = new float[4], debugCameraToWorld = new float[9];
@@ -328,6 +342,12 @@ namespace KSPRaytracing
             setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setMissAmbient = GetExport<SetMissAmbientFn>(module, "KSPRT_SetMissAmbient");
+            setSpecularResolve = GetExport<SetSpecularResolveFn>(module, "KSPRT_SetSpecularResolve");
+            setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
+            setGICheckerboard = GetExport<SetGICheckerboardFn>(module, "KSPRT_SetGICheckerboard");
+            setScreenTrace = GetExport<SetScreenTraceFn>(module, "KSPRT_SetScreenTrace");
+            setScreenMaterial = GetExport<SetScreenMaterialFn>(module, "KSPRT_SetScreenMaterial");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
             var getRenderEventFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventFunc");
@@ -517,9 +537,46 @@ namespace KSPRaytracing
         }
 
         // Specular highlights (sun and lights) at the GI hits
+        // A grey added to the RTGI's and reflections' misses (gamma space, 0: off)
+        public static void SetMissAmbient(float ambient)
+        {
+            if (Initialized && setMissAmbient != null) setMissAmbient(ambient);
+        }
+
+        // The reflections' SH resolve (GIResolve.hlsl): 0 NRD's, 1 the SG warp, 2 the anisotropic SG warp
+        public static void SetSpecularResolve(int mode, float strength)
+        {
+            if (Initialized && setSpecularResolve != null) setSpecularResolve(mode, strength);
+        }
+
         public static void SetGISpecular(bool enabled)
         {
             if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);
+        }
+
+        // RTGI and RT reflections as two dispatches (trace, then shade the hits) or the single pass
+        public static void SetSplitIndirect(bool enabled)
+        {
+            if (Initialized && setSplitIndirect != null) setSplitIndirect(enabled ? 1 : 0);
+        }
+
+        // Checkerboard rays (denoised only): half the pixels traced each frame, NRD reconstructs the others
+        public static void SetGICheckerboard(bool gi, bool reflections)
+        {
+            if (Initialized && setGICheckerboard != null) setGICheckerboard((gi ? 1 : 0) | (reflections ? 2 : 0));
+        }
+
+        // Screen space trace before the ray tracing (the split trace pass)
+        public static void SetScreenTrace(bool enabled, int steps, float maxDistance, float thickness, bool emission)
+        {
+            if (Initialized && setScreenTrace != null) setScreenTrace(enabled ? 1 : 0, steps, maxDistance, thickness, emission ? 1 : 0);
+        }
+
+        // A shadow view's G-buffer albedo and specular copies for the screen trace's hits (null: none, a forward camera)
+        public static void SetScreenMaterial(int view, RenderTexture albedo, RenderTexture specular)
+        {
+            if (!Initialized || setScreenMaterial == null) return;
+            setScreenMaterial(view, albedo != null ? albedo.GetNativeTexturePtr() : IntPtr.Zero, specular != null ? specular.GetNativeTexturePtr() : IntPtr.Zero);
         }
 
         // RTGI and RT reflections resolutions: render pixels per traced pixel, per axis (1 full resolution)

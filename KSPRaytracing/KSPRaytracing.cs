@@ -48,6 +48,7 @@ namespace KSPRaytracing
             RaytracingScene.IncludeInternals = settings.includeIVA;
             RaytracingScene.IncludeSkinned = settings.includeSkinned;
             NativeScene.IncludeSkinned = settings.nativeIncludeSkinned;
+            NativeScene.EditorSkinnedPerFrame = Mathf.Max(0, settings.editorSkinnedPerFrame);
             NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
@@ -135,6 +136,7 @@ namespace KSPRaytracing
             SceneManager.sceneLoaded -= OnSceneLoadedNative;
             GameEvents.OnCameraChange.Remove(OnCameraChange);
             IVALightmap.Restore();
+            SceneryLightmapper.Restore();
             DeferredSSR.Restore();
             ScattererOcean.Restore();
         }
@@ -162,6 +164,9 @@ namespace KSPRaytracing
                            RaytracedShadows.OceanReflections;
             ScattererOcean.Update(rtWater || DeferredSSR.Off, rtWater);
             IVALightmap.Update();
+            // The VAB's and SPH's interiors in the G-buffer while the GI is applied (our reflections pass installed)
+            Shader.SetGlobalFloat("_RTReflectionsPassDebug", RaytracedShadows.ReflectionsPassDebug ? 1f : 0f);
+            SceneryLightmapper.Update(RaytracedShadows.Active && RaytracedShadows.NativeMode && RaytracedShadows.ApplyGI && DeferredLighting.Installed);
         }
 
         void UpdateStats()
@@ -199,6 +204,12 @@ namespace KSPRaytracing
                 statsSum.gpuReflectionsDenoiseMs += stats.gpuReflectionsDenoiseMs;
                 statsSum.gpuReflectionsUpsampleMs += stats.gpuReflectionsUpsampleMs;
                 statsSum.gpuGlassMs += stats.gpuGlassMs;
+                statsSum.gpuGITraceMs += stats.gpuGITraceMs;
+                statsSum.gpuGIShadeMs += stats.gpuGIShadeMs;
+                statsSum.gpuReflectionsTraceMs += stats.gpuReflectionsTraceMs;
+                statsSum.gpuReflectionsShadeMs += stats.gpuReflectionsShadeMs;
+                statsSum.gpuGIScreenMs += stats.gpuGIScreenMs;
+                statsSum.gpuReflectionsScreenMs += stats.gpuReflectionsScreenMs;
                 statsSum.blasBuilds += stats.blasBuilds;
                 statsSum.refits += stats.refits;
                 statsSum.rebuilds += stats.rebuilds;
@@ -226,6 +237,16 @@ namespace KSPRaytracing
         static StatRow Stat(string label, string value, string note = "", int indent = 0) => new StatRow { label = label, value = value, note = note, indent = indent };
         static string Ms(double ms) => $"{ms:F2} ms";
 
+        // The split pipeline's two passes under the rays (RaytracedShadows.SplitIndirect), when they ran. The RTGI's and
+        // reflections' traces run side by side (so do their lighting passes): each one's time can include some of the other's
+        static void AddSplitRows(List<StatRow> rows, float screen, float trace, float shade, double pixels)
+        {
+            if (trace <= 0f && shade <= 0f) return;
+            if (screen > 0f) rows.Add(Stat("screen trace", Ms(screen), pixels > 0 ? $"{screen * 1e6 / pixels:F2} ns per pixel" : "", 2));
+            rows.Add(Stat(screen > 0f ? "ray tracing (queued rays)" : "ray tracing", Ms(trace), pixels > 0 ? $"{trace * 1e6 / pixels:F2} ns per pixel" : "", 2));
+            rows.Add(Stat("lighting", Ms(shade), pixels > 0 ? $"{shade * 1e6 / pixels:F2} ns per pixel" : "", 2));
+        }
+
         // Averages over the interval (frames: with native stats), sizes and counts the latest
         List<StatRow> BuildStatRows(NativePlugin.Stats latest, int frames, float seconds)
         {
@@ -234,10 +255,10 @@ namespace KSPRaytracing
             float n = frames;
             var s = statsSum;
             bool gi = statsGIFrames > 0;
-            float giRays = s.gpuGIMs / n, giDenoise = s.gpuGIDenoiseMs / n, giUpsample = s.gpuGIUpsampleMs / n;
+            float giRays = (s.gpuGIMs + s.gpuGIScreenMs + s.gpuGITraceMs + s.gpuGIShadeMs) / n, giDenoise = s.gpuGIDenoiseMs / n, giUpsample = s.gpuGIUpsampleMs / n;
             float giTotal = giRays + giDenoise + giUpsample;
             double giPixels = gi ? statsGIPixels / (double)statsGIFrames : 0.0;
-            float reflRays = s.gpuReflectionsMs / n, reflDenoise = s.gpuReflectionsDenoiseMs / n, reflUpsample = s.gpuReflectionsUpsampleMs / n;
+            float reflRays = (s.gpuReflectionsMs + s.gpuReflectionsScreenMs + s.gpuReflectionsTraceMs + s.gpuReflectionsShadeMs) / n, reflDenoise = s.gpuReflectionsDenoiseMs / n, reflUpsample = s.gpuReflectionsUpsampleMs / n;
             float reflTotal = reflRays + reflDenoise + reflUpsample;
             double reflPixels = gi ? statsReflectionPixels / (double)statsGIFrames : 0.0;
 
@@ -249,6 +270,7 @@ namespace KSPRaytracing
             {
                 rows.Add(Stat("RTGI", Ms(giTotal)));
                 rows.Add(Stat("rays", Ms(giRays), giPixels > 0 ? $"{giRays * 1e6 / giPixels:F2} ns per pixel" : "", 1));
+                AddSplitRows(rows, s.gpuGIScreenMs / n, s.gpuGITraceMs / n, s.gpuGIShadeMs / n, giPixels);
                 rows.Add(Stat("denoiser", Ms(giDenoise), RaytracedShadows.GIDenoiser.ToString(), 1));
                 if (giUpsample > 0f) rows.Add(Stat("upsample", Ms(giUpsample), "", 1));
             }
@@ -260,6 +282,7 @@ namespace KSPRaytracing
             {
                 rows.Add(Stat("RT reflections", Ms(reflTotal)));
                 rows.Add(Stat("rays", Ms(reflRays), reflPixels > 0 ? $"{reflRays * 1e6 / reflPixels:F2} ns per pixel" : "", 1));
+                AddSplitRows(rows, s.gpuReflectionsScreenMs / n, s.gpuReflectionsTraceMs / n, s.gpuReflectionsShadeMs / n, reflPixels);
                 rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracedShadows.ReflectionsDenoiser.ToString(), 1));
                 if (reflUpsample > 0f) rows.Add(Stat("upsample", Ms(reflUpsample), "", 1));
             }
@@ -280,7 +303,7 @@ namespace KSPRaytracing
                     rows.Add(Stat("Reflection rays", $"{statsReflectionPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s",
                                   RaytracedShadows.ReflectionsResolution + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
                 rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
-                rows.Add(Stat("Sky", RaytracedShadows.GISky.ToString()));
+                rows.Add(Stat("Sky", RaytracedShadows.EffectiveGISky.ToString()));
             }
 
             // CPU: the main thread's work, per frame
@@ -326,7 +349,17 @@ namespace KSPRaytracing
                 return;
             }
 
-            if (!GUILayout.Button(RaytracedShadows.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)"))
+            GUILayout.BeginHorizontal();
+            bool clicked = GUILayout.Button(RaytracedShadows.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)");
+            // Instant A/B: every effect out of the render, the device and the scene kept
+            if (!RaytracedShadows.Suspended &&
+                GUILayout.Button(RaytracedShadows.Bypassed ? "Effects: BYPASSED" : "Effects: ON", GUILayout.Width(140f)))
+            {
+                RaytracedShadows.Bypassed = !RaytracedShadows.Bypassed;
+                Debug.Log($"[KSPRaytracing] Effects {(RaytracedShadows.Bypassed ? "bypassed" : "back on")}");
+            }
+            GUILayout.EndHorizontal();
+            if (!clicked)
                 return;
 
             if (!RaytracedShadows.Suspended)
@@ -649,6 +682,7 @@ namespace KSPRaytracing
             Section("Ray traced shadows");
             RaytracedShadows.Enabled = Toggle("Ray traced shadows", RaytracedShadows.Enabled);
             ShadowMaskInjector.Replace = Toggle("Replace the shadow cascades (off: combined with them)", ShadowMaskInjector.Replace);
+            RaytracedShadows.TerminatorLift = Stepper("Terminator fix: lift off coarse facets (0: off)", RaytracedShadows.TerminatorLift, 0.01f, 0f, 0.5f, "{0:F2} m");
 
             if (RaytracedShadows.NativeMode)
             {
@@ -689,16 +723,37 @@ namespace KSPRaytracing
 
             Section("Render");
             RaytracedShadows.ApplyGI = Toggle("RTGI in the render", RaytracedShadows.ApplyGI);
+            RaytracedShadows.ReflectionsPassDebug = Toggle("Debug: reflections pass coverage (red: GI, green: range, blue: albedo)", RaytracedShadows.ReflectionsPassDebug);
             if (RaytracedShadows.ApplyGI && !DeferredLighting.Installed)
                 GUILayout.Label("Needs Deferred (its reflections pass)");
             RaytracedShadows.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracedShadows.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracedShadows.GISceneryLightmap = Stepper($"VAB/SPH baked lightmap kept ({SceneryLightmapper.Count} materials)", RaytracedShadows.GISceneryLightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracedShadows.GISceneryLightmapSources = Stepper("VAB/SPH lightmap kept whole above (windows, lamps)", RaytracedShadows.GISceneryLightmapSources, 0.1f, 0f, 8f, "{0:F1}");
+            RaytracedShadows.RangeFadeStart = Stepper("RT effects fade out from (of the RT world's range, 0: never)", RaytracedShadows.RangeFadeStart, 0.05f, 0f, 0.95f, "{0:P0}");
 
             Section("Rays (also the reflections')");
             RaytracedShadows.GISky = Cycle("Sky (rays that miss)", RaytracedShadows.GISky);
+            RaytracedShadows.GIMissAmbient = Stepper("Ambient added to misses", RaytracedShadows.GIMissAmbient, 0.01f, 0f, 0.5f, "{0:F2}");
+            RaytracedShadows.GIMissAmbientBoostScale = Stepper("Plus KSP's ambient light boost times", RaytracedShadows.GIMissAmbientBoostScale, 0.05f, 0f, 1f, "{0:F2}");
+            GUILayout.Label($"Misses' ambient now: {RaytracedShadows.MissAmbient:F3} (ambient light boost {GameSettings.AMBIENTLIGHT_BOOSTFACTOR:P0})");
             RaytracedShadows.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracedShadows.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
             GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
             RaytracedShadows.GISpecular = Toggle("Specular highlights at hits", RaytracedShadows.GISpecular);
+            RaytracedShadows.SplitIndirect = Toggle("Split trace and lighting passes (RTGI and reflections)", RaytracedShadows.SplitIndirect);
+            if (RaytracedShadows.SplitIndirect)
+            {
+                RaytracedShadows.ScreenTrace = Toggle("Screen space trace before the ray tracing", RaytracedShadows.ScreenTrace);
+                if (RaytracedShadows.ScreenTrace)
+                {
+                    RaytracedShadows.ScreenTraceSteps = (int)Stepper("Screen trace steps", RaytracedShadows.ScreenTraceSteps, 4f, 4f, 64f, "{0:F0}");
+                    RaytracedShadows.ScreenTraceMaxDistance = Stepper("Screen trace reach", RaytracedShadows.ScreenTraceMaxDistance, 10f, 10f, 1000f, "{0:F0} m");
+                    RaytracedShadows.ScreenTraceThickness = Stepper("Screen trace thickness", RaytracedShadows.ScreenTraceThickness, 0.005f, 0.005f, 0.2f, "{0:P1} of the depth");
+                    RaytracedShadows.ScreenTraceEmission = Toggle("Screen hits' emission (short ray)", RaytracedShadows.ScreenTraceEmission);
+                    GUILayout.Label("Debug: GI or reflections view \"ScreenTrace\": green screen hit, orange ray traced after it, red ray traced alone, blue missed");
+                }
+            }
             RaytracedShadows.GIResolution = Cycle("RTGI resolution (traced, denoised)", RaytracedShadows.GIResolution);
+            RaytracedShadows.GICheckerboard = Toggle("RTGI checkerboard (half the rays, needs the denoiser)", RaytracedShadows.GICheckerboard);
 
             Section("Denoiser");
             RaytracedShadows.GIDenoiser = Cycle("Denoiser", RaytracedShadows.GIDenoiser);
@@ -741,6 +796,7 @@ namespace KSPRaytracing
             if (DeferredSSR.Off)
                 GUILayout.Label("Deferred's SSR is off meanwhile");
             RaytracedShadows.ReflectionsResolution = Cycle("Resolution (traced, denoised)", RaytracedShadows.ReflectionsResolution);
+            RaytracedShadows.ReflectionsCheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracedShadows.ReflectionsCheckerboard);
             GUILayout.Label("Sky, lights and highlights at hits: the RTGI tab's Rays");
             DeferredLighting.GGXLights = Toggle("GGX lights in the render (the rays' shading)", DeferredLighting.GGXLights);
             if (DeferredLighting.GGXLights && !DeferredLighting.ShadingInstalled)
@@ -789,6 +845,12 @@ namespace KSPRaytracing
                 RaytracedShadows.ReflectionsPrepassBlur = Stepper("Pre-blur", RaytracedShadows.ReflectionsPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
                 if (RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAX || RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH)
                     RaytracedShadows.ReflectionsAntilag = Toggle("ReLAX antilag", RaytracedShadows.ReflectionsAntilag);
+                if (RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH || RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReBLURSH)
+                {
+                    RaytracedShadows.SpecularResolve = Cycle("SH resolve", RaytracedShadows.SpecularResolve);
+                    if (RaytracedShadows.SpecularResolve != RaytracedShadows.SpecularResolveMode.NRD)
+                        RaytracedShadows.SpecularResolveStrength = Stepper("SG resolve strength", RaytracedShadows.SpecularResolveStrength, 0.05f, 0f, 1f, "{0:P0}");
+                }
                 bool validation = Toggle("NRD validation overlay", RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.Reflections);
                 if (validation) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Reflections;
                 else if (RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.Reflections) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Off;
@@ -813,6 +875,7 @@ namespace KSPRaytracing
             {
                 RaytracedShadows.WorldDebugMode mode = Cycle("Mode", RaytracedShadows.DebugMode);
                 if (mode != RaytracedShadows.DebugMode) RaytracedShadows.DebugMode = mode;
+                RaytracedShadows.DebugGlassSeeThrough = Toggle("Glass panes as the shadow rays see them (through), else as the GI's (solid)", RaytracedShadows.DebugGlassSeeThrough);
                 if (RaytracedShadows.DebugMode <= RaytracedShadows.WorldDebugMode.Smoothness && !RaytracedShadows.SurfaceModesAvailable)
                     GUILayout.Label("Needs native mode with rtgi: showing SunShadow");
                 if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
@@ -852,6 +915,8 @@ namespace KSPRaytracing
                 {
                     bool refit = Toggle("Refit their BLAS (off: rebuild)", NativePlugin.SkinnedRefit);
                     if (refit != NativePlugin.SkinnedRefit) NativePlugin.SkinnedRefit = refit;
+                    NativeScene.EditorSkinnedPerFrame = (int)Stepper("VAB/SPH: poses per frame (0: none)",
+                        NativeScene.EditorSkinnedPerFrame, 1f, 0f, 64f, "{0:F0}");
                 }
 
                 Section("Water");

@@ -19,6 +19,9 @@ namespace KSPRaytracing
     {
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
+        // In the VAB and the SPH: skinned poses updated per frame, in turn (0: no skinned meshes there)
+        public static int EditorSkinnedPerFrame = 2;
+        static int lastSkinnedCount;
         // The oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
         public static bool IncludeWater = true;
 
@@ -146,6 +149,10 @@ namespace KSPRaytracing
         {
             public EmissiveDriver driver;
             public string property; // the color property it drives
+            // Animated: the part has animations, which write animated material colors into the renderer's property block,
+            // so a black there is their value (off), not "unset" (NFE's reactors under Kerbalism: cold, glowing in the
+            // RT world from their material's white)
+            public bool partAnimated;
         }
 
         // KSP/Scenery/Emissive/* (the KSC's lights): on at night only. Their _EmissiveColor stays the same all day, the
@@ -168,8 +175,11 @@ namespace KSPRaytracing
             NightFactor = Mathf.Clamp01((0.1f - sinElevation) / 0.2f);
         }
 
+        // The KSC's night lights: KSP/Scenery/Emissive/*, but the editors' interiors (KSP/Scenery/Emissive/Lightmapper*, and
+        // our stand-in for it): their windows and lamps glow day and night
         static bool IsNightLight(Material material) =>
-            material != null && material.shader != null && material.shader.name.StartsWith("KSP/Scenery/Emissive/");
+            material != null && material.shader != null && material.shader.name.StartsWith("KSP/Scenery/Emissive/") &&
+            !material.shader.name.StartsWith("KSP/Scenery/Emissive/Lightmapper");
 
         static readonly Dictionary<int, EmissiveSetup> rendererEmissive = new Dictionary<int, EmissiveSetup>(); // by renderer id
         static EmissiveSetup currentEmissive; // the renderer GetMaterialSet makes a set for
@@ -189,10 +199,10 @@ namespace KSPRaytracing
             {
                 foreach (PartModule module in part.Modules)
                 {
-                    if (module is ModuleColorChanger changer &&
-                        (changer.shaderProperty == "_EmissiveColor" || changer.shaderProperty == "_EmissionColor"))
+                    string driven = DrivenEmissiveProperty(module);
+                    if (driven != null)
                     {
-                        setup = new EmissiveSetup { driver = EmissiveDriver.PropertyBlock, property = changer.shaderProperty };
+                        setup = new EmissiveSetup { driver = EmissiveDriver.PropertyBlock, property = driven };
                         break;
                     }
                     if (module is ModuleLight && setup.driver == EmissiveDriver.None)
@@ -206,13 +216,43 @@ namespace KSPRaytracing
                     if (material == null) continue;
                     string property = material.HasProperty("_EmissiveColor") ? "_EmissiveColor" : material.HasProperty("_EmissionColor") ? "_EmissionColor" : null;
                     if (property == null) continue;
-                    setup = new EmissiveSetup { driver = EmissiveDriver.Animated, property = property };
+                    setup = new EmissiveSetup
+                    {
+                        driver = EmissiveDriver.Animated, property = property,
+                        partAnimated = part.GetComponentInChildren<Animation>(true) != null || part.GetComponentInChildren<Animator>(true) != null,
+                    };
                     break;
                 }
             }
             if (setup.driver == EmissiveDriver.None) setup = NightLightSetupOf(materials);
             rendererEmissive[id] = setup;
             return setup;
+        }
+
+        // The emissive color a part module drives in its renderers' property blocks (black: off), null if none: stock's
+        // ModuleColorChanger (cockpit lights), and any module with a shaderProperty field on it (Restock's radiators'
+        // heat glow, SystemHeat's ModuleSystemHeatColorAnimator), unless its enableHeatEmissive is off
+        static readonly Dictionary<System.Type, (System.Reflection.FieldInfo property, System.Reflection.FieldInfo enabled)> emissiveFields =
+            new Dictionary<System.Type, (System.Reflection.FieldInfo, System.Reflection.FieldInfo)>();
+
+        static string DrivenEmissiveProperty(PartModule module)
+        {
+            if (module == null) return null;
+            System.Type type = module.GetType();
+            if (!emissiveFields.TryGetValue(type, out var fields))
+            {
+                const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                                                             System.Reflection.BindingFlags.Instance;
+                System.Reflection.FieldInfo property = type.GetField("shaderProperty", flags);
+                System.Reflection.FieldInfo enabled = type.GetField("enableHeatEmissive", flags);
+                fields = (property != null && property.FieldType == typeof(string) ? property : null,
+                          enabled != null && enabled.FieldType == typeof(bool) ? enabled : null);
+                emissiveFields[type] = fields;
+            }
+            if (fields.property == null) return null;
+            if (fields.enabled != null && !(bool)fields.enabled.GetValue(module)) return null;
+            string name = fields.property.GetValue(module) as string;
+            return name == "_EmissiveColor" || name == "_EmissionColor" ? name : null;
         }
 
         static EmissiveSetup NightLightSetupOf(Material[] materials)
@@ -235,21 +275,24 @@ namespace KSPRaytracing
                     {
                         if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
                         source.renderer.GetPropertyBlock(propertyBlock);
+                        // All zero, alpha too: what Unity gives for a property the block doesn't hold (a module writing
+                        // the material instance itself instead: SterlingSystems' radiators' heat glow), the material's then
                         Color color = propertyBlock.GetColor(source.emissive.property);
-                        return new Color(color.r, color.g, color.b, 1f);
+                        if (color != new Color(0f, 0f, 0f, 0f)) return Emitted(color, source.emissive.property);
                     }
-                    return MaterialEmissiveOf(source.renderer, source.emissive.property); // not set yet: the material's
+                    return MaterialEmissiveOf(source.renderer, source.emissive.property); // not set: the material's
                 case EmissiveDriver.LightMaterial:
                     return MaterialEmissiveOf(source.renderer, source.emissive.property);
                 case EmissiveDriver.Animated:
                 {
-                    // The property block's when set (black: not animated there, Unity can't tell unset apart), else the material's
+                    // The property block's when set, else the material's. Unity can't tell a black value from an unset one:
+                    // black is trusted on parts with animations (theirs, off), taken as unset on the others.
                     if (source.renderer.HasPropertyBlock())
                     {
                         if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
                         source.renderer.GetPropertyBlock(propertyBlock);
                         Color color = propertyBlock.GetColor(source.emissive.property);
-                        if (color.maxColorComponent > 0f) return new Color(color.r, color.g, color.b, 1f);
+                        if (color.maxColorComponent > 0f || source.emissive.partAnimated) return Emitted(color, source.emissive.property);
                     }
                     return MaterialEmissiveOf(source.renderer, source.emissive.property);
                 }
@@ -264,11 +307,19 @@ namespace KSPRaytracing
             {
                 if (material != null && material.HasProperty(property))
                 {
-                    Color color = material.GetColor(property);
-                    return new Color(color.r, color.g, color.b, 1f);
+                    return Emitted(material.GetColor(property), property);
                 }
             }
             return Color.white;
+        }
+
+        // The color a material's emissive color property emits: KSP's part and scenery shaders (Deferred's
+        // ReplacementShader.cginc) scale _EmissiveColor by its alpha (NFE's reactors: white, alpha 0, dark in the render);
+        // Unity's _EmissionColor as is
+        static Color Emitted(Color color, string property)
+        {
+            float scale = property == "_EmissiveColor" ? Mathf.Clamp01(color.a) : 1f;
+            return new Color(color.r * scale, color.g * scale, color.b * scale, 1f);
         }
 
         static readonly Dictionary<int, TextureEntry> textures = new Dictionary<int, TextureEntry>();         // by Texture instance id
@@ -316,6 +367,7 @@ namespace KSPRaytracing
             public SkinnedEntry skin;
             public Transform[] bones;
             public int skinnedId = -1;
+            public bool posed; // a pose was sent
             public float[] pose;
         }
 
@@ -515,17 +567,33 @@ namespace KSPRaytracing
             var frameSources = historySources[slot] ?? (historySources[slot] = new List<Source>());
             frameSources.Clear();
 
+            // The editors' skinned meshes (the crowd of kerbals around the VAB and the SPH): EditorSkinnedPerFrame poses a
+            // frame, in turn (their transforms every frame, their animation less often); 0 leaves them out
+            bool editor = HighLogic.LoadedSceneIsEditor;
+            int posePeriod = editor && EditorSkinnedPerFrame > 0 ? Mathf.Max(1, (lastSkinnedCount + EditorSkinnedPerFrame - 1) / EditorSkinnedPerFrame) : 1;
+            int poseTurn = Time.frameCount % posePeriod, skinnedIndex = 0;
+
             int count = 0;
             foreach (var source in sources.Values)
             {
                 Renderer renderer = source.renderer;
                 if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy)
                     continue;
+                if (source.skinned != null && editor && EditorSkinnedPerFrame <= 0)
+                    continue;
                 if (!TryGetTransform(source, out Matrix4x4 m))
                     continue;
 
                 if (source.skinned != null)
-                    SendPose(source);
+                {
+                    // Every pose at least once (a new instance has none)
+                    if (!source.posed || skinnedIndex % posePeriod == poseTurn)
+                    {
+                        SendPose(source);
+                        source.posed = true;
+                    }
+                    skinnedIndex++;
+                }
                 if (source.ownerId < 0)
                     source.ownerId = OwnerIdOf(renderer);
                 Color emissive = source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white;
@@ -548,6 +616,7 @@ namespace KSPRaytracing
                 frameSources.Add(source);
             }
 
+            lastSkinnedCount = skinnedIndex;
             NativePlugin.SetCameraPosition(camera.transform.position);
             AddParallaxInstances(ref count, frameSources, camera.transform.position);
 
@@ -1135,6 +1204,10 @@ namespace KSPRaytracing
             if (material == null || material.renderQueue >= 3000) return false;
 
             bool alphaTest = material.renderQueue >= 2400 || material.IsKeywordEnabled("ALPHA_CUTOFF") || material.IsKeywordEnabled("_ALPHATEST_ON");
+            // KSP's fairing shaders (KSP/Specular (Cutoff), KSP/Bumped Specular Opaque (Cutoff)...): no _Cutoff, they clip
+            // on _Opacity (the editor's see-through panels), their texture's alpha is the specular: opaque
+            if (alphaTest && !material.HasProperty("_Cutoff") && !material.HasProperty("_texCutoff") && material.HasProperty("_Opacity"))
+                return false;
             return alphaTest && material.HasProperty("_MainTex") && material.GetTexture("_MainTex") is Texture2D;
         }
 
@@ -1382,9 +1455,20 @@ namespace KSPRaytracing
                 specularSource += $", shininess {material.GetFloat("_Shininess"):F3}";
             }
 
-            if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Emissive"))
+            if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Illum") && material.GetTexture("_Illum") is Texture2D)
             {
-                entry.emissive = material.GetColor("_EmissiveColor");
+                // KSP/Scenery/Emissive/Lightmapper (the VAB's and SPH's interiors, and our stand-in for it): _Illum times
+                // _EmissiveColor times _Emission, the lit window panes and lamps (the panes also glass: see through for the
+                // shadow rays only, AlphaTest.hlsli)
+                entry.emissive = material.GetColor("_EmissiveColor") * (material.HasProperty("_Emission") ? material.GetFloat("_Emission") : 1f);
+                entry.emissiveTextureId = TextureIdOf(material, "_Illum", set, out _);
+                entry.emissiveSt = mainSt;
+                emissiveSource = $"_Illum {material.GetTexture("_Illum").name} times _EmissiveColor {entry.emissive}";
+                emissiveProperty = "_EmissiveColor";
+            }
+            else if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Emissive"))
+            {
+                entry.emissive = Emitted(material.GetColor("_EmissiveColor"), "_EmissiveColor");
                 entry.emissiveTextureId = TextureIdOf(material, "_Emissive", set, out _);
                 entry.emissiveSt = mainSt; // on the main UVs (the shaders have no _Emissive_ST)
                 emissiveSource = $"_Emissive {material.GetTexture("_Emissive")?.name ?? "none"} times _EmissiveColor {entry.emissive}";
