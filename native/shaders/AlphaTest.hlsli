@@ -1,15 +1,17 @@
 // Alpha testing of ray hits on alpha cut materials (leaves, grass, cutout parts): instances with alpha cut materials
 // are not forced opaque, their triangles come out of RayQuery.Proceed() as non-opaque candidates, PassesAlphaTest
 // decides whether the texture is opaque at the hit (at its most detailed level).
+// Glass (NativeScene.GlassMaterials: lit window panes in an opaque emissive material, cutoff < 0) lets the shadow rays
+// through its panes, the rays that look at it (camera, GI, reflections: glassSolid) see the panes and their glow.
 
 #pragma once
 
 #include "Materials.hlsli"
 
-bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, float2 barycentrics)
+bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, float2 barycentrics, bool glassSolid)
 {
     GeometryInfo g = Geometries[contribution + geometryIndex];
-    if (g.alphaSlot == NoSlot || g.dataStart == NoSlot)
+    if (g.alphaSlot == NoSlot || g.dataStart == NoSlot || (glassSolid && g.cutoff < 0.0))
         return true;
     TriangleData t = LocateTriangle(g.dataStart, g.dataLayout, primitive);
     if (!(t.attributes & VertexHasUv0))
@@ -59,14 +61,17 @@ bool PassesWater(uint contribution, uint geometryIndex, uint primitive, float2 b
     return (seed >> 8) * (1.0 / 16777216.0) < opacity;
 }
 
-// Whether a non opaque candidate is hit: water at random, the rest alpha tested
-#define CANDIDATE_PASSES(query) \
+// Whether a non opaque candidate is hit: water at random, the rest alpha tested (the glass solid or not)
+#define CANDIDATE_PASSES_GLASS(query, glassSolid) \
     ((query.CandidateInstanceID() & CategoryWater) != 0 \
         ? PassesWater(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
                       query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), \
                       query.WorldRayOrigin(), query.WorldRayDirection(), query.CandidateTriangleRayT()) \
         : PassesAlphaTest(query.CandidateInstanceContributionToHitGroupIndex(), query.CandidateGeometryIndex(), \
-                          query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics()))
+                          query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), glassSolid))
+
+// Shadow rays: through the glass panes
+#define CANDIDATE_PASSES(query) CANDIDATE_PASSES_GLASS(query, false)
 
 // Commits the candidates that pass the alpha test until the query is done
 #define PROCEED_WITH_ALPHA_TEST(query) \
@@ -76,12 +81,21 @@ bool PassesWater(uint contribution, uint geometryIndex, uint primitive, float2 b
             query.CommitNonOpaqueTriangleHit(); \
     }
 
-// The same with the water solid: the rays finding the surface Unity drew (which includes the oceans, opaque there)
+// The same for the rays that look at the surfaces (camera, GI, reflections): the glass panes are solid
+#define PROCEED_WITH_ALPHA_TEST_SOLID_GLASS(query) \
+    while (query.Proceed()) \
+    { \
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && CANDIDATE_PASSES_GLASS(query, true)) \
+            query.CommitNonOpaqueTriangleHit(); \
+    }
+
+// The same with the water (and the glass) solid: the rays finding the surface Unity drew (which includes the oceans,
+// opaque there)
 #define PROCEED_WITH_ALPHA_TEST_SOLID_WATER(query) \
     while (query.Proceed()) \
     { \
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && \
-            ((query.CandidateInstanceID() & CategoryWater) != 0 || CANDIDATE_PASSES(query))) \
+            ((query.CandidateInstanceID() & CategoryWater) != 0 || CANDIDATE_PASSES_GLASS(query, true))) \
             query.CommitNonOpaqueTriangleHit(); \
     }
 

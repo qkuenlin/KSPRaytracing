@@ -234,6 +234,10 @@ namespace KSPRaytracing
         static int ivaViewFrame = -100; // the IVA camera traced its shadows (its shadow caster pick then its own)
         const int PickShadowCasterFlag = 256; // WorldDebugRays.hlsl
         const int PickPrimitiveFlag = 512; // WorldDebugRays.hlsl: the center pixel's z is the triangle hit
+        const int GlassSeeThroughFlag = 1024; // WorldDebugRays.hlsl: the camera rays through the glass panes
+        // The RT world view's camera rays see the glass panes as the shadow rays do (through), or as the GI and reflection
+        // rays do (solid, glowing)
+        public static bool DebugGlassSeeThrough = false;
 
         // Latest debug view recorded this frame, so cameras rendering afterwards (IVA InternalCamera) can display it again
         public static Material LatestDebugMaterial { get; private set; }
@@ -1304,7 +1308,7 @@ namespace KSPRaytracing
                 }
 
                 pickingShadow = PickShadowRequested && NativeMode && (internalSpace || Time.frameCount - ivaViewFrame > 1);
-                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
+                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0) | (DebugGlassSeeThrough ? GlassSeeThroughFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
             }
             else
             {

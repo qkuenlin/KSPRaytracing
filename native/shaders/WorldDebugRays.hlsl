@@ -49,6 +49,9 @@ static const uint ModeInstanceIds = 9;
 static const uint PickShadowCasterFlag = 256;
 // Or'd into mode: the center pixel's z is the hit triangle's index in its geometry (pick tool), instead of the category
 static const uint PickPrimitiveFlag = 512;
+// Or'd into mode: the camera rays see through the glass panes as the shadow rays do (AlphaTest.hlsli), instead of
+// seeing them solid as the GI and reflection rays do
+static const uint GlassSeeThroughFlag = 1024;
 
 // RGB8 in a float's exact integer range (24 bits), r in the low byte (WorldDebug.shader unpacks it)
 float PackColor(float3 color)
@@ -108,7 +111,12 @@ void main(uint3 id : SV_DispatchThreadID)
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
-    PROCEED_WITH_ALPHA_TEST(query)
+    const bool glassSolid = (g_Constants.mode & GlassSeeThroughFlag) == 0;
+    while (query.Proceed())
+    {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && CANDIDATE_PASSES_GLASS(query, glassSolid))
+            query.CommitNonOpaqueTriangleHit();
+    }
 
     const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     float oceanT;

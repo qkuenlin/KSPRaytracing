@@ -175,8 +175,11 @@ namespace KSPRaytracing
             NightFactor = Mathf.Clamp01((0.1f - sinElevation) / 0.2f);
         }
 
+        // The KSC's night lights: KSP/Scenery/Emissive/*, but the editors' interiors (KSP/Scenery/Emissive/Lightmapper*, and
+        // our stand-in for it): their windows and lamps glow day and night
         static bool IsNightLight(Material material) =>
-            material != null && material.shader != null && material.shader.name.StartsWith("KSP/Scenery/Emissive/");
+            material != null && material.shader != null && material.shader.name.StartsWith("KSP/Scenery/Emissive/") &&
+            !material.shader.name.StartsWith("KSP/Scenery/Emissive/Lightmapper");
 
         static readonly Dictionary<int, EmissiveSetup> rendererEmissive = new Dictionary<int, EmissiveSetup>(); // by renderer id
         static EmissiveSetup currentEmissive; // the renderer GetMaterialSet makes a set for
@@ -1442,7 +1445,18 @@ namespace KSPRaytracing
                 specularSource += $", shininess {material.GetFloat("_Shininess"):F3}";
             }
 
-            if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Emissive"))
+            if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Illum") && material.GetTexture("_Illum") is Texture2D)
+            {
+                // KSP/Scenery/Emissive/Lightmapper (the VAB's and SPH's interiors, and our stand-in for it): _Illum times
+                // _EmissiveColor times _Emission, the lit window panes and lamps (the panes also glass: see through for the
+                // shadow rays only, AlphaTest.hlsli)
+                entry.emissive = material.GetColor("_EmissiveColor") * (material.HasProperty("_Emission") ? material.GetFloat("_Emission") : 1f);
+                entry.emissiveTextureId = TextureIdOf(material, "_Illum", set, out _);
+                entry.emissiveSt = mainSt;
+                emissiveSource = $"_Illum {material.GetTexture("_Illum").name} times _EmissiveColor {entry.emissive}";
+                emissiveProperty = "_EmissiveColor";
+            }
+            else if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Emissive"))
             {
                 entry.emissive = material.GetColor("_EmissiveColor");
                 entry.emissiveTextureId = TextureIdOf(material, "_Emissive", set, out _);

@@ -600,7 +600,7 @@ Surface ScreenSurface(uint2 pixel, float3 origin, float3 direction, float t, flo
         ray.TMax = t + margin;
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
-        PROCEED_WITH_ALPHA_TEST(query)
+        PROCEED_WITH_ALPHA_TEST_SOLID_GLASS(query)
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             float hitT = query.CommittedRayT();
@@ -753,7 +753,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
-    PROCEED_WITH_ALPHA_TEST(query)
+    PROCEED_WITH_ALPHA_TEST_SOLID_GLASS(query)
 
     const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     float oceanT;

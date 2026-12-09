@@ -868,6 +868,7 @@ namespace KSPRaytracing
             {
                 RaytracedShadows.WorldDebugMode mode = Cycle("Mode", RaytracedShadows.DebugMode);
                 if (mode != RaytracedShadows.DebugMode) RaytracedShadows.DebugMode = mode;
+                RaytracedShadows.DebugGlassSeeThrough = Toggle("Glass panes as the shadow rays see them (through), else as the GI's (solid)", RaytracedShadows.DebugGlassSeeThrough);
                 if (RaytracedShadows.DebugMode <= RaytracedShadows.WorldDebugMode.Smoothness && !RaytracedShadows.SurfaceModesAvailable)
                     GUILayout.Label("Needs native mode with rtgi: showing SunShadow");
                 if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
