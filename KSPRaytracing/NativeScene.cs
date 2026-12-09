@@ -19,6 +19,9 @@ namespace KSPRaytracing
     {
         // Changes are picked up at the next scan
         public static bool IncludeSkinned = true;
+        // In the VAB and the SPH: skinned poses updated per frame, in turn (0: no skinned meshes there)
+        public static int EditorSkinnedPerFrame = 2;
+        static int lastSkinnedCount;
         // The oceans (their PQS quads, layer 4) as a flat one sided surface, a dark smooth water material
         public static bool IncludeWater = true;
 
@@ -316,6 +319,7 @@ namespace KSPRaytracing
             public SkinnedEntry skin;
             public Transform[] bones;
             public int skinnedId = -1;
+            public bool posed; // a pose was sent
             public float[] pose;
         }
 
@@ -515,17 +519,33 @@ namespace KSPRaytracing
             var frameSources = historySources[slot] ?? (historySources[slot] = new List<Source>());
             frameSources.Clear();
 
+            // The editors' skinned meshes (the crowd of kerbals around the VAB and the SPH): EditorSkinnedPerFrame poses a
+            // frame, in turn (their transforms every frame, their animation less often); 0 leaves them out
+            bool editor = HighLogic.LoadedSceneIsEditor;
+            int posePeriod = editor && EditorSkinnedPerFrame > 0 ? Mathf.Max(1, (lastSkinnedCount + EditorSkinnedPerFrame - 1) / EditorSkinnedPerFrame) : 1;
+            int poseTurn = Time.frameCount % posePeriod, skinnedIndex = 0;
+
             int count = 0;
             foreach (var source in sources.Values)
             {
                 Renderer renderer = source.renderer;
                 if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy)
                     continue;
+                if (source.skinned != null && editor && EditorSkinnedPerFrame <= 0)
+                    continue;
                 if (!TryGetTransform(source, out Matrix4x4 m))
                     continue;
 
                 if (source.skinned != null)
-                    SendPose(source);
+                {
+                    // Every pose at least once (a new instance has none)
+                    if (!source.posed || skinnedIndex % posePeriod == poseTurn)
+                    {
+                        SendPose(source);
+                        source.posed = true;
+                    }
+                    skinnedIndex++;
+                }
                 if (source.ownerId < 0)
                     source.ownerId = OwnerIdOf(renderer);
                 Color emissive = source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white;
@@ -548,6 +568,7 @@ namespace KSPRaytracing
                 frameSources.Add(source);
             }
 
+            lastSkinnedCount = skinnedIndex;
             NativePlugin.SetCameraPosition(camera.transform.position);
             AddParallaxInstances(ref count, frameSources, camera.transform.position);
 

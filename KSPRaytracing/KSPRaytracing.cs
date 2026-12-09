@@ -48,6 +48,7 @@ namespace KSPRaytracing
             RaytracingScene.IncludeInternals = settings.includeIVA;
             RaytracingScene.IncludeSkinned = settings.includeSkinned;
             NativeScene.IncludeSkinned = settings.nativeIncludeSkinned;
+            NativeScene.EditorSkinnedPerFrame = Mathf.Max(0, settings.editorSkinnedPerFrame);
             NativeScene.ParallaxMinScatterSize = settings.parallaxMinScatterSize;
             RaytracingScene.SkinnedRefreshFrames = settings.skinnedRefreshFrames;
             ShadowMaskInjector.Replace = settings.replaceShadowCascades;
@@ -899,6 +900,8 @@ namespace KSPRaytracing
                 {
                     bool refit = Toggle("Refit their BLAS (off: rebuild)", NativePlugin.SkinnedRefit);
                     if (refit != NativePlugin.SkinnedRefit) NativePlugin.SkinnedRefit = refit;
+                    NativeScene.EditorSkinnedPerFrame = (int)Stepper("VAB/SPH: poses per frame (0: none)",
+                        NativeScene.EditorSkinnedPerFrame, 1f, 0f, 64f, "{0:F0}");
                 }
 
                 Section("Water");
