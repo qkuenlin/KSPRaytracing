@@ -31,6 +31,7 @@ Shader "KSPRaytracing/GlassGGX"
         #pragma multi_compile __ _EMISSION
         #pragma target 3.0
         #include "UnityPBSLighting.cginc"
+        #include "EonDiffuse.cginc"
 
         sampler2D _MainTex, _SpecGlossMap, _BumpMap, _EmissionMap;
         fixed4 _Color;
@@ -61,9 +62,9 @@ Shader "KSPRaytracing/GlassGGX"
             float nDotL = saturate(dot(normal, toLight));
             if (nDotL <= 0.0)
                 return 0.0;
-            float3 result = diffuse;
 
             float nDotV = max(abs(dot(normal, view)), 1e-4);
+            float3 result = DiffuseTerm(diffuse, smoothness, normal, view, toLight, nDotL, nDotV);
             if (any(specular > 0.0))
             {
                 float3 h = normalize(toLight + view);

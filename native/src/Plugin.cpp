@@ -519,6 +519,7 @@ namespace
     GIDenoiserSettings g_giDenoiser;
     GIDenoiserSettings g_reflectionDenoiser; // RT reflections: mode 0 off, else ReLAX specular (KSPRT_SetReflectionDenoiser)
     std::atomic<bool> g_giSpecular { true }; // specular highlights at the GI hits (KSPRT_SetGISpecular)
+    std::atomic<bool> g_eonDiffuse { true }; // EON diffuse at the rays' hits, else Lambert (KSPRT_SetEonDiffuse)
     std::atomic<float> g_missAmbient { 0.0f }; // grey added to the RTGI's and reflections' misses (KSPRT_SetMissAmbient)
     std::atomic<uint32_t> g_specularResolve { 0 }; // GIResolve.hlsl's reflections SH resolve (KSPRT_SetSpecularResolve)
     std::atomic<float> g_specularStrength { 1.0f }; // its SG resolve's strength
@@ -4935,6 +4936,7 @@ namespace
             if (giDenoiseOf[kind])
                 giConstants.flags = 1u | (Denoiser::IsSh(mode) ? 2u : 0u) | (Denoiser::IsReblur(mode) ? 16u : 0u); // FlagDenoise, FlagSh, FlagReblur
             if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
+            if (g_eonDiffuse.load()) giConstants.flags |= 8u; // FlagEon
             giConstants.missAmbient = g_missAmbient.load();
             // Checkerboard: NRD's valid pixels (BLACK: the diffuse instance's where (x ^ y ^ frameIndex) is even, the
             // specular's where odd), frameIndex the one DenoiseGI passes (relaxFrame before it counts this frame)
@@ -5246,7 +5248,7 @@ namespace
             g_commandList->commitBarriers();
             g_commandList->setEnableAutomaticBarriers(false);
 
-            glassConstants.flags = 4u; // FlagSpecular
+            glassConstants.flags = 4u | (g_eonDiffuse.load() ? 8u : 0u); // FlagSpecular, FlagEon
             memcpy(glassConstants.cameraPos, camera.cameraPos, sizeof(glassConstants.cameraPos));
             memcpy(glassConstants.ocean, camera.ocean, sizeof(glassConstants.ocean));
             memcpy(glassConstants.oceanColor, camera.oceanColor, sizeof(glassConstants.oceanColor));
@@ -5869,6 +5871,12 @@ KSPRT_EXPORT void KSPRT_SetScreenMaterial(int view, void* albedoTexture, void* s
 KSPRT_EXPORT void KSPRT_SetGISpecular(int enabled)
 {
     g_giSpecular.store(enabled != 0);
+}
+
+// EON diffuse at the GI's, reflections' and glass mirrors' hits (Lights.hlsli EonDiffuse), else Lambert; on by default
+KSPRT_EXPORT void KSPRT_SetEonDiffuse(int enabled)
+{
+    g_eonDiffuse.store(enabled != 0);
 }
 
 // Registers a mesh (main thread): Unity's vertex buffer holding the positions (Mesh.GetNativeVertexBufferPtr of the

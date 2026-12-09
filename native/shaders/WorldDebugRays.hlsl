@@ -52,6 +52,8 @@ static const uint PickPrimitiveFlag = 512;
 // Or'd into mode: the camera rays see through the glass panes as the shadow rays do (AlphaTest.hlsli), instead of
 // seeing them solid as the GI and reflection rays do
 static const uint GlassSeeThroughFlag = 1024;
+// Or'd into mode: EON diffuse (HitBrdf, s_eonDiffuse), else Lambert
+static const uint EonFlag = 2048;
 
 // RGB8 in a float's exact integer range (24 bits), r in the low byte (WorldDebug.shader unpacks it)
 float PackColor(float3 color)
@@ -70,6 +72,7 @@ float PickCode(uint instance, uint geometry)
 void main(uint3 id : SV_DispatchThreadID)
 {
     s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
+    s_eonDiffuse = (g_Constants.mode & EonFlag) != 0;
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
 

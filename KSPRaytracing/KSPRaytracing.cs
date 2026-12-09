@@ -799,7 +799,8 @@ namespace KSPRaytracing
             RaytracedShadows.ReflectionsCheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracedShadows.ReflectionsCheckerboard);
             GUILayout.Label("Sky, lights and highlights at hits: the RTGI tab's Rays");
             DeferredLighting.GGXLights = Toggle("GGX lights in the render (the rays' shading)", DeferredLighting.GGXLights);
-            if (DeferredLighting.GGXLights && !DeferredLighting.ShadingInstalled)
+            DeferredLighting.EonDiffuse = Toggle("EON diffuse (rough Oren-Nayar, the render's and the rays')", DeferredLighting.EonDiffuse);
+            if ((DeferredLighting.GGXLights || DeferredLighting.EonDiffuse) && !DeferredLighting.ShadingInstalled)
                 GUILayout.Label("Needs Deferred (its lighting pass)");
 
             Section("Surfaces");

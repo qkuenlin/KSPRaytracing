@@ -161,6 +161,7 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+        delegate void SetEonDiffuseFn(int enabled);
         delegate void SetMissAmbientFn(float ambient);
         delegate void SetSpecularResolveFn(int mode, float strength);
         delegate void SetSplitIndirectFn(int enabled);
@@ -237,6 +238,7 @@ namespace KSPRaytracing
         static SetRelaxAntilagFn setRelaxAntilag;
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
+        static SetEonDiffuseFn setEonDiffuse;
         static SetMissAmbientFn setMissAmbient;
         static SetSpecularResolveFn setSpecularResolve;
         static SetSplitIndirectFn setSplitIndirect;
@@ -342,6 +344,7 @@ namespace KSPRaytracing
             setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setEonDiffuse = GetExport<SetEonDiffuseFn>(module, "KSPRT_SetEonDiffuse");
             setMissAmbient = GetExport<SetMissAmbientFn>(module, "KSPRT_SetMissAmbient");
             setSpecularResolve = GetExport<SetSpecularResolveFn>(module, "KSPRT_SetSpecularResolve");
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
@@ -547,6 +550,12 @@ namespace KSPRaytracing
         public static void SetSpecularResolve(int mode, float strength)
         {
             if (Initialized && setSpecularResolve != null) setSpecularResolve(mode, strength);
+        }
+
+        // EON diffuse at the rays' hits (else Lambert)
+        public static void SetEonDiffuse(bool enabled)
+        {
+            if (Initialized && setEonDiffuse != null) setEonDiffuse(enabled ? 1 : 0);
         }
 
         public static void SetGISpecular(bool enabled)

@@ -9,12 +9,17 @@ namespace KSPRaytracing
     // loads), and given back to Deferred when ours aren't wanted.
     // - The reflections pass (KSPRaytracing/Internal-DeferredReflections, where the ambient and the ray traced GI and
     //   reflections go into the image) while the GI or the reflections are applied to the render.
-    // - The lighting pass (KSPRaytracing/Internal-DeferredShading: the ray traced passes' GGX for the sun and the lights)
-    //   while GGXLights is on.
+    // - The lighting pass (KSPRaytracing/Internal-DeferredShading: the ray traced passes' GGX for the sun and the lights,
+    //   and the EON diffuse) while GGXLights or EonDiffuse is on (EON alone: with Unity's specular, as Deferred's pass).
     public static class DeferredLighting
     {
         // The ray traced passes' GGX in the render's lights (else Unity's BRDF, as Deferred has it)
         public static bool GGXLights = true;
+        // EON diffuse (energy preserving Oren-Nayar, its roughness from the GGX's) in the render's lights (EonDiffuse.cginc;
+        // the glass with GGXLights only) and at the rays' hits (Lights.hlsli), else Lambert
+        public static bool EonDiffuse = true;
+        static readonly int RTEonDiffuseProperty = Shader.PropertyToID("_RTEonDiffuse");
+        static readonly int RTGGXLightsProperty = Shader.PropertyToID("_RTGGXLights");
 
         class Slot
         {
@@ -126,7 +131,9 @@ namespace KSPRaytracing
             frame = Time.frameCount;
             reflections.Update(want);
             bool ggx = GGXLights && RaytracedShadows.Active;
-            shading.Update(ggx);
+            Shader.SetGlobalFloat(RTEonDiffuseProperty, EonDiffuse ? 1f : 0f);
+            Shader.SetGlobalFloat(RTGGXLightsProperty, GGXLights ? 1f : 0f);
+            shading.Update(ggx || (EonDiffuse && RaytracedShadows.Active));
             UpdateGlass(ggx);
         }
     }
