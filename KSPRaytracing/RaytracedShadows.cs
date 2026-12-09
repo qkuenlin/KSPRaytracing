@@ -88,7 +88,14 @@ namespace KSPRaytracing
         // Their own denoiser (ReLAX specular; SH: spherical gaussian resolved per pixel with NRD_SG_ResolveSpecular, keeps
         // the normal maps' detail) and tuning, keep in sync with KSPRT_SetReflectionDenoiser
         public enum ReflectionsDenoiserMode { Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH } // KSPRT_SetReflectionDenoiser's modes
-        public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReBLURSH;
+        public static ReflectionsDenoiserMode ReflectionsDenoiser = ReflectionsDenoiserMode.ReLAXSH;
+        // How the SH denoisers' reflections meet each pixel's lobe (GIResolve.hlsl): NRD's NRD_SG_ResolveSpecular, or the
+        // denoised light as a spherical gaussian against the GGX lobe warped as an SG or an anisotropic SG (stretched at
+        // grazing angles as GGX's highlights are; MJP's SG series, part 4)
+        public enum SpecularResolveMode { NRD, SphericalGaussian, AnisotropicSG }
+        public static SpecularResolveMode SpecularResolve = SpecularResolveMode.NRD;
+        // The SG resolves' effect: 0 the denoised radiance as is, 1 whole (floored at NRD's c0 / pi either way)
+        public static float SpecularResolveStrength = 1f;
         public static int ReflectionsAccumulatedFrames = 30;
         public static bool ReflectionsAntilag = false;
         public static float ReflectionsPrepassBlur = 30f;
@@ -910,6 +917,7 @@ namespace KSPRaytracing
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
             NativePlugin.SetMissAmbient(MissAmbient);
+            NativePlugin.SetSpecularResolve((int)SpecularResolve, SpecularResolveStrength);
             NativePlugin.SetSplitIndirect(SplitIndirect);
             NativePlugin.SetGICheckerboard(GICheckerboard, ReflectionsCheckerboard);
             NativePlugin.SetScreenTrace(ScreenTrace, ScreenTraceSteps, ScreenTraceMaxDistance, ScreenTraceThickness, ScreenTraceEmission);

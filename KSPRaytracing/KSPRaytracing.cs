@@ -844,6 +844,12 @@ namespace KSPRaytracing
                 RaytracedShadows.ReflectionsPrepassBlur = Stepper("Pre-blur", RaytracedShadows.ReflectionsPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
                 if (RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAX || RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH)
                     RaytracedShadows.ReflectionsAntilag = Toggle("ReLAX antilag", RaytracedShadows.ReflectionsAntilag);
+                if (RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH || RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReBLURSH)
+                {
+                    RaytracedShadows.SpecularResolve = Cycle("SH resolve", RaytracedShadows.SpecularResolve);
+                    if (RaytracedShadows.SpecularResolve != RaytracedShadows.SpecularResolveMode.NRD)
+                        RaytracedShadows.SpecularResolveStrength = Stepper("SG resolve strength", RaytracedShadows.SpecularResolveStrength, 0.05f, 0f, 1f, "{0:P0}");
+                }
                 bool validation = Toggle("NRD validation overlay", RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.Reflections);
                 if (validation) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Reflections;
                 else if (RaytracedShadows.NrdValidation == RaytracedShadows.NrdValidationMode.Reflections) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Off;

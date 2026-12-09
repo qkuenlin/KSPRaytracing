@@ -162,6 +162,7 @@ namespace KSPRaytracing
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
         delegate void SetMissAmbientFn(float ambient);
+        delegate void SetSpecularResolveFn(int mode, float strength);
         delegate void SetSplitIndirectFn(int enabled);
         delegate void SetGICheckerboardFn(int mask);
         delegate void SetScreenTraceFn(int enabled, int steps, float maxDistance, float thickness, int emission);
@@ -237,6 +238,7 @@ namespace KSPRaytracing
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
         static SetMissAmbientFn setMissAmbient;
+        static SetSpecularResolveFn setSpecularResolve;
         static SetSplitIndirectFn setSplitIndirect;
         static SetGICheckerboardFn setGICheckerboard;
         static SetScreenTraceFn setScreenTrace;
@@ -341,6 +343,7 @@ namespace KSPRaytracing
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
             setMissAmbient = GetExport<SetMissAmbientFn>(module, "KSPRT_SetMissAmbient");
+            setSpecularResolve = GetExport<SetSpecularResolveFn>(module, "KSPRT_SetSpecularResolve");
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
             setGICheckerboard = GetExport<SetGICheckerboardFn>(module, "KSPRT_SetGICheckerboard");
             setScreenTrace = GetExport<SetScreenTraceFn>(module, "KSPRT_SetScreenTrace");
@@ -538,6 +541,12 @@ namespace KSPRaytracing
         public static void SetMissAmbient(float ambient)
         {
             if (Initialized && setMissAmbient != null) setMissAmbient(ambient);
+        }
+
+        // The reflections' SH resolve (GIResolve.hlsl): 0 NRD's, 1 the SG warp, 2 the anisotropic SG warp
+        public static void SetSpecularResolve(int mode, float strength)
+        {
+            if (Initialized && setSpecularResolve != null) setSpecularResolve(mode, strength);
         }
 
         public static void SetGISpecular(bool enabled)

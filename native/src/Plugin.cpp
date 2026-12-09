@@ -305,9 +305,9 @@ namespace
         uint32_t sh;                  // 0 radiance, 1 SH (diffuse or specular, as the permutation)
         uint32_t scale;
         uint32_t reblur;              // 1: ReBLUR's outputs, 0: ReLAX's
-        uint32_t padding;
+        uint32_t specularResolve;     // the reflections' SH: 0 NRD_SG_ResolveSpecular, 1 ResolveSpecularSG's SG warp, 2 its ASG warp (KSPRT_SetSpecularResolve)
         float cameraPos[3];           // world space (specular SH's view direction)
-        float padding2;
+        float specularStrength;       // ResolveSpecularSG's: 0 none, 1 whole (KSPRT_SetSpecularResolve)
     };
 
     // GIDownsample.hlsl and GIUpsample.hlsl
@@ -520,6 +520,8 @@ namespace
     GIDenoiserSettings g_reflectionDenoiser; // RT reflections: mode 0 off, else ReLAX specular (KSPRT_SetReflectionDenoiser)
     std::atomic<bool> g_giSpecular { true }; // specular highlights at the GI hits (KSPRT_SetGISpecular)
     std::atomic<float> g_missAmbient { 0.0f }; // grey added to the RTGI's and reflections' misses (KSPRT_SetMissAmbient)
+    std::atomic<uint32_t> g_specularResolve { 0 }; // GIResolve.hlsl's reflections SH resolve (KSPRT_SetSpecularResolve)
+    std::atomic<float> g_specularStrength { 1.0f }; // its SG resolve's strength
 
     // NRD's validation overlay (KSPRT_SetNrdValidation): 0 off, 1 the RTGI's ReLAX, 2 the reflections'
     std::atomic<int> g_nrdValidation { 0 };
@@ -4584,6 +4586,8 @@ namespace
             resolve.sh = Denoiser::IsSh(settings.mode) ? 1u : 0u;
             resolve.reblur = Denoiser::IsReblur(settings.mode) ? 1u : 0u;
             resolve.scale = giView.scale;
+            resolve.specularResolve = g_specularResolve.load();
+            resolve.specularStrength = g_specularStrength.load();
             memcpy(resolve.cameraPos, camera.cameraPos, sizeof(resolve.cameraPos));
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giResolvePipeline[giView.reflection ? 1 : 0]).addBindingSet(giView.resolveBindings));
             g_commandList->setPushConstants(&resolve, sizeof(resolve));
@@ -5813,6 +5817,14 @@ KSPRT_EXPORT void KSPRT_SetSplitIndirect(int enabled)
 KSPRT_EXPORT void KSPRT_SetMissAmbient(float ambient)
 {
     g_missAmbient.store(std::clamp(ambient, 0.0f, 1.0f));
+}
+
+// How the reflections' denoised SH meets each pixel's lobe (GIResolve.hlsl): 0 NRD_SG_ResolveSpecular, the SG light
+// against the GGX lobe warped as an SG (1) or as an anisotropic SG (2) (ResolveSpecularSG)
+KSPRT_EXPORT void KSPRT_SetSpecularResolve(int mode, float strength)
+{
+    g_specularResolve.store(static_cast<uint32_t>(std::clamp(mode, 0, 2)));
+    g_specularStrength.store(std::clamp(strength, 0.0f, 1.0f));
 }
 
 // Checkerboard rays, denoised only: half the pixels traced each frame, NRD reconstructs the others. Bit 0 the RTGI,
