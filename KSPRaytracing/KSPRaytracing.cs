@@ -805,6 +805,8 @@ namespace KSPRaytracing
 
             Section("Surfaces");
             RaytracedShadows.RoughnessCurve = Stepper("Roughness curve (roughness ^ x, above 1 smoother)", RaytracedShadows.RoughnessCurve, 0.1f, 0.5f, 4f, "{0:F1}");
+            RaytracedShadows.GroundRoughnessCurve = Stepper("Ground's roughness curve (terrain)", RaytracedShadows.GroundRoughnessCurve, 0.1f, 0.5f, 4f, "{0:F1}");
+            RaytracedShadows.ShowGroundMask = Toggle("Debug: show the ground mask (green)", RaytracedShadows.ShowGroundMask);
             Section("Hull windows");
             RaytracedShadows.WindowMirrors = Toggle("Dark glossy areas as mirrors (windows)", RaytracedShadows.WindowMirrors);
             if (RaytracedShadows.WindowMirrors)

@@ -83,7 +83,7 @@ half4 frag (unity_v2f_deferred i) : SV_Target
     half4 gbuffer1 = tex2D (_CameraGBufferTexture1, uv);
     half4 gbuffer2 = tex2D (_CameraGBufferTexture2, uv);
     UnityStandardData data = UnityStandardDataFromGbuffer(gbuffer0, gbuffer1, gbuffer2);
-    data.smoothness = RemapSmoothness(data.smoothness, gbuffer0.rgb);
+    data.smoothness = RemapSmoothness(data.smoothness, gbuffer0.rgb, uv);
 
     float3 eyeVec = normalize(worldPos - _WorldSpaceCameraPos);
     half oneMinusReflectivity = 1 - SpecularStrength(data.specularColor);

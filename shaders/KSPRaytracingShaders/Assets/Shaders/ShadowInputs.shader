@@ -8,6 +8,9 @@
 // The flight cameras read it as sky (_RTIVAMaskOn): no shadow, GI or reflection rays, skipped by the denoisers.
 // Pass 3, pass 2's debug view (RaytracedShadows.ShowIVAMask), over the IVA camera's image: red where the outside isn't
 // traced, yellow on the cockpit's margin (the outside traced behind it), the windows untinted.
+// Pass 4, the ground mask (SmoothnessRemap.cginc's ground curve): 1 where the stencil holds Deferred's terrain shaders'
+// value (2, in its low bits), drawn into a cleared mask with the camera's depth-stencil bound (deferred only).
+// Pass 5, pass 4's debug view (RaytracedShadows.ShowGroundMask): the ground tinted green.
 // Normals come from the gbuffer in deferred rendering (rotated from the camera's space: internal space for the IVA
 // camera), and are reconstructed from neighbouring depths in forward.
 Shader "KSPRaytracing/ShadowInputs"
@@ -165,7 +168,7 @@ Shader "KSPRaytracing/ShadowInputs"
                 if (sky) return 0.0;
 
                 float smoothness = _RTShadowUseGBufferNormals > 0.5
-                    ? RemapSmoothness(tex2D(_CameraGBufferTexture1, i.uv).a, tex2D(_CameraGBufferTexture0, i.uv).rgb) : 0.0;
+                    ? RemapSmoothness(tex2D(_CameraGBufferTexture1, i.uv).a, tex2D(_CameraGBufferTexture0, i.uv).rgb, i.uv) : 0.0;
                 return float4(SurfaceNormal(i.uv, viewPos), 1.0 + smoothness);
             }
 
@@ -255,6 +258,54 @@ Shader "KSPRaytracing/ShadowInputs"
             #pragma vertex vert_img
             #pragma fragment fragCoverageDebug
             #pragma target 5.0
+            ENDCG
+        }
+
+        // Pass 4: the ground mask (see the top)
+        Pass
+        {
+            ZTest Always Cull Off ZWrite Off
+            Stencil
+            {
+                Ref 2
+                ReadMask 3
+                Comp Equal
+            }
+
+            CGPROGRAM
+            #pragma vertex vertFullScreen
+            #pragma fragment fragGround
+            #pragma target 5.0
+
+            // One triangle over the screen (DrawProcedural, 3 vertices)
+            float4 vertFullScreen(uint id : SV_VertexID) : SV_POSITION
+            {
+                float2 uv = float2((id << 1) & 2, id & 2);
+                return float4(uv * 2.0 - 1.0, 0.5, 1.0);
+            }
+
+            float fragGround() : SV_Target
+            {
+                return 1.0;
+            }
+            ENDCG
+        }
+
+        // Pass 5: pass 4's debug view (see the top)
+        Pass
+        {
+            ZTest Always Cull Off ZWrite Off
+            Blend SrcAlpha OneMinusSrcAlpha
+
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment fragGroundDebug
+            #pragma target 5.0
+
+            float4 fragGroundDebug(v2f_img i) : SV_Target
+            {
+                return tex2D(_RTGroundMask, i.uv).r > 0.5 ? float4(0.0, 1.0, 0.0, 0.4) : 0.0;
+            }
             ENDCG
         }
     }

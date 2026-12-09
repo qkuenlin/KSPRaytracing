@@ -76,7 +76,15 @@ namespace KSPRaytracing
         public static float WindowSmoothnessThreshold = 0.8f;
         public static float WindowAlbedoThreshold = 0.15f;
         // The G-buffer's perceptual roughness raised to this power as our passes read it (SmoothnessRemap.cginc): above 1 smoother
-        public static float RoughnessCurve = 2f;
+        public static float RoughnessCurve = 1.8f;
+        // The ground's (Deferred's terrain shaders, stencil 2: SmoothnessRemap.cginc's ground mask), the same curve of its
+        // own: the Mun's regolith was too shiny with the parts' 2
+        public static float GroundRoughnessCurve = 1f;
+        // Debug: the ground mask over the image (green)
+        public static bool ShowGroundMask = false;
+        static readonly int RTGroundMaskProperty = Shader.PropertyToID("_RTGroundMask");
+        static readonly int RTGroundMaskOnProperty = Shader.PropertyToID("_RTGroundMaskOn");
+        static readonly int RTGroundRoughnessCurveProperty = Shader.PropertyToID("_RTGroundRoughnessCurve");
 
         // Replaces the screen with the glass reflections alone (the mirrored radiance, before the Fresnel)
         public static bool GlassDebugView = false;
@@ -673,6 +681,8 @@ namespace KSPRaytracing
             // The smoothness as our passes read it (SmoothnessRemap.cginc: the guides, the lighting and the reflections
             // passes), the G-buffer left as it is. Before this camera renders, its deferred passes read them.
             Shader.SetGlobalFloat(RTRoughnessCurveProperty, RoughnessCurve);
+            Shader.SetGlobalFloat(RTGroundRoughnessCurveProperty, GroundRoughnessCurve);
+            Shader.SetGlobalFloat(RTGroundMaskOnProperty, 0f); // until this camera's mask is drawn (the shadow command buffer)
             Shader.SetGlobalFloat(RTWindowEnabledProperty, WindowMirrors && !internalSpace ? 1f : 0f);
             Shader.SetGlobalFloat(RTWindowSmoothnessProperty, WindowSmoothnessThreshold);
             Shader.SetGlobalFloat(RTWindowAlbedoProperty, WindowAlbedoThreshold);
@@ -750,6 +760,20 @@ namespace KSPRaytracing
                     ivaCoverageViewProj * InternalToWorld().inverse * targetCamera.cameraToWorldMatrix);
             }
             shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, ivaMask ? 1f : 0f);
+            // The ground mask from the stencil (ShadowInputs pass 4), before the passes reading the smoothness: the guides
+            // below, then the reflections and lighting passes. A temporary texture of the camera's size, released with the
+            // camera's rendering.
+            bool groundMask = deferred && inputsMaterial.passCount > 5;
+            if (groundMask)
+            {
+                shadowCommandBuffer.GetTemporaryRT(RTGroundMaskProperty, -1, -1, 0, FilterMode.Point, RenderTextureFormat.R8);
+                shadowCommandBuffer.SetRenderTarget(RTGroundMaskProperty, BuiltinRenderTextureType.CameraTarget);
+                shadowCommandBuffer.ClearRenderTarget(false, true, Color.clear);
+                shadowCommandBuffer.DrawProcedural(Matrix4x4.identity, inputsMaterial, 4, MeshTopology.Triangles, 3);
+                if (ShowGroundMask)
+                    debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, inputsMaterial, 5);
+            }
+            shadowCommandBuffer.SetGlobalFloat(RTGroundMaskOnProperty, groundMask ? 1f : 0f);
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);

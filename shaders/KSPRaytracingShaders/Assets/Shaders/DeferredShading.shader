@@ -117,7 +117,7 @@ half4 CalculateLight (unity_v2f_deferred i)
 
     float3 view = normalize(_WorldSpaceCameraPos - wpos);
     float3 normal = normalize(data.normalWorld);
-    float smoothness = FilteredSmoothness(RemapSmoothness(data.smoothness, gbuffer0.rgb), normal);
+    float smoothness = FilteredSmoothness(RemapSmoothness(data.smoothness, gbuffer0.rgb, uv), normal);
     float3 rgb;
     if (_RTGGXLights > 0.5)
     {
