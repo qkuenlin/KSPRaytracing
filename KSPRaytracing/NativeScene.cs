@@ -149,6 +149,10 @@ namespace KSPRaytracing
         {
             public EmissiveDriver driver;
             public string property; // the color property it drives
+            // Animated: the part has animations, which write animated material colors into the renderer's property block,
+            // so a black there is their value (off), not "unset" (NFE's reactors under Kerbalism: cold, glowing in the
+            // RT world from their material's white)
+            public bool partAnimated;
         }
 
         // KSP/Scenery/Emissive/* (the KSC's lights): on at night only. Their _EmissiveColor stays the same all day, the
@@ -192,10 +196,10 @@ namespace KSPRaytracing
             {
                 foreach (PartModule module in part.Modules)
                 {
-                    if (module is ModuleColorChanger changer &&
-                        (changer.shaderProperty == "_EmissiveColor" || changer.shaderProperty == "_EmissionColor"))
+                    string driven = DrivenEmissiveProperty(module);
+                    if (driven != null)
                     {
-                        setup = new EmissiveSetup { driver = EmissiveDriver.PropertyBlock, property = changer.shaderProperty };
+                        setup = new EmissiveSetup { driver = EmissiveDriver.PropertyBlock, property = driven };
                         break;
                     }
                     if (module is ModuleLight && setup.driver == EmissiveDriver.None)
@@ -209,13 +213,43 @@ namespace KSPRaytracing
                     if (material == null) continue;
                     string property = material.HasProperty("_EmissiveColor") ? "_EmissiveColor" : material.HasProperty("_EmissionColor") ? "_EmissionColor" : null;
                     if (property == null) continue;
-                    setup = new EmissiveSetup { driver = EmissiveDriver.Animated, property = property };
+                    setup = new EmissiveSetup
+                    {
+                        driver = EmissiveDriver.Animated, property = property,
+                        partAnimated = part.GetComponentInChildren<Animation>(true) != null || part.GetComponentInChildren<Animator>(true) != null,
+                    };
                     break;
                 }
             }
             if (setup.driver == EmissiveDriver.None) setup = NightLightSetupOf(materials);
             rendererEmissive[id] = setup;
             return setup;
+        }
+
+        // The emissive color a part module drives in its renderers' property blocks (black: off), null if none: stock's
+        // ModuleColorChanger (cockpit lights), and any module with a shaderProperty field on it (Restock's radiators'
+        // heat glow, SystemHeat's ModuleSystemHeatColorAnimator), unless its enableHeatEmissive is off
+        static readonly Dictionary<System.Type, (System.Reflection.FieldInfo property, System.Reflection.FieldInfo enabled)> emissiveFields =
+            new Dictionary<System.Type, (System.Reflection.FieldInfo, System.Reflection.FieldInfo)>();
+
+        static string DrivenEmissiveProperty(PartModule module)
+        {
+            if (module == null) return null;
+            System.Type type = module.GetType();
+            if (!emissiveFields.TryGetValue(type, out var fields))
+            {
+                const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                                                             System.Reflection.BindingFlags.Instance;
+                System.Reflection.FieldInfo property = type.GetField("shaderProperty", flags);
+                System.Reflection.FieldInfo enabled = type.GetField("enableHeatEmissive", flags);
+                fields = (property != null && property.FieldType == typeof(string) ? property : null,
+                          enabled != null && enabled.FieldType == typeof(bool) ? enabled : null);
+                emissiveFields[type] = fields;
+            }
+            if (fields.property == null) return null;
+            if (fields.enabled != null && !(bool)fields.enabled.GetValue(module)) return null;
+            string name = fields.property.GetValue(module) as string;
+            return name == "_EmissiveColor" || name == "_EmissionColor" ? name : null;
         }
 
         static EmissiveSetup NightLightSetupOf(Material[] materials)
@@ -246,13 +280,14 @@ namespace KSPRaytracing
                     return MaterialEmissiveOf(source.renderer, source.emissive.property);
                 case EmissiveDriver.Animated:
                 {
-                    // The property block's when set (black: not animated there, Unity can't tell unset apart), else the material's
+                    // The property block's when set, else the material's. Unity can't tell a black value from an unset one:
+                    // black is trusted on parts with animations (theirs, off), taken as unset on the others.
                     if (source.renderer.HasPropertyBlock())
                     {
                         if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
                         source.renderer.GetPropertyBlock(propertyBlock);
                         Color color = propertyBlock.GetColor(source.emissive.property);
-                        if (color.maxColorComponent > 0f) return new Color(color.r, color.g, color.b, 1f);
+                        if (color.maxColorComponent > 0f || source.emissive.partAnimated) return new Color(color.r, color.g, color.b, 1f);
                     }
                     return MaterialEmissiveOf(source.renderer, source.emissive.property);
                 }
