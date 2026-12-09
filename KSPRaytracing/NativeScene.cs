@@ -275,10 +275,12 @@ namespace KSPRaytracing
                     {
                         if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
                         source.renderer.GetPropertyBlock(propertyBlock);
+                        // All zero, alpha too: what Unity gives for a property the block doesn't hold (a module writing
+                        // the material instance itself instead: SterlingSystems' radiators' heat glow), the material's then
                         Color color = propertyBlock.GetColor(source.emissive.property);
-                        return new Color(color.r, color.g, color.b, 1f);
+                        if (color != new Color(0f, 0f, 0f, 0f)) return Emitted(color, source.emissive.property);
                     }
-                    return MaterialEmissiveOf(source.renderer, source.emissive.property); // not set yet: the material's
+                    return MaterialEmissiveOf(source.renderer, source.emissive.property); // not set: the material's
                 case EmissiveDriver.LightMaterial:
                     return MaterialEmissiveOf(source.renderer, source.emissive.property);
                 case EmissiveDriver.Animated:
@@ -290,7 +292,7 @@ namespace KSPRaytracing
                         if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
                         source.renderer.GetPropertyBlock(propertyBlock);
                         Color color = propertyBlock.GetColor(source.emissive.property);
-                        if (color.maxColorComponent > 0f || source.emissive.partAnimated) return new Color(color.r, color.g, color.b, 1f);
+                        if (color.maxColorComponent > 0f || source.emissive.partAnimated) return Emitted(color, source.emissive.property);
                     }
                     return MaterialEmissiveOf(source.renderer, source.emissive.property);
                 }
@@ -305,11 +307,19 @@ namespace KSPRaytracing
             {
                 if (material != null && material.HasProperty(property))
                 {
-                    Color color = material.GetColor(property);
-                    return new Color(color.r, color.g, color.b, 1f);
+                    return Emitted(material.GetColor(property), property);
                 }
             }
             return Color.white;
+        }
+
+        // The color a material's emissive color property emits: KSP's part and scenery shaders (Deferred's
+        // ReplacementShader.cginc) scale _EmissiveColor by its alpha (NFE's reactors: white, alpha 0, dark in the render);
+        // Unity's _EmissionColor as is
+        static Color Emitted(Color color, string property)
+        {
+            float scale = property == "_EmissiveColor" ? Mathf.Clamp01(color.a) : 1f;
+            return new Color(color.r * scale, color.g * scale, color.b * scale, 1f);
         }
 
         static readonly Dictionary<int, TextureEntry> textures = new Dictionary<int, TextureEntry>();         // by Texture instance id
@@ -1458,7 +1468,7 @@ namespace KSPRaytracing
             }
             else if (material.HasProperty("_EmissiveColor") && material.HasProperty("_Emissive"))
             {
-                entry.emissive = material.GetColor("_EmissiveColor");
+                entry.emissive = Emitted(material.GetColor("_EmissiveColor"), "_EmissiveColor");
                 entry.emissiveTextureId = TextureIdOf(material, "_Emissive", set, out _);
                 entry.emissiveSt = mainSt; // on the main UVs (the shaders have no _Emissive_ST)
                 emissiveSource = $"_Emissive {material.GetTexture("_Emissive")?.name ?? "none"} times _EmissiveColor {entry.emissive}";
