@@ -4249,8 +4249,9 @@ namespace
                 CreateSharedTexture(adopted.positions, false, name + " positions", view.positions) &&
                 CreateSharedTexture(adopted.normals, false, name + " normals", view.normals))
             {
-                // The output at the G-buffer's size divided by an integer scale (rounded up): the trace's resolution
-                const uint32_t scale = std::max<uint32_t>(1, view.output.width ? view.positions.width / view.output.width : 1);
+                // The output at the G-buffer's size divided by an integer scale (rounded up): the trace's resolution;
+                // the scale rounded up from the sizes too (odd widths: 2293 / 1147 is 1 rounded down)
+                const uint32_t scale = std::max<uint32_t>(1, view.output.width ? (view.positions.width + view.output.width - 1) / view.output.width : 1);
                 if (view.normals.width != view.positions.width || view.normals.height != view.positions.height ||
                     (view.positions.width + scale - 1) / scale != view.output.width ||
                     (view.positions.height + scale - 1) / scale != view.output.height)
