@@ -79,7 +79,7 @@ KSPD3D12_API uint64_t KSPD3D12_D3D11ToD3D12();
 KSPD3D12_API uint64_t KSPD3D12_D3D12ToD3D11();
 
 // A texture shared by both devices mirroring one of Unity's textures (same size, typed format of its group: RGBA8,
-// R8, RGBA32F, RGBA16F), null when unsupported (logged). uav: usable as UAV on D3D12. name: for logs and debuggers.
+// R8, RGBA32F, RGBA16F, R32F, RG16F), null when unsupported (logged). uav: usable as UAV on D3D12. name: for logs and debuggers.
 KSPD3D12_API KSPD3D12_SharedTexture* KSPD3D12_CreateSharedTexture(ID3D11Texture2D* unityTexture, bool uav, const char* name);
 // Destroyed once the GPU is done with it (see the fence values): call when the client stopped using it
 KSPD3D12_API void KSPD3D12_ReleaseSharedTexture(KSPD3D12_SharedTexture* texture);

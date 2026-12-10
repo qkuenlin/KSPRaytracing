@@ -98,6 +98,8 @@ add_library(KSPRaytracingNative SHARED
     src/BlueNoise.h
     src/Denoiser/Denoiser.cpp
     src/Denoiser/Denoiser.h
+    src/Fsr/Fsr.cpp
+    src/Fsr/Fsr.h
     ${SHADER_HEADERS}
 )
 
@@ -122,9 +124,15 @@ if(EXISTS "${REPO_ROOT}/KSPDir.props")
     set(KSP_DIR "${CMAKE_MATCH_1}")
 endif()
 
+# AMD's signed FidelityFX DLLs (FSR), loaded at run time from PluginData next to the plugin (Fsr.cpp)
+set(FFX_DLLS
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll")
+
 add_custom_command(TARGET KSPRaytracingNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${REPO_PLUGINS}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${REPO_PLUGINS}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} "${REPO_PLUGINS}"
 )
 
 # Shaders also as .cso files in PluginData/Shaders: the plugin prefers them over its embedded copy, and reloads them
@@ -145,6 +153,7 @@ add_custom_target(KSPRaytracingShaders ALL ${SHADER_COPY_COMMANDS} DEPENDS ${SHA
 if(KSP_DIR)
     add_custom_command(TARGET KSPRaytracingNative POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
     )
 endif()
