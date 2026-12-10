@@ -1348,6 +1348,9 @@ namespace
         g_giUpsamplePipeline = nullptr;
         g_giUpsampleLayout = nullptr;
         g_giUpsampleShader = nullptr;
+        g_validationPipeline = nullptr; // NRD's validation overlay: kept, the next device's creation freed it with the old device gone
+        g_validationLayout = nullptr;
+        g_validationShader = nullptr;
         g_giResolveLayout = nullptr;
         for (auto& shader : g_giResolveShader) shader = nullptr;
         g_giLightBuffer = nullptr;
