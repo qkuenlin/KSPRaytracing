@@ -186,18 +186,25 @@ namespace KSPRaytracing
         public enum NrdValidationMode { Off, RTGI, Reflections }
         public static NrdValidationMode NrdValidation = NrdValidationMode.Off;
         public static bool GISpecular = true; // specular highlights at the GI hits
-        // RTGI and reflections as two dispatches, the trace then the lighting of its hits (for the screen space trace),
-        // or the single pass (to compare). The GI debug views always use the single pass.
-        public static bool SplitIndirect = true;
-        // Screen space trace before the ray tracing (with SplitIndirect, deferred cameras): a ray's hit found in the depth
-        // buffer takes the G-buffer's surface (the emission from a short ray at it, ScreenTraceEmission) and skips the
-        // ray tracing; anything uncertain (behind something, off screen, sky) is ray traced from the last point known to
-        // be in front of the depth buffer
-        public static bool ScreenTrace = false; // measured slower: the rays it settles are the cheap ones
-        public static int ScreenTraceSteps = 24;
-        public static float ScreenTraceMaxDistance = 100f; // meters along the ray
-        public static float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
-        public static bool ScreenTraceEmission = true;
+        // How the RTGI's or the reflections' rays are traced, each their own (GIRays, ReflectionsRays)
+        public class IndirectRays
+        {
+            // Two dispatches, the trace then the lighting of its hits (for the screen space trace), or the single pass
+            // (to compare). The GI debug views always use the single pass.
+            public bool Split = true;
+            // Screen space trace before the ray tracing (with Split, deferred cameras): a ray's hit found in the depth
+            // buffer takes the G-buffer's surface (the emission from a short ray at it, ScreenTraceEmission) and skips
+            // the ray tracing; anything uncertain (behind something, off screen, sky) is ray traced from the last point
+            // known to be in front of the depth buffer
+            public bool ScreenTrace = false; // measured slower: the rays it settles are the cheap ones
+            public int ScreenTraceSteps = 24;
+            public float ScreenTraceMaxDistance = 100f; // meters along the ray
+            public float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
+            public bool ScreenTraceEmission = true;
+            public bool ScreenTraced => Split && ScreenTrace;
+        }
+        public static readonly IndirectRays GIRays = new IndirectRays();
+        public static readonly IndirectRays ReflectionsRays = new IndirectRays();
 
         // Blur of the GI environment: the cubemap level with about this many pixels per face (smaller: blurrier, less
         // noise from a high contrast sky with one ray per pixel)
@@ -778,7 +785,7 @@ namespace KSPRaytracing
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
             // The screen trace's hits: the G-buffer's albedo and specular as they are
-            bool screenMaterial = NativeMode && deferred && ScreenTrace && SplitIndirect && albedoTexture != null && specularTexture != null;
+            bool screenMaterial = NativeMode && deferred && (GIRays.ScreenTraced || ReflectionsRays.ScreenTraced) && albedoTexture != null && specularTexture != null;
             if (screenMaterial)
             {
                 shadowCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer0, albedoTexture);
@@ -947,9 +954,10 @@ namespace KSPRaytracing
             NativePlugin.SetEonDiffuse(DeferredLighting.EonDiffuse);
             NativePlugin.SetMissAmbient(MissAmbient);
             NativePlugin.SetSpecularResolve((int)SpecularResolve, SpecularResolveStrength);
-            NativePlugin.SetSplitIndirect(SplitIndirect);
+            NativePlugin.SetSplitIndirect(GIRays.Split, ReflectionsRays.Split);
             NativePlugin.SetGICheckerboard(GICheckerboard, ReflectionsCheckerboard);
-            NativePlugin.SetScreenTrace(ScreenTrace, ScreenTraceSteps, ScreenTraceMaxDistance, ScreenTraceThickness, ScreenTraceEmission);
+            NativePlugin.SetScreenTrace(false, GIRays);
+            NativePlugin.SetScreenTrace(true, ReflectionsRays);
             NativePlugin.SetGIScale(scale, reflectionScale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             GILights.Update(SpaceToWorld.MultiplyPoint3x4(targetCamera.transform.position), light);

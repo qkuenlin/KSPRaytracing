@@ -453,16 +453,17 @@ namespace
     GIVariant GITraceVariant(bool reflection) { return reflection ? GITraceSpecular : GITraceDiffuse; }
     GIVariant GIShadeVariant(bool reflection) { return reflection ? GIShadeSpecular : GIShadeDiffuse; }
     GIVariant GIScreenVariant(bool reflection) { return reflection ? GIScreenSpecular : GIScreenDiffuse; }
-    // The RTGI and reflections as two dispatches (trace, then shade the hits) instead of one (KSPRT_SetSplitIndirect).
-    // The GI debug views stay on the single pass.
-    std::atomic<bool> g_splitIndirect { true };
+    // The RTGI and reflections as two dispatches (trace, then shade the hits) instead of one (KSPRT_SetSplitIndirect):
+    // bit 0 the RTGI, bit 1 the reflections. The GI debug views stay on the single pass.
+    std::atomic<uint32_t> g_splitIndirect { 3 };
     // Checkerboard rays (KSPRT_SetGICheckerboard): bit 0 the RTGI, bit 1 the reflections. Half the pixels traced each
     // frame, alternating, NRD (checkerboardMode BLACK) fills in the others. Denoised only.
     std::atomic<uint32_t> g_giCheckerboard { 0 };
     // The split passes' layout: g_giLayout's plus the hit record (u3 to u5) and the screen material (t9, t10)
     nvrhi::BindingLayoutHandle g_giSplitLayout;
 
-    // Screen space trace before the ray tracing in the split trace pass (KSPRT_SetScreenTrace)
+    // Screen space trace before the ray tracing in the split trace pass (KSPRT_SetScreenTrace), the RTGI's and the
+    // reflections'
     struct ScreenTraceSettings
     {
         bool enabled = true;
@@ -471,7 +472,7 @@ namespace
         float maxDistance = 100.0f;
         float thickness = 0.02f;
     };
-    ScreenTraceSettings g_screenTrace;
+    ScreenTraceSettings g_screenTrace[2];
     std::mutex g_screenTraceMutex;
 
     // The G-buffer's albedo (GBuffer0) and specular (GBuffer1) of a shadow view, for the screen trace's hits
@@ -4389,7 +4390,7 @@ namespace
         }
 
         // The split pipeline's hit record, while it's on (rebound when it comes or goes)
-        const bool split = g_splitIndirect.load();
+        const bool split = (g_splitIndirect.load() & (view.reflection ? 2u : 1u)) != 0;
         if (split && !view.hitA)
         {
             const std::string name = GIViewName(index);
@@ -4679,15 +4680,19 @@ namespace
         UpdateSceneReadbacks(ready, readyTextures);
 
         // The screen trace: the split passes with the view's G-buffer material, the same size as the input
-        ScreenTraceSettings screenTrace;
+        ScreenTraceSettings screenTraceOf[2];
         {
             std::lock_guard<std::mutex> lock(g_screenTraceMutex);
-            screenTrace = g_screenTrace;
+            screenTraceOf[0] = g_screenTrace[0];
+            screenTraceOf[1] = g_screenTrace[1];
         }
         ScreenMaterialView& screenMaterial = g_screenMaterials[index];
-        const bool screenTraced = UpdateScreenMaterial(index) && screenTrace.enabled && g_splitIndirect.load() &&
-                                  screenMaterial.albedo.width == view.input.width && screenMaterial.albedo.height == view.input.height &&
-                                  ((giOf[0] && giViewOf[0]->hitA) || (giOf[1] && giViewOf[1]->hitA));
+        const bool screenMaterialReady = UpdateScreenMaterial(index) &&
+                                         screenMaterial.albedo.width == view.input.width && screenMaterial.albedo.height == view.input.height;
+        bool screenTracedOf[2] = {};
+        for (int kind = 0; kind < 2; kind++)
+            screenTracedOf[kind] = screenMaterialReady && screenTraceOf[kind].enabled && giOf[kind] && giViewOf[kind]->hitA;
+        const bool screenTraced = screenTracedOf[0] || screenTracedOf[1];
 
         KSPD3D12_CopyToShared(view.input.shared.get());
         if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
@@ -4948,7 +4953,8 @@ namespace
             giConstants.rayMask = camera.rayMask;
             memcpy(giConstants.lightDir, constants.lightDir, sizeof(giConstants.lightDir));
             memcpy(giConstants.viewProj, camera.viewProj, sizeof(giConstants.viewProj));
-            if (screenTraced)
+            const ScreenTraceSettings& screenTrace = screenTraceOf[kind];
+            if (screenTracedOf[kind])
             {
                 giConstants.ssFlags = 1u | (screenTrace.emission ? 2u : 0u); // SsEnabled, SsEmission
                 giConstants.ssSteps = screenTrace.steps;
@@ -4959,7 +4965,7 @@ namespace
             // Split (the trace pass fills the hit record, the shade pass lights it): dispatched below, both kinds' passes
             // side by side between the barriers
             splitOf[kind] = giView.splitBindings && (giConstants.mode == 0 || giConstants.mode == GIModeScreenTrace) && g_giPipeline[GITraceVariant(kind == 1)] && g_giPipeline[GIShadeVariant(kind == 1)];
-            if (splitOf[kind] && !(screenTraced && g_giPipeline[GIScreenVariant(kind == 1)] && g_giPipeline[GIArgs]))
+            if (splitOf[kind] && !(screenTracedOf[kind] && g_giPipeline[GIScreenVariant(kind == 1)] && g_giPipeline[GIArgs]))
                 giConstants.ssFlags = 0; // no screen trace: the trace pass takes every pixel
             if (!splitOf[kind])
             {
@@ -5808,10 +5814,11 @@ KSPRT_EXPORT void KSPRT_SetGIScale(int gi, int reflections)
     g_reflectionScale.store(std::clamp(reflections, 1, MaxGIScale));
 }
 
-// The RTGI and reflections as two dispatches (trace, then shade the hits) or the single pass, to compare (on by default)
-KSPRT_EXPORT void KSPRT_SetSplitIndirect(int enabled)
+// The RTGI and reflections as two dispatches (trace, then shade the hits) or the single pass, to compare (on by default):
+// bit 0 the RTGI, bit 1 the reflections
+KSPRT_EXPORT void KSPRT_SetSplitIndirect(int mask)
 {
-    g_splitIndirect.store(enabled != 0);
+    g_splitIndirect.store(static_cast<uint32_t>(mask) & 3u);
 }
 
 // A grey (gamma space, 0 to 1) added to what the RTGI's and reflections' misses bring back: the dark of space or a
@@ -5836,16 +5843,17 @@ KSPRT_EXPORT void KSPRT_SetGICheckerboard(int mask)
     g_giCheckerboard.store(static_cast<uint32_t>(mask) & 3u);
 }
 
-// Screen space trace before the ray tracing (the split trace pass): on, its samples, its reach in meters, the hits'
-// thickness (fraction of the depth), the hits' emission from a short ray
-KSPRT_EXPORT void KSPRT_SetScreenTrace(int enabled, int steps, float maxDistance, float thickness, int emission)
+// Screen space trace before the ray tracing (the split trace pass) of the RTGI (kind 0) or the reflections (1): on, its
+// samples, its reach in meters, the hits' thickness (fraction of the depth), the hits' emission from a short ray
+KSPRT_EXPORT void KSPRT_SetScreenTrace(int kind, int enabled, int steps, float maxDistance, float thickness, int emission)
 {
     std::lock_guard<std::mutex> lock(g_screenTraceMutex);
-    g_screenTrace.enabled = enabled != 0;
-    g_screenTrace.steps = static_cast<uint32_t>(std::clamp(steps, 1, 128));
-    g_screenTrace.maxDistance = std::max(maxDistance, 0.1f);
-    g_screenTrace.thickness = std::max(thickness, 0.0f);
-    g_screenTrace.emission = emission != 0;
+    ScreenTraceSettings& screenTrace = g_screenTrace[std::clamp(kind, 0, 1)];
+    screenTrace.enabled = enabled != 0;
+    screenTrace.steps = static_cast<uint32_t>(std::clamp(steps, 1, 128));
+    screenTrace.maxDistance = std::max(maxDistance, 0.1f);
+    screenTrace.thickness = std::max(thickness, 0.0f);
+    screenTrace.emission = emission != 0;
 }
 
 // The G-buffer's albedo (GBuffer0) and specular (GBuffer1) copies of a shadow view (ARGB32, its input's size), null:
