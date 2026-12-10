@@ -1,9 +1,9 @@
-// Our deferred lighting pass (DeferredShading.cs installs it over Deferred/Internal-DeferredShading while "GGX lights"
-// is on): Deferred's pass (Unity's built-in one, MIT license, with Deferred's LDR depth mask handling), its BRDF replaced
+// Our deferred lighting pass (DeferredLighting.cs installs it over Deferred/Internal-DeferredShading while "GGX lights"
+// or "EON diffuse" is on; EON alone: Unity's BRDF for the specular, as Deferred's pass, _RTGGXLights 0): Deferred's pass (Unity's built-in one, MIT license, with Deferred's LDR depth mask handling), its BRDF replaced
 // by the one the ray traced passes shade with (native/shaders/Lights.hlsli HitBrdf): Lambert diffuse plus GGX with
 // Smith's height correlated visibility and Schlick's Fresnel, in the same (gamma) space, without Unity's gamma space
 // approximation (the square root of the specular term) or its lower tier BRDFs. The sun, the point and spot lights and
-// the RT reflections then follow one shading model.
+// the RT reflections then follow one shading model. The diffuse: Lambert, or EON (EonDiffuse.cginc, _RTEonDiffuse).
 Shader "KSPRaytracing/Internal-DeferredShading" {
 Properties {
     _LightTexture0 ("", any) = "" {}
@@ -34,13 +34,17 @@ CGPROGRAM
 
 #include "UnityCG.cginc"
 #include "UnityDeferredLibrary.cginc"
+#include "UnityPBSLighting.cginc"
 #include "UnityStandardUtils.cginc"
+#include "UnityStandardBRDF.cginc"
 #include "UnityGBuffer.cginc"
 #include "SmoothnessRemap.cginc"
+#include "EonDiffuse.cginc"
 
 sampler2D _CameraGBufferTexture0;
 sampler2D _CameraGBufferTexture1;
 sampler2D _CameraGBufferTexture2;
+float _RTGGXLights; // 1: the rays' GGX, 0: Unity's BRDF's specular (Deferred's pass) with the EON diffuse
 
 // Keep in sync with Lights.hlsli
 static const float MinRoughness = 0.045; // perceptual: the debug view's (alpha 0.002), keeps the sharpest highlights finite
@@ -66,11 +70,11 @@ float3 Brdf(float3 diffuse, float3 specular, float smoothness, float3 normal, fl
     float nDotL = saturate(dot(normal, toLight));
     if (nDotL <= 0.0)
         return 0.0;
-    float3 result = diffuse;
 
     // |n.v| (as Unity's BRDF): normal maps and smoothed normals face away from the camera at grazing angles (distant
     // terrain), clamping to 0 there dropped their specular in patches following the view
     float nDotV = max(abs(dot(normal, view)), 1e-4);
+    float3 result = DiffuseTerm(diffuse, smoothness, normal, view, toLight, nDotL, nDotV);
     if (any(specular > 0.0))
     {
         float3 h = normalize(toLight + view);
@@ -113,8 +117,31 @@ half4 CalculateLight (unity_v2f_deferred i)
 
     float3 view = normalize(_WorldSpaceCameraPos - wpos);
     float3 normal = normalize(data.normalWorld);
-    float smoothness = FilteredSmoothness(RemapSmoothness(data.smoothness, gbuffer0.rgb), normal);
-    float3 rgb = _LightColor.rgb * atten * Brdf(data.diffuseColor, data.specularColor, smoothness, normal, view, lightDir);
+    float smoothness = FilteredSmoothness(RemapSmoothness(data.smoothness, gbuffer0.rgb, uv), normal);
+    float3 rgb;
+    if (_RTGGXLights > 0.5)
+    {
+        rgb = _LightColor.rgb * atten * Brdf(data.diffuseColor, data.specularColor, smoothness, normal, view, lightDir);
+    }
+    else
+    {
+        // Deferred's pass (UNITY_BRDF_PBS, the G-buffer's own smoothness) for the specular alone (no diffuse color, no
+        // ambient), plus the EON diffuse (the rays' roughness: the remapped smoothness)
+        UnityLight light;
+        UNITY_INITIALIZE_OUTPUT(UnityLight, light);
+        light.dir = lightDir;
+        light.color = _LightColor.rgb * atten;
+        UnityIndirect ind;
+        UNITY_INITIALIZE_OUTPUT(UnityIndirect, ind);
+        ind.diffuse = 0;
+        ind.specular = 0;
+        half oneMinusReflectivity = 1 - SpecularStrength(data.specularColor.rgb);
+        rgb = UNITY_BRDF_PBS(0, data.specularColor, oneMinusReflectivity, data.smoothness, data.normalWorld, view, light, ind).rgb;
+        float nDotL = saturate(dot(normal, lightDir));
+        float nDotV = max(abs(dot(normal, view)), 1e-4);
+        if (nDotL > 0.0)
+            rgb += light.color * nDotL * DiffuseTerm(data.diffuseColor, smoothness, normal, view, lightDir, nDotL, nDotV);
+    }
 
     return any(!isfinite(rgb)) ? 0.0 : half4(rgb, 1.0);
 }

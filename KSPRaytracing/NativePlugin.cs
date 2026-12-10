@@ -161,11 +161,12 @@ namespace KSPRaytracing
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGIDenoiserFn(int mode, int maxAccumulatedFrames, float prepassBlurRadius);
         delegate void SetGISpecularFn(int enabled);
+        delegate void SetEonDiffuseFn(int enabled);
         delegate void SetMissAmbientFn(float ambient);
         delegate void SetSpecularResolveFn(int mode, float strength);
         delegate void SetSplitIndirectFn(int enabled);
         delegate void SetGICheckerboardFn(int mask);
-        delegate void SetScreenTraceFn(int enabled, int steps, float maxDistance, float thickness, int emission);
+        delegate void SetScreenTraceFn(int kind, int enabled, int steps, float maxDistance, float thickness, int emission);
         delegate void SetScreenMaterialFn(int view, IntPtr albedoTexture, IntPtr specularTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -237,6 +238,7 @@ namespace KSPRaytracing
         static SetRelaxAntilagFn setRelaxAntilag;
         static SetNrdValidationFn setNrdValidation;
         static SetGISpecularFn setGISpecular;
+        static SetEonDiffuseFn setEonDiffuse;
         static SetMissAmbientFn setMissAmbient;
         static SetSpecularResolveFn setSpecularResolve;
         static SetSplitIndirectFn setSplitIndirect;
@@ -342,6 +344,7 @@ namespace KSPRaytracing
             setRelaxAntilag = GetExport<SetRelaxAntilagFn>(module, "KSPRT_SetRelaxAntilag");
             setNrdValidation = GetExport<SetNrdValidationFn>(module, "KSPRT_SetNrdValidation");
             setGISpecular = GetExport<SetGISpecularFn>(module, "KSPRT_SetGISpecular");
+            setEonDiffuse = GetExport<SetEonDiffuseFn>(module, "KSPRT_SetEonDiffuse");
             setMissAmbient = GetExport<SetMissAmbientFn>(module, "KSPRT_SetMissAmbient");
             setSpecularResolve = GetExport<SetSpecularResolveFn>(module, "KSPRT_SetSpecularResolve");
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
@@ -549,15 +552,21 @@ namespace KSPRaytracing
             if (Initialized && setSpecularResolve != null) setSpecularResolve(mode, strength);
         }
 
+        // EON diffuse at the rays' hits (else Lambert)
+        public static void SetEonDiffuse(bool enabled)
+        {
+            if (Initialized && setEonDiffuse != null) setEonDiffuse(enabled ? 1 : 0);
+        }
+
         public static void SetGISpecular(bool enabled)
         {
             if (Initialized && setGISpecular != null) setGISpecular(enabled ? 1 : 0);
         }
 
-        // RTGI and RT reflections as two dispatches (trace, then shade the hits) or the single pass
-        public static void SetSplitIndirect(bool enabled)
+        // RTGI and RT reflections as two dispatches (trace, then shade the hits) or the single pass, each its own
+        public static void SetSplitIndirect(bool gi, bool reflections)
         {
-            if (Initialized && setSplitIndirect != null) setSplitIndirect(enabled ? 1 : 0);
+            if (Initialized && setSplitIndirect != null) setSplitIndirect((gi ? 1 : 0) | (reflections ? 2 : 0));
         }
 
         // Checkerboard rays (denoised only): half the pixels traced each frame, NRD reconstructs the others
@@ -566,10 +575,12 @@ namespace KSPRaytracing
             if (Initialized && setGICheckerboard != null) setGICheckerboard((gi ? 1 : 0) | (reflections ? 2 : 0));
         }
 
-        // Screen space trace before the ray tracing (the split trace pass)
-        public static void SetScreenTrace(bool enabled, int steps, float maxDistance, float thickness, bool emission)
+        // Screen space trace before the ray tracing (the split trace pass) of the RTGI or the reflections
+        public static void SetScreenTrace(bool reflections, RaytracedShadows.IndirectRays rays)
         {
-            if (Initialized && setScreenTrace != null) setScreenTrace(enabled ? 1 : 0, steps, maxDistance, thickness, emission ? 1 : 0);
+            if (Initialized && setScreenTrace != null)
+                setScreenTrace(reflections ? 1 : 0, rays.ScreenTrace ? 1 : 0, rays.ScreenTraceSteps, rays.ScreenTraceMaxDistance,
+                               rays.ScreenTraceThickness, rays.ScreenTraceEmission ? 1 : 0);
         }
 
         // A shadow view's G-buffer albedo and specular copies for the screen trace's hits (null: none, a forward camera)

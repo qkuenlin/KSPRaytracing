@@ -76,7 +76,15 @@ namespace KSPRaytracing
         public static float WindowSmoothnessThreshold = 0.8f;
         public static float WindowAlbedoThreshold = 0.15f;
         // The G-buffer's perceptual roughness raised to this power as our passes read it (SmoothnessRemap.cginc): above 1 smoother
-        public static float RoughnessCurve = 2f;
+        public static float RoughnessCurve = 1.8f;
+        // The ground's (Deferred's terrain shaders, stencil 2: SmoothnessRemap.cginc's ground mask), the same curve of its
+        // own: the Mun's regolith was too shiny with the parts' 2
+        public static float GroundRoughnessCurve = 1f;
+        // Debug: the ground mask over the image (green)
+        public static bool ShowGroundMask = false;
+        static readonly int RTGroundMaskProperty = Shader.PropertyToID("_RTGroundMask");
+        static readonly int RTGroundMaskOnProperty = Shader.PropertyToID("_RTGroundMaskOn");
+        static readonly int RTGroundRoughnessCurveProperty = Shader.PropertyToID("_RTGroundRoughnessCurve");
 
         // Replaces the screen with the glass reflections alone (the mirrored radiance, before the Fresnel)
         public static bool GlassDebugView = false;
@@ -178,18 +186,25 @@ namespace KSPRaytracing
         public enum NrdValidationMode { Off, RTGI, Reflections }
         public static NrdValidationMode NrdValidation = NrdValidationMode.Off;
         public static bool GISpecular = true; // specular highlights at the GI hits
-        // RTGI and reflections as two dispatches, the trace then the lighting of its hits (for the screen space trace),
-        // or the single pass (to compare). The GI debug views always use the single pass.
-        public static bool SplitIndirect = true;
-        // Screen space trace before the ray tracing (with SplitIndirect, deferred cameras): a ray's hit found in the depth
-        // buffer takes the G-buffer's surface (the emission from a short ray at it, ScreenTraceEmission) and skips the
-        // ray tracing; anything uncertain (behind something, off screen, sky) is ray traced from the last point known to
-        // be in front of the depth buffer
-        public static bool ScreenTrace = false; // measured slower: the rays it settles are the cheap ones
-        public static int ScreenTraceSteps = 24;
-        public static float ScreenTraceMaxDistance = 100f; // meters along the ray
-        public static float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
-        public static bool ScreenTraceEmission = true;
+        // How the RTGI's or the reflections' rays are traced, each their own (GIRays, ReflectionsRays)
+        public class IndirectRays
+        {
+            // Two dispatches, the trace then the lighting of its hits (for the screen space trace), or the single pass
+            // (to compare). The GI debug views always use the single pass.
+            public bool Split = true;
+            // Screen space trace before the ray tracing (with Split, deferred cameras): a ray's hit found in the depth
+            // buffer takes the G-buffer's surface (the emission from a short ray at it, ScreenTraceEmission) and skips
+            // the ray tracing; anything uncertain (behind something, off screen, sky) is ray traced from the last point
+            // known to be in front of the depth buffer
+            public bool ScreenTrace = false; // measured slower: the rays it settles are the cheap ones
+            public int ScreenTraceSteps = 24;
+            public float ScreenTraceMaxDistance = 100f; // meters along the ray
+            public float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
+            public bool ScreenTraceEmission = true;
+            public bool ScreenTraced => Split && ScreenTrace;
+        }
+        public static readonly IndirectRays GIRays = new IndirectRays();
+        public static readonly IndirectRays ReflectionsRays = new IndirectRays();
 
         // Blur of the GI environment: the cubemap level with about this many pixels per face (smaller: blurrier, less
         // noise from a high contrast sky with one ray per pixel)
@@ -246,6 +261,7 @@ namespace KSPRaytracing
         const int PickShadowCasterFlag = 256; // WorldDebugRays.hlsl
         const int PickPrimitiveFlag = 512; // WorldDebugRays.hlsl: the center pixel's z is the triangle hit
         const int GlassSeeThroughFlag = 1024; // WorldDebugRays.hlsl: the camera rays through the glass panes
+        const int EonFlag = 2048; // WorldDebugRays.hlsl: EON diffuse (DeferredLighting.EonDiffuse)
         // The RT world view's camera rays see the glass panes as the shadow rays do (through), or as the GI and reflection
         // rays do (solid, glowing)
         public static bool DebugGlassSeeThrough = false;
@@ -672,6 +688,8 @@ namespace KSPRaytracing
             // The smoothness as our passes read it (SmoothnessRemap.cginc: the guides, the lighting and the reflections
             // passes), the G-buffer left as it is. Before this camera renders, its deferred passes read them.
             Shader.SetGlobalFloat(RTRoughnessCurveProperty, RoughnessCurve);
+            Shader.SetGlobalFloat(RTGroundRoughnessCurveProperty, GroundRoughnessCurve);
+            Shader.SetGlobalFloat(RTGroundMaskOnProperty, 0f); // until this camera's mask is drawn (the shadow command buffer)
             Shader.SetGlobalFloat(RTWindowEnabledProperty, WindowMirrors && !internalSpace ? 1f : 0f);
             Shader.SetGlobalFloat(RTWindowSmoothnessProperty, WindowSmoothnessThreshold);
             Shader.SetGlobalFloat(RTWindowAlbedoProperty, WindowAlbedoThreshold);
@@ -749,11 +767,25 @@ namespace KSPRaytracing
                     ivaCoverageViewProj * InternalToWorld().inverse * targetCamera.cameraToWorldMatrix);
             }
             shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, ivaMask ? 1f : 0f);
+            // The ground mask from the stencil (ShadowInputs pass 4), before the passes reading the smoothness: the guides
+            // below, then the reflections and lighting passes. A temporary texture of the camera's size, released with the
+            // camera's rendering.
+            bool groundMask = deferred && inputsMaterial.passCount > 5;
+            if (groundMask)
+            {
+                shadowCommandBuffer.GetTemporaryRT(RTGroundMaskProperty, -1, -1, 0, FilterMode.Point, RenderTextureFormat.R8);
+                shadowCommandBuffer.SetRenderTarget(RTGroundMaskProperty, BuiltinRenderTextureType.CameraTarget);
+                shadowCommandBuffer.ClearRenderTarget(false, true, Color.clear);
+                shadowCommandBuffer.DrawProcedural(Matrix4x4.identity, inputsMaterial, 4, MeshTopology.Triangles, 3);
+                if (ShowGroundMask)
+                    debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, inputsMaterial, 5);
+            }
+            shadowCommandBuffer.SetGlobalFloat(RTGroundMaskOnProperty, groundMask ? 1f : 0f);
             shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
             // The screen trace's hits: the G-buffer's albedo and specular as they are
-            bool screenMaterial = NativeMode && deferred && ScreenTrace && SplitIndirect && albedoTexture != null && specularTexture != null;
+            bool screenMaterial = NativeMode && deferred && (GIRays.ScreenTraced || ReflectionsRays.ScreenTraced) && albedoTexture != null && specularTexture != null;
             if (screenMaterial)
             {
                 shadowCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer0, albedoTexture);
@@ -919,11 +951,13 @@ namespace KSPRaytracing
             NativePlugin.SetNrdValidation((int)NrdValidation);
             NativePlugin.SetReflectionDenoiser((int)ReflectionsDenoiser, ReflectionsAccumulatedFrames, ReflectionsPrepassBlur);
             NativePlugin.SetGISpecular(GISpecular);
+            NativePlugin.SetEonDiffuse(DeferredLighting.EonDiffuse);
             NativePlugin.SetMissAmbient(MissAmbient);
             NativePlugin.SetSpecularResolve((int)SpecularResolve, SpecularResolveStrength);
-            NativePlugin.SetSplitIndirect(SplitIndirect);
+            NativePlugin.SetSplitIndirect(GIRays.Split, ReflectionsRays.Split);
             NativePlugin.SetGICheckerboard(GICheckerboard, ReflectionsCheckerboard);
-            NativePlugin.SetScreenTrace(ScreenTrace, ScreenTraceSteps, ScreenTraceMaxDistance, ScreenTraceThickness, ScreenTraceEmission);
+            NativePlugin.SetScreenTrace(false, GIRays);
+            NativePlugin.SetScreenTrace(true, ReflectionsRays);
             NativePlugin.SetGIScale(scale, reflectionScale);
             long lightsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             GILights.Update(SpaceToWorld.MultiplyPoint3x4(targetCamera.transform.position), light);
@@ -1335,7 +1369,7 @@ namespace KSPRaytracing
                 }
 
                 pickingShadow = PickShadowRequested && NativeMode && (internalSpace || Time.frameCount - ivaViewFrame > 1);
-                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0) | (DebugGlassSeeThrough ? GlassSeeThroughFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
+                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0) | (DebugGlassSeeThrough ? GlassSeeThroughFlag : 0) | (DeferredLighting.EonDiffuse ? EonFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
             }
             else
             {

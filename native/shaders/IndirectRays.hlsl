@@ -103,6 +103,7 @@ struct Constants
 static const uint FlagDenoise = 1; // ReLAX inputs instead of Output
 static const uint FlagSh = 2;      // ReLAX SH inputs (with FlagDenoise; diffuse or specular, the same packing)
 static const uint FlagSpecular = 4; // specular highlights at the hits (HitBrdf)
+static const uint FlagEon = 8;      // EON diffuse at the hits (HitBrdf, s_eonDiffuse)
 static const uint FlagReblur = 16; // ReBLUR's packing instead of ReLAX's (with FlagDenoise)
 
 static const uint SsEnabled = 1;   // ssFlags: screen space trace before the ray tracing (PASS_TRACE)
@@ -427,6 +428,7 @@ void main()
 void main(uint3 id : SV_DispatchThreadID)
 {
     s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
+    s_eonDiffuse = (g_Constants.flags & FlagEon) != 0;
     const uint2 pixel = CheckerPixel(id.xy);
     if (pixel.x >= g_Constants.width || pixel.y >= g_Constants.height)
         return;
@@ -620,6 +622,7 @@ Surface ScreenSurface(uint2 pixel, float3 origin, float3 direction, float t, flo
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
     s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
+    s_eonDiffuse = (g_Constants.flags & FlagEon) != 0;
 
     // The pixel: the dispatch's (CheckerPixel), or with the screen trace on, the trace pass's queued ray (and where it starts)
     uint2 pixel = CheckerPixel(id.xy);
