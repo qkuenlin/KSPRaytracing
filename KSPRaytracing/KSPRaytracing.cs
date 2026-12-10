@@ -1038,6 +1038,7 @@ namespace KSPRaytracing
             FsrUpscaler.FlipJitterX = Toggle("Flip the jitter's x (check: steady and sharp is right)", FsrUpscaler.FlipJitterX);
             FsrUpscaler.FlipJitterY = Toggle("Flip the jitter's y (check: steady and sharp is right)", FsrUpscaler.FlipJitterY);
             FsrUpscaler.JitterOff = Toggle("No jitter (check: spatial only, blurrier)", FsrUpscaler.JitterOff);
+            FsrUpscaler.FlipInput = Toggle("Flip the input vertically (check: upright is right)", FsrUpscaler.FlipInput);
         }
 
         // The RT world tab's bottom

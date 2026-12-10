@@ -28,6 +28,7 @@ namespace KSPRaytracing
         public static bool FlipJitterX = false;  // checks: the signs of the jitter against FSR's
         public static bool FlipJitterY = false;
         public static bool JitterOff = false;    // check: no jitter (FSR as a spatial upscaler, blurry)
+        public static bool FlipInput = false;    // check: the corner's color read upside down on top of the automatic flip
         // Check: what the UI camera draws (FSR's output; its color input, the render resolution stretched; magenta)
         public enum PresentSource { FsrOutput, ColorInput, Magenta, RawScreen }
         public static PresentSource Present = PresentSource.FsrOutput;
@@ -148,6 +149,15 @@ namespace KSPRaytracing
             AttachInputBuffers();
             AttachPresentBuffer(ui);
             uiDepth = ui.depth;
+            // The UI camera through an intermediate texture (HDR), never straight into the back buffer, which the copy's
+            // shader can't sample (white in installs where nothing else gives it one, e.g. MSAA turned off by a mod)
+            if (hdrCamera != ui)
+            {
+                RestoreUiHdr();
+                hdrCamera = ui;
+                hdrOriginal = ui.allowHDR;
+            }
+            ui.allowHDR = true;
 
             RenderSize = new Vector2Int(renderWidth, renderHeight);
             DisplaySize = new Vector2Int(displayWidth, displayHeight);
@@ -170,6 +180,15 @@ namespace KSPRaytracing
                 Rect rect = camera.rect;
                 scaled[camera] = rect;
                 camera.rect = new Rect(rect.x * sx, rect.y * sy, rect.width * sx, rect.height * sy);
+                FsrJitterHook hook = camera.GetComponent<FsrJitterHook>();
+                if (hook == null)
+                {
+                    hook = camera.gameObject.AddComponent<FsrJitterHook>();
+                    hooks.Add(hook);
+                }
+                hook.Owner = this;
+                DisablePostProcessAntialiasing(camera);
+                DisableOtherAntialiasing(camera);
             }
         }
 
@@ -298,6 +317,14 @@ namespace KSPRaytracing
                 Debug.Log("[KSPRaytracing] FSR off");
             Active = false;
             RestoreCameras();
+            RestoreUiHdr();
+            RestorePostProcessAntialiasing();
+            foreach (Behaviour behaviour in disabledAntialiasing)
+                if (behaviour != null) behaviour.enabled = true;
+            disabledAntialiasing.Clear();
+            foreach (FsrJitterHook hook in hooks)
+                if (hook != null) Destroy(hook);
+            hooks.Clear();
             RemoveInputsBuffer();
             DetachPresentBuffer();
             ReleaseTextures();
@@ -372,8 +399,10 @@ namespace KSPRaytracing
             Matrix4x4 projection = camera.projectionMatrix;
             Matrix4x4 unity = Matrix4x4.Perspective(camera.fieldOfView, camera.aspect, camera.nearClipPlane, camera.farClipPlane);
             bool custom = false;
+            // m02 and m12 (indices 8, 9) left out: a jitter (another mod's TAA, Scatterer's) isn't a projection of the camera's
+            // own, given back it would be jittered again on top each frame (the view drifting)
             for (int i = 0; i < 16; i++)
-                if (Mathf.Abs(projection[i] - unity[i]) > 1e-4f * Mathf.Max(1f, Mathf.Abs(unity[i]))) custom = true;
+                if (i != 8 && i != 9 && Mathf.Abs(projection[i] - unity[i]) > 1e-4f * Mathf.Max(1f, Mathf.Abs(unity[i]))) custom = true;
             if (custom) customProjections[camera] = projection;
             if (loggedProjections.Add(camera))
                 Debug.Log($"[KSPRaytracing] FSR: {camera.name} projection {(custom ? "custom (kept)" : "Unity's")}: {projection.ToString("F4").Replace("\n", " ")}" +
@@ -404,7 +433,13 @@ namespace KSPRaytracing
                 RestoreCameras();
                 return;
             }
-            if (!scaled.ContainsKey(camera) || !jittered.Add(camera)) return;
+        }
+
+        // The jitter, from the camera's own OnPreCull (FsrJitterHook): Unity's post-processing stack (TUFX) resets the
+        // projection in its OnPreCull on the camera, after the global pre-cull callback; the hook, added later, comes after
+        internal void Jitter(Camera camera)
+        {
+            if (!Active || !scaled.ContainsKey(camera) || !jittered.Add(camera)) return;
             AdvanceJitter();
             SaveProjection(camera);
             Matrix4x4 projection = camera.projectionMatrix;
@@ -437,12 +472,13 @@ namespace KSPRaytracing
         // over the whole screen
         void AttachPresentBuffer(Camera ui)
         {
-            if (ui == uiCamera && presentBufferSource == Present && presentBufferOutput == output) return;
+            if (ui == uiCamera && presentBufferSource == Present && presentBufferOutput == output && presentBufferFlip == FlipInput) return;
             DetachPresentBuffer();
             if (presentBuffer == null) presentBuffer = new CommandBuffer { name = "KSPRaytracing FSR upscale" };
             presentBuffer.Clear();
             var corner = new Vector2(RenderSizeOf(output.width, colorTexture.width), RenderSizeOf(output.height, colorTexture.height));
-            presentBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture, corner, Vector2.zero);
+            material.SetVector(FsrCornerProperty, new Vector4(corner.x, corner.y, FlipInput ? 1f : 0f, 0f));
+            presentBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture, material, 2);
             presentBuffer.IssuePluginEvent(NativePlugin.RenderEventFunc, NativePlugin.RenderEventFsr);
             switch (Present)
             {
@@ -458,7 +494,81 @@ namespace KSPRaytracing
             uiCamera = ui;
             presentBufferSource = Present;
             presentBufferOutput = output;
+            presentBufferFlip = FlipInput;
         }
+
+        bool presentBufferFlip;
+        readonly List<FsrJitterHook> hooks = new List<FsrJitterHook>();
+
+        // Unity's post-processing stack (TUFX): its anti-aliasing (FXAA, SMAA, TAA) off on the scaled cameras while FSR
+        // is on (FSR's input wants none, and TAA would jitter on top of FSR), the camera's own mode given back after;
+        // set again each frame (TUFX applies its profile again on scene and profile changes). By reflection: the stack's
+        // assembly comes with TUFX, not KSP
+        static System.Type postProcessLayerType;
+        static System.Reflection.FieldInfo antialiasingField;
+        static bool postProcessLookedUp;
+        readonly Dictionary<Component, object> postProcessAntialiasing = new Dictionary<Component, object>();
+
+        void DisablePostProcessAntialiasing(Camera camera)
+        {
+            if (!postProcessLookedUp)
+            {
+                postProcessLookedUp = true;
+                foreach (var assembly in System.AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    System.Type type;
+                    try { type = assembly.GetType("UnityEngine.Rendering.PostProcessing.PostProcessLayer", false); }
+                    catch { continue; }
+                    if (type == null) continue;
+                    postProcessLayerType = type;
+                    antialiasingField = type.GetField("antialiasingMode");
+                    Debug.Log($"[KSPRaytracing] FSR: post-processing stack found ({assembly.GetName().Name}), its anti-aliasing off while FSR is on");
+                    break;
+                }
+            }
+            if (antialiasingField == null) return;
+            Component layer = camera.GetComponent(postProcessLayerType);
+            if (layer == null) return;
+            object mode = antialiasingField.GetValue(layer);
+            if (System.Convert.ToInt32(mode) == 0) return;
+            if (!postProcessAntialiasing.ContainsKey(layer)) postProcessAntialiasing[layer] = mode;
+            antialiasingField.SetValue(layer, System.Enum.ToObject(antialiasingField.FieldType, 0));
+        }
+
+        // Other mods' anti-aliasing components on the scaled cameras (Scatterer's TAA and SMAA, Deferred's SMAA): off while
+        // FSR is on (a second jitter, or edges blurred before the upscale), on again after
+        readonly List<Behaviour> disabledAntialiasing = new List<Behaviour>();
+        readonly HashSet<System.Type> loggedAntialiasing = new HashSet<System.Type>();
+
+        void DisableOtherAntialiasing(Camera camera)
+        {
+            foreach (Behaviour behaviour in camera.GetComponents<Behaviour>())
+            {
+                if (behaviour == null || !behaviour.enabled || behaviour is FsrJitterHook) continue;
+                System.Type type = behaviour.GetType();
+                if (type == postProcessLayerType || type.Name.IndexOf("antialias", System.StringComparison.OrdinalIgnoreCase) < 0) continue;
+                behaviour.enabled = false;
+                disabledAntialiasing.Add(behaviour);
+                if (loggedAntialiasing.Add(type))
+                    Debug.Log($"[KSPRaytracing] FSR: {type.FullName} ({type.Assembly.GetName().Name}) off on {camera.name} while FSR is on");
+            }
+        }
+
+        void RestorePostProcessAntialiasing()
+        {
+            foreach (var pair in postProcessAntialiasing)
+                if (pair.Key != null) antialiasingField.SetValue(pair.Key, pair.Value);
+            postProcessAntialiasing.Clear();
+        }
+        Camera hdrCamera;
+        bool hdrOriginal;
+
+        void RestoreUiHdr()
+        {
+            if (hdrCamera != null) hdrCamera.allowHDR = hdrOriginal;
+            hdrCamera = null;
+        }
+        static readonly int FsrCornerProperty = Shader.PropertyToID("_FsrCorner");
 
         static float RenderSizeOf(int display, int render) => render / (float)display;
 
@@ -475,6 +585,20 @@ namespace KSPRaytracing
             LogCamera("post-render", camera);
             if (Active && camera == uiCamera && uiCamera != null)
                 PresentedFrames++;
+        }
+    }
+
+    // On each camera FSR scales: the jitter from the camera's own OnPreCull, after the other components' (added later)
+    public class FsrJitterHook : MonoBehaviour
+    {
+        internal FsrUpscaler Owner;
+        Camera cameraComponent;
+
+        void OnPreCull()
+        {
+            if (Owner == null) return;
+            if (cameraComponent == null) cameraComponent = GetComponent<Camera>();
+            Owner.Jitter(cameraComponent);
         }
     }
 }

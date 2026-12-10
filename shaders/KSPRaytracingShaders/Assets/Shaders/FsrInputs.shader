@@ -1,7 +1,9 @@
 // FSR's inputs (FsrUpscaler), at the render resolution, after the main camera rendered:
 // Pass 0, its depth (_CameraDepthTexture as it is: reversed on D3D) into an RFloat texture
 // Pass 1, its motion vectors (_CameraMotionVectorsTexture, UV space, current minus previous) into an RGHalf texture
-// Pass 2, the final image (_MainTex) clamped to 0..1: FSR takes it as display referred, gamma space color
+// Pass 2, the final image (_MainTex, the screen: its lower left corner, _FsrCorner.xy of it) clamped to 0..1: FSR
+// takes it as display referred, gamma space color. Read upright whether the camera target is stored upside down or not
+// (Unity's negative _MainTex_TexelSize.y; with mods' post-processing), _FsrCorner.z flipping on top (a check)
 // Passes 3 and 4, IVA: the IVA camera's depth and motion vectors where it drew (its depth not at the far plane), the
 // outside's kept elsewhere
 // Pass 5, the IVA camera's depth buffer (_FsrDepthSource, its target's) into an RFloat texture: its _CameraDepthTexture
@@ -16,6 +18,8 @@ Shader "KSPRaytracing/FsrInputs"
     #include "UnityCG.cginc"
 
     sampler2D _MainTex;
+    float4 _MainTex_TexelSize;
+    float4 _FsrCorner; // xy: the corner's size in UV, z: 1 flips
     UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
     sampler2D _CameraMotionVectorsTexture;
 
@@ -31,7 +35,10 @@ Shader "KSPRaytracing/FsrInputs"
 
     float4 fragColor(v2f_img i) : SV_Target
     {
-        return saturate(tex2D(_MainTex, i.uv));
+        float2 uv = i.uv * _FsrCorner.xy;
+        bool flipped = (_MainTex_TexelSize.y < 0) != (_FsrCorner.z > 0.5);
+        if (flipped) uv.y = 1 - uv.y;
+        return saturate(tex2D(_MainTex, uv));
     }
 
     // Where the IVA camera drew (its depth buffer cleared to the far plane elsewhere)
