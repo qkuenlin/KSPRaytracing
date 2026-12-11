@@ -24,6 +24,11 @@ namespace KSPRaytracing
         public static Upscaler Mode = Upscaler.None;
         public static Scaling ScalingMode = Scaling.Quality;
         public static float Sharpness = 0.3f;
+        // Textures' mip bias while upscaling (AMD's recommendation: log2(render / display size) - 1, the offset the -1)
+        public static bool MipBias = true;
+        public static float MipBiasOffset = -1f;
+        public static float AppliedMipBias { get; private set; }
+        public static int BiasedTextures { get; private set; }
         public static bool DebugView = false;
         public static bool FlipJitterX = false;  // checks: the signs of the jitter against FSR's
         public static bool FlipJitterY = false;
@@ -172,6 +177,7 @@ namespace KSPRaytracing
             }
             Active = true;
             ScaleViewports();
+            UpdateMipBias();
             if (eveSize != RenderSize) sizesLogFrame = Time.frameCount + 300;
             ReinitEveCloudsOnSizeChange();
             if (Time.frameCount == sizesLogFrame) LogOtherRendererSizes();
@@ -356,8 +362,65 @@ namespace KSPRaytracing
             DetachPresentBuffer();
             ReleaseTextures();
             RestoreDepthModes();
+            RestoreMipBias();
             mainCamera = null;
             ivaCamera = null;
+        }
+
+        // The textures sampled at the render resolution pick the mips for it: blurrier than the display once upscaled.
+        // Unity 2019's built-in pipeline has no global mip bias: each mipmapped texture's own (Texture.mipMapBias, its
+        // sampler's), its original given back when FSR stops. The textures looked for again when their count changes
+        // (new parts, scenes; at most once a second), the bias set again on all of them when it changes
+        readonly Dictionary<Texture, float> originalMipBias = new Dictionary<Texture, float>();
+        float mipBiasApplied;
+        ulong mipBiasTextureCount = ulong.MaxValue;
+        float mipBiasScanTime = -10f;
+
+        void UpdateMipBias()
+        {
+            if (!MipBias)
+            {
+                RestoreMipBias();
+                return;
+            }
+            float bias = Mathf.Log(RenderSize.x / (float)DisplaySize.x, 2f) + MipBiasOffset;
+            ulong count = Texture.nonStreamingTextureCount;
+            bool scan = count != mipBiasTextureCount && Time.realtimeSinceStartup - mipBiasScanTime >= 1f;
+            if (!scan && bias == mipBiasApplied) return;
+
+            if (scan)
+            {
+                mipBiasScanTime = Time.realtimeSinceStartup;
+                mipBiasTextureCount = count;
+                foreach (Texture texture in Resources.FindObjectsOfTypeAll<Texture>())
+                {
+                    if (texture == null || texture is RenderTexture || texture.mipmapCount <= 1 || originalMipBias.ContainsKey(texture)) continue;
+                    originalMipBias[texture] = texture.mipMapBias;
+                    texture.mipMapBias += bias;
+                }
+                if (bias == mipBiasApplied) { BiasedTextures = originalMipBias.Count; return; }
+            }
+
+            var dead = new List<Texture>();
+            foreach (var pair in originalMipBias)
+            {
+                if (pair.Key == null) { dead.Add(pair.Key); continue; }
+                pair.Key.mipMapBias = pair.Value + bias;
+            }
+            foreach (Texture texture in dead) originalMipBias.Remove(texture);
+            mipBiasApplied = AppliedMipBias = bias;
+            BiasedTextures = originalMipBias.Count;
+        }
+
+        void RestoreMipBias()
+        {
+            foreach (var pair in originalMipBias)
+                if (pair.Key != null) pair.Key.mipMapBias = pair.Value;
+            originalMipBias.Clear();
+            mipBiasApplied = AppliedMipBias = 0f;
+            mipBiasTextureCount = ulong.MaxValue;
+            mipBiasScanTime = -10f;
+            BiasedTextures = 0;
         }
 
         // FSR's jitter (ffxFsrGetJitterOffset): Halton(2, 3) over 8 x ratio² phases, in render pixels

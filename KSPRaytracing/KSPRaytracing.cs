@@ -1028,6 +1028,12 @@ namespace KSPRaytracing
             Section("FSR");
             GUILayout.Label($"Version: {info[0]}" + (info[1].Length > 0 ? $" (offered: {info[1]})" : ""));
             FsrUpscaler.Sharpness = Stepper("Sharpening (0: off)", FsrUpscaler.Sharpness, 0.05f, 0f, 1f, "{0:F2}");
+            FsrUpscaler.MipBias = Toggle("Texture mip bias (sharper textures, as AMD recommends)", FsrUpscaler.MipBias);
+            if (FsrUpscaler.MipBias)
+            {
+                FsrUpscaler.MipBiasOffset = Stepper("Mip bias offset (AMD: -1)", FsrUpscaler.MipBiasOffset, 0.25f, -2f, 1f, "{0:F2}");
+                GUILayout.Label($"Mip bias: {FsrUpscaler.AppliedMipBias:F2} on {FsrUpscaler.BiasedTextures} textures");
+            }
 
             Section("Debug");
             GUILayout.Label($"Upscales dispatched: {info[2]}, last result {info[3]} (0: OK), frames presented: {FsrUpscaler.PresentedFrames}");
