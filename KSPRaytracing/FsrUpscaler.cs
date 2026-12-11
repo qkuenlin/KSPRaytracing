@@ -28,6 +28,8 @@ namespace KSPRaytracing
         public static bool FlipJitterX = false;  // checks: the signs of the jitter against FSR's
         public static bool FlipJitterY = false;
         public static bool JitterOff = false;    // check: no jitter (FSR as a spatial upscaler, blurry)
+        public static bool OceanMotion = true;   // checks: Scatterer's ocean surface as FSR's depth and motion there
+        public static bool SkyMotion = true;     // the sky's motion from the camera's rotation
         public static bool FlipInput = false;    // check: the corner's color read upside down on top of the automatic flip
         // Check: what the UI camera draws (FSR's output; its color input, the render resolution stretched; magenta)
         public enum PresentSource { FsrOutput, ColorInput, Magenta, RawScreen }
@@ -59,11 +61,12 @@ namespace KSPRaytracing
         PresentSource presentBufferSource;
         RenderTexture presentBufferOutput;
         Camera ivaCamera;               // the IVA camera (the cockpit over the outside), this frame, else null
-        CommandBuffer inputsBuffer, ivaBuffer;
+        CommandBuffer inputsBuffer, ivaBuffer, oceanBuffer;
         Camera buffersMain, buffersIva; // the cameras the buffers are on
         RenderTexture buffersColor;     // the textures they were recorded with
         Material material;
         RenderTexture colorTexture, depthTexture, motionTexture, output;
+        RenderTexture oceanDepthTexture; // Scatterer's ocean surface depth, this frame (far without it)
         bool texturesSent;
         bool reset = true;
         int jitterIndex;
@@ -90,7 +93,7 @@ namespace KSPRaytracing
             Deactivate();
         }
 
-        void OnFloatingOriginShift(Vector3d offset, Vector3d nonFrame) => reset = true;
+        void OnFloatingOriginShift(Vector3d offset, Vector3d nonFrame) => reset = motionReset = true;
 
         // The frame's cameras and textures, after KSP's own camera work
         void LateUpdate()
@@ -129,6 +132,7 @@ namespace KSPRaytracing
             {
                 RemoveInputsBuffer();
                 mainCamera = main;
+                motionReset = true;
                 reset = true;
             }
             Camera ui = Utils.FindCamera("UIMainCamera");
@@ -168,6 +172,9 @@ namespace KSPRaytracing
             }
             Active = true;
             ScaleViewports();
+            if (eveSize != RenderSize) sizesLogFrame = Time.frameCount + 300;
+            ReinitEveCloudsOnSizeChange();
+            if (Time.frameCount == sizesLogFrame) LogOtherRendererSizes();
         }
 
         // The 3D cameras' viewports into the screen's corner, for this frame's rendering (given back at the UI camera)
@@ -181,12 +188,23 @@ namespace KSPRaytracing
                 scaled[camera] = rect;
                 camera.rect = new Rect(rect.x * sx, rect.y * sy, rect.width * sx, rect.height * sy);
                 FsrJitterHook hook = camera.GetComponent<FsrJitterHook>();
+                bool eveClouds = HookBeforeEveClouds(camera, hook, out bool hasEveClouds);
+                if (eveClouds)
+                {
+                    // EVE added its renderer after the hook (it does so lazily, once a cloud volume is in view): the
+                    // hook again, after it, for its OnPreRender to come after EVE's
+                    hooks.Remove(hook);
+                    DestroyImmediate(hook);
+                    hook = null;
+                }
                 if (hook == null)
                 {
                     hook = camera.gameObject.AddComponent<FsrJitterHook>();
                     hooks.Add(hook);
                 }
                 hook.Owner = this;
+                if (hasEveClouds && eveCloudCameras.Add(camera) && loggedEveClouds.Add(camera))
+                    Debug.Log($"[KSPRaytracing] FSR: EVE's volumetric clouds on {camera.name}, given the jittered projection");
                 DisablePostProcessAntialiasing(camera);
                 DisableOtherAntialiasing(camera);
             }
@@ -231,6 +249,8 @@ namespace KSPRaytracing
             depthTexture = Make(renderWidth, renderHeight, 0, RenderTextureFormat.RFloat, "KSPRaytracing FSR depth");
             motionTexture = Make(renderWidth, renderHeight, 0, RenderTextureFormat.RGHalf, "KSPRaytracing FSR motion");
             output = Make(displayWidth, displayHeight, 0, RenderTextureFormat.ARGBHalf, "KSPRaytracing FSR output");
+            oceanDepthTexture = Make(renderWidth, renderHeight, 0, RenderTextureFormat.RFloat, "KSPRaytracing FSR ocean depth");
+            Shader.SetGlobalTexture(FsrOceanDepthProperty, oceanDepthTexture);
             SendTextures();
             RemoveInputsBuffer(); // recorded with the previous textures
             DetachPresentBuffer();
@@ -250,13 +270,13 @@ namespace KSPRaytracing
         {
             if (texturesSent) NativePlugin.SetFsrTextures(System.IntPtr.Zero, System.IntPtr.Zero, System.IntPtr.Zero, System.IntPtr.Zero);
             texturesSent = false;
-            foreach (RenderTexture texture in new[] { colorTexture, depthTexture, motionTexture, output })
+            foreach (RenderTexture texture in new[] { colorTexture, depthTexture, motionTexture, output, oceanDepthTexture })
                 if (texture != null)
                 {
                     texture.Release();
                     Destroy(texture);
                 }
-            colorTexture = depthTexture = motionTexture = output = null;
+            colorTexture = depthTexture = motionTexture = output = oceanDepthTexture = null;
         }
 
         // After the main camera (its image effects included): its depth and motion vectors (its own textures, at its
@@ -270,6 +290,10 @@ namespace KSPRaytracing
             inputsBuffer.Blit(null, depthTexture, material, 0);
             inputsBuffer.Blit(null, motionTexture, material, 1);
             mainCamera.AddCommandBuffer(CameraEvent.AfterEverything, inputsBuffer);
+            // Scatterer's ocean G-buffer depth, after the transparent pass (the ocean drawn, its temporary texture still there)
+            oceanBuffer = new CommandBuffer { name = "KSPRaytracing FSR (ocean depth)" };
+            oceanBuffer.Blit(null, oceanDepthTexture, material, 6);
+            mainCamera.AddCommandBuffer(CameraEvent.AfterForwardAlpha, oceanBuffer);
 
             if (ivaCamera != null)
             {
@@ -287,9 +311,11 @@ namespace KSPRaytracing
         {
             if (buffersMain != null && inputsBuffer != null)
                 buffersMain.RemoveCommandBuffer(CameraEvent.AfterEverything, inputsBuffer);
+            if (buffersMain != null && oceanBuffer != null)
+                buffersMain.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha, oceanBuffer);
             if (buffersIva != null && ivaBuffer != null)
                 buffersIva.RemoveCommandBuffer(CameraEvent.AfterEverything, ivaBuffer);
-            inputsBuffer = ivaBuffer = null;
+            inputsBuffer = ivaBuffer = oceanBuffer = null;
             buffersMain = buffersIva = null;
             buffersColor = null;
         }
@@ -317,6 +343,7 @@ namespace KSPRaytracing
                 Debug.Log("[KSPRaytracing] FSR off");
             Active = false;
             RestoreCameras();
+            ReinitEveCloudsOnSizeChange();
             RestoreUiHdr();
             RestorePostProcessAntialiasing();
             foreach (Behaviour behaviour in disabledAntialiasing)
@@ -391,6 +418,47 @@ namespace KSPRaytracing
             scaled.Clear();
             jittered.Clear();
             customProjections.Clear();
+            eveCloudCameras.Clear();
+            eveCleanProjections.Clear();
+        }
+
+        // EVE's volumetric clouds (DeferredRaymarchedVolumetricCloudsRenderer, on the camera) raymarch with the camera's
+        // non-jittered projection (in their OnPreRender, for their own temporal reprojection) and are composited into the
+        // jittered image: unjittered among jittered pixels, FSR's un-jitter moves them about by the jitter each frame.
+        // While EVE's OnPreRender runs, the camera's non-jittered projection is the jittered one (the clouds jittered
+        // with the rest, their reprojection following the jitter as a camera motion), the clean one given back in the
+        // hook's OnPreRender, after EVE's and before the render's motion vectors (which want the clean one)
+        readonly HashSet<Camera> eveCloudCameras = new HashSet<Camera>();
+        readonly Dictionary<Camera, Matrix4x4> eveCleanProjections = new Dictionary<Camera, Matrix4x4>();
+        readonly HashSet<Camera> loggedEveClouds = new HashSet<Camera>();
+        const string EveCloudsRendererName = "DeferredRaymarchedVolumetricCloudsRenderer";
+
+        // Whether the camera has EVE's clouds renderer, and whether the hook (if any) comes before it
+        static bool HookBeforeEveClouds(Camera camera, FsrJitterHook hook, out bool hasEveClouds)
+        {
+            hasEveClouds = false;
+            bool hookSeen = false;
+            foreach (MonoBehaviour behaviour in camera.GetComponents<MonoBehaviour>())
+            {
+                if (behaviour == null) continue;
+                if (behaviour == hook) hookSeen = true;
+                else if (behaviour.GetType().Name == EveCloudsRendererName)
+                {
+                    hasEveClouds = true;
+                    if (hook != null && hookSeen) return true;
+                }
+            }
+            return false;
+        }
+
+        internal void AfterPreRender(Camera camera)
+        {
+            // Scatterer's ocean drawn by the main camera this frame (set in its culling, before the OnPreRenders)
+            if (camera == mainCamera)
+                Shader.SetGlobalFloat(FsrOceanOnProperty, OceanMotion && Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1 ? 1f : 0f);
+            if (!eveCleanProjections.TryGetValue(camera, out Matrix4x4 clean)) return;
+            camera.nonJitteredProjectionMatrix = clean;
+            eveCleanProjections.Remove(camera);
         }
 
         // Before the jitter: whether the camera's projection is its own (not Unity's from its field of view)
@@ -417,7 +485,74 @@ namespace KSPRaytracing
         void LogCamera(string what, Camera camera)
         {
             if (frameLog == null || frameLogFrame != Time.frameCount) return;
-            frameLog.Append($"{what} {camera.name} (depth {camera.depth}, target {(camera.targetTexture != null ? camera.targetTexture.name : "screen")}, rect {camera.rect}, pixels {camera.pixelWidth}x{camera.pixelHeight}); ");
+            RenderTexture active = camera.activeTexture;
+            frameLog.Append($"{what} {camera.name} (depth {camera.depth}, target {(camera.targetTexture != null ? camera.targetTexture.name : "screen")}, rect {camera.rect}, pixels {camera.pixelWidth}x{camera.pixelHeight}, active {(active != null ? $"{active.name} {active.width}x{active.height}" : "none")}); ");
+        }
+
+        // Diagnostics: the sizes other mods' screen-space renderers on the scaled cameras took (EVE's clouds, Scatterer's
+        // ocean and scattering size their buffers from the camera's active texture), logged a while after activation
+        int sizesLogFrame = -1;
+
+        void LogOtherRendererSizes()
+        {
+            var log = new System.Text.StringBuilder();
+            foreach (Camera camera in scaled.Keys)
+            {
+                if (camera == null) continue;
+                foreach (MonoBehaviour behaviour in camera.GetComponents<MonoBehaviour>())
+                {
+                    if (behaviour == null) continue;
+                    System.Type type = behaviour.GetType();
+                    string assembly = type.Assembly.GetName().Name;
+                    if (assembly != "Atmosphere" && assembly != "Scatterer") continue;
+                    var fields = new System.Text.StringBuilder();
+                    foreach (var field in type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+                    {
+                        string name = field.Name.ToLowerInvariant();
+                        if (field.FieldType == typeof(int) && (name.Contains("width") || name.Contains("height")))
+                            fields.Append($" {field.Name}={field.GetValue(behaviour)}");
+                        else if (typeof(RenderTexture).IsAssignableFrom(field.FieldType) && field.GetValue(behaviour) is RenderTexture rt && rt != null)
+                            fields.Append($" {field.Name}={rt.width}x{rt.height}");
+                    }
+                    log.Append($"{camera.name}/{type.Name}:{fields}; ");
+                }
+            }
+            Debug.Log($"[KSPRaytracing] FSR other renderers' sizes (render {RenderSize.x}x{RenderSize.y}, display {DisplaySize.x}x{DisplaySize.y}): {log}");
+        }
+
+        // EVE's volumetric clouds size their buffers once, from the camera's active texture at their first OnPostRender:
+        // made again (ReinitAll, as EVE does on a quality change) when the render size changes, FSR on or off
+        Vector2Int eveSize;
+        static System.Reflection.MethodInfo eveReinitAll;
+        static bool eveLookedUp;
+
+        void ReinitEveCloudsOnSizeChange()
+        {
+            Vector2Int size = Active ? RenderSize : Vector2Int.zero;
+            if (size == eveSize) return;
+            eveSize = size;
+            if (!eveLookedUp)
+            {
+                eveLookedUp = true;
+                foreach (var assembly in System.AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (assembly.GetName().Name != "Atmosphere") continue;
+                    System.Type type = assembly.GetType("Atmosphere." + EveCloudsRendererName, false);
+                    eveReinitAll = type?.GetMethod("ReinitAll", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                    break;
+                }
+            }
+            if (eveReinitAll == null) return;
+            try
+            {
+                eveReinitAll.Invoke(null, null);
+                Debug.Log($"[KSPRaytracing] FSR: EVE's volumetric clouds made again for the render size {size}");
+            }
+            catch (System.Exception e)
+            {
+                Debug.LogWarning($"[KSPRaytracing] FSR: EVE's ReinitAll failed: {e.InnerException?.Message ?? e.Message}");
+                eveReinitAll = null;
+            }
         }
 
         // The 3D cameras: the ones drawing to the screen before the UI camera
@@ -443,6 +578,7 @@ namespace KSPRaytracing
             AdvanceJitter();
             SaveProjection(camera);
             Matrix4x4 projection = camera.projectionMatrix;
+            Matrix4x4 clean = projection;
             camera.nonJitteredProjectionMatrix = projection;
             // FSR's jitter moves the samples by +jitter pixels along the texture's columns and rows; on D3D Unity's
             // render textures have their rows along the projection's y (flipped for them), and clip.w = -z here: the
@@ -461,8 +597,50 @@ namespace KSPRaytracing
                 ivaPreviousViewProj = viewProj;
                 ivaPreviousFrame = Time.frameCount;
             }
+
+            if (camera == mainCamera)
+            {
+                // The ocean's and the sky's motion (FsrInputs pass 1): from the depth to world space, into the previous
+                // frame's view; the sky with the camera's rotation alone
+                Matrix4x4 gpuProjection = GL.GetGPUProjectionMatrix(clean, false);
+                Matrix4x4 view = camera.worldToCameraMatrix;
+                Matrix4x4 rotation = view;
+                rotation.m03 = rotation.m13 = rotation.m23 = 0f;
+                Matrix4x4 viewProj = gpuProjection * view, skyViewProj = gpuProjection * rotation;
+                if (motionReset || mainPreviousFrame != Time.frameCount - 1)
+                {
+                    mainPreviousViewProj = viewProj;
+                    skyPreviousViewProj = skyViewProj;
+                }
+                motionReset = false;
+                Shader.SetGlobalFloat(FsrSkyMotionOnProperty, SkyMotion ? 1f : 0f);
+                Shader.SetGlobalMatrix(FsrMainInverseViewProjProperty, viewProj.inverse);
+                Shader.SetGlobalMatrix(FsrMainPreviousViewProjProperty, mainPreviousViewProj);
+                Shader.SetGlobalMatrix(FsrSkyInverseViewProjProperty, skyViewProj.inverse);
+                Shader.SetGlobalMatrix(FsrSkyPreviousViewProjProperty, skyPreviousViewProj);
+                mainPreviousViewProj = viewProj;
+                skyPreviousViewProj = skyViewProj;
+                mainPreviousFrame = Time.frameCount;
+            }
+
+            if (eveCloudCameras.Contains(camera) && !JitterOff)
+            {
+                eveCleanProjections[camera] = camera.nonJitteredProjectionMatrix;
+                camera.nonJitteredProjectionMatrix = projection;
+            }
         }
 
+        static readonly int FsrMainInverseViewProjProperty = Shader.PropertyToID("_FsrMainInverseViewProj");
+        static readonly int FsrMainPreviousViewProjProperty = Shader.PropertyToID("_FsrMainPreviousViewProj");
+        static readonly int FsrSkyInverseViewProjProperty = Shader.PropertyToID("_FsrSkyInverseViewProj");
+        static readonly int FsrSkyPreviousViewProjProperty = Shader.PropertyToID("_FsrSkyPreviousViewProj");
+        static readonly int FsrOceanDepthProperty = Shader.PropertyToID("_FsrOceanDepth");
+        static readonly int FsrOceanOnProperty = Shader.PropertyToID("_FsrOceanOn");
+        static readonly int FsrSkyMotionOnProperty = Shader.PropertyToID("_FsrSkyMotionOn");
+        static readonly int ScattererOceanActiveProperty = Shader.PropertyToID("ScattererOceanActiveOnCurrentCamera");
+        Matrix4x4 mainPreviousViewProj, skyPreviousViewProj;
+        int mainPreviousFrame = -10;
+        bool motionReset = true;
         static readonly int FsrIvaInverseViewProjProperty = Shader.PropertyToID("_FsrIvaInverseViewProj");
         static readonly int FsrIvaPreviousViewProjProperty = Shader.PropertyToID("_FsrIvaPreviousViewProj");
         Matrix4x4 ivaPreviousViewProj;
@@ -599,6 +777,13 @@ namespace KSPRaytracing
             if (Owner == null) return;
             if (cameraComponent == null) cameraComponent = GetComponent<Camera>();
             Owner.Jitter(cameraComponent);
+        }
+
+        // After the camera's other components' OnPreRender (EVE's clouds: the hook is kept after their renderer)
+        void OnPreRender()
+        {
+            if (Owner == null || cameraComponent == null) return;
+            Owner.AfterPreRender(cameraComponent);
         }
     }
 }

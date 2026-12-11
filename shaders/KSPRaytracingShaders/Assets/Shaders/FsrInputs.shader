@@ -7,6 +7,9 @@
 // Passes 3 and 4, IVA: the IVA camera's depth and motion vectors where it drew (its depth not at the far plane), the
 // outside's kept elsewhere
 // Pass 5, the IVA camera's depth buffer (_FsrDepthSource, its target's) into an RFloat texture: its _CameraDepthTexture
+// Pass 6, Scatterer's ocean surface depth (oceanGbufferDepth, after the transparent pass, while it's there) into an
+// RFloat texture, far when the ocean isn't drawn this frame (_FsrOceanOn); passes 0 and 1 take the ocean's surface
+// where it's in front, and the sky's motion from the camera's rotation
 Shader "KSPRaytracing/FsrInputs"
 {
     Properties
@@ -23,14 +26,82 @@ Shader "KSPRaytracing/FsrInputs"
     UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
     sampler2D _CameraMotionVectorsTexture;
 
-    float fragDepth(v2f_img i) : SV_Target
+    // Scatterer's ocean surface (its oceanGbufferDepth, copied by pass 6 after the transparent pass; far where there's no
+    // ocean, or none drawn this frame), and the main camera's matrices (GPU projections, not flipped, non-jittered):
+    // world position and previous frame's, and the same without the translation, for the sky
+    sampler2D _FsrOceanDepth;
+    sampler2D oceanGbufferDepth;
+    float _FsrOceanOn;
+    float _FsrSkyMotionOn;
+    float4x4 _FsrMainInverseViewProj;
+    float4x4 _FsrMainPreviousViewProj;
+    float4x4 _FsrSkyInverseViewProj;
+    float4x4 _FsrSkyPreviousViewProj;
+
+    bool IsFar(float depth)
     {
-        return SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv);
+    #if defined(UNITY_REVERSED_Z)
+        return depth <= 1e-7;
+    #else
+        return depth >= 1.0 - 1e-7;
+    #endif
     }
 
+    bool Nearer(float a, float b)
+    {
+    #if defined(UNITY_REVERSED_Z)
+        return a > b;
+    #else
+        return a < b;
+    #endif
+    }
+
+    // The scene's depth, the ocean's surface where it's in front
+    float SceneDepth(float2 uv, out bool ocean)
+    {
+        float depth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
+        float oceanDepth = tex2D(_FsrOceanDepth, uv).r;
+        ocean = !IsFar(oceanDepth) && Nearer(oceanDepth, depth);
+        return ocean ? oceanDepth : depth;
+    }
+
+    float fragDepth(v2f_img i) : SV_Target
+    {
+        bool ocean;
+        return SceneDepth(i.uv, ocean);
+    }
+
+    // Unity's motion vectors, but for the ocean's surface (Unity's are the depth's under it: the sea floor, the sky) and
+    // the sky (the far plane: the camera's rotation alone, the sky at infinity): reprojected with the camera's motion
     float2 fragMotion(v2f_img i) : SV_Target
     {
+        bool ocean;
+        float depth = SceneDepth(i.uv, ocean);
+        float2 ndc = i.uv * 2.0 - 1.0;
+        if (ocean)
+        {
+            float4 position = mul(_FsrMainInverseViewProj, float4(ndc, depth, 1.0));
+            float4 previous = mul(_FsrMainPreviousViewProj, float4(position.xyz / position.w, 1.0));
+            return i.uv - (previous.xy / previous.w * 0.5 + 0.5);
+        }
+        if (IsFar(depth) && _FsrSkyMotionOn > 0.5)
+        {
+            // A direction (w = 0): any depth along the pixel's ray
+            float4 position = mul(_FsrSkyInverseViewProj, float4(ndc, 0.5, 1.0));
+            float4 previous = mul(_FsrSkyPreviousViewProj, float4(position.xyz / position.w, 0.0));
+            return i.uv - (previous.xy / previous.w * 0.5 + 0.5);
+        }
         return tex2D(_CameraMotionVectorsTexture, i.uv).xy;
+    }
+
+    float fragOceanDepth(v2f_img i) : SV_Target
+    {
+    #if defined(UNITY_REVERSED_Z)
+        float far = 0.0;
+    #else
+        float far = 1.0;
+    #endif
+        return _FsrOceanOn > 0.5 ? tex2D(oceanGbufferDepth, i.uv).r : far;
     }
 
     float4 fragColor(v2f_img i) : SV_Target
@@ -135,6 +206,15 @@ Shader "KSPRaytracing/FsrInputs"
             CGPROGRAM
             #pragma vertex vert_img
             #pragma fragment fragCopyDepth
+            #pragma target 5.0
+            ENDCG
+        }
+
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment fragOceanDepth
             #pragma target 5.0
             ENDCG
         }

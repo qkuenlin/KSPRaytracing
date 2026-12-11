@@ -1039,6 +1039,8 @@ namespace KSPRaytracing
             FsrUpscaler.FlipJitterY = Toggle("Flip the jitter's y (check: steady and sharp is right)", FsrUpscaler.FlipJitterY);
             FsrUpscaler.JitterOff = Toggle("No jitter (check: spatial only, blurrier)", FsrUpscaler.JitterOff);
             FsrUpscaler.FlipInput = Toggle("Flip the input vertically (check: upright is right)", FsrUpscaler.FlipInput);
+            FsrUpscaler.OceanMotion = Toggle("Ocean surface's depth and motion (else Unity's, under it)", FsrUpscaler.OceanMotion);
+            FsrUpscaler.SkyMotion = Toggle("Sky's motion from the camera's rotation (else Unity's)", FsrUpscaler.SkyMotion);
         }
 
         // The RT world tab's bottom
