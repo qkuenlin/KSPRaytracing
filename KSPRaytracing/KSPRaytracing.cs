@@ -94,6 +94,7 @@ namespace KSPRaytracing
                     NativeScene.ParallaxMaxDistance = settings.parallaxMaxDistance;
                     NativeScene.ParallaxClutterDistance = settings.parallaxClutterDistance;
                     NativeScene.ParallaxMaxClutterInstances = settings.parallaxMaxClutterInstances;
+                    SavedSettings.Load(); // the window's saved values, over the cfg's
                     SceneManager.sceneLoaded += OnSceneLoadedNative;
                     GameEvents.OnCameraChange.Add(OnCameraChange);
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
@@ -108,6 +109,7 @@ namespace KSPRaytracing
                 return;
             }
 
+            SavedSettings.Load(); // the window's saved values, over the cfg's
             SceneManager.sceneLoaded += OnSceneLoaded;
             GameEvents.OnCameraChange.Add(OnCameraChange);
 
@@ -410,29 +412,6 @@ namespace KSPRaytracing
             }
         }
 
-        // Soft shadows (the shadows tab's): writes them to KSPRaytracing.cfg
-        void SaveSoftShadowSettings()
-        {
-            {
-                settings.sunSizeScale = RaytracedShadows.SunSizeScale;
-                settings.shadowSamples = RaytracedShadows.ShadowSamples;
-                settings.shadowDenoiser = NativePlugin.Sigma;
-                settings.sigmaPlaneDistanceSensitivity = NativePlugin.SigmaPlaneDistanceSensitivity;
-                settings.sigmaMaxStabilizedFrames = NativePlugin.SigmaMaxStabilizedFrames;
-                settings.sigmaDisocclusionThreshold = NativePlugin.SigmaDisocclusionThreshold;
-                var culture = System.Globalization.CultureInfo.InvariantCulture;
-                settings.Save(new System.Collections.Generic.Dictionary<string, string>
-                {
-                    ["sunSizeScale"] = settings.sunSizeScale.ToString(culture),
-                    ["shadowSamples"] = settings.shadowSamples.ToString(culture),
-                    ["shadowDenoiser"] = settings.shadowDenoiser ? "true" : "false",
-                    ["sigmaPlaneDistanceSensitivity"] = settings.sigmaPlaneDistanceSensitivity.ToString(culture),
-                    ["sigmaMaxStabilizedFrames"] = settings.sigmaMaxStabilizedFrames.ToString(culture),
-                    ["sigmaDisocclusionThreshold"] = settings.sigmaDisocclusionThreshold.ToString(culture),
-                });
-            }
-        }
-
         // SIGMA tuning, live (sent when changed); the split screen isn't saved, it's only for comparing
         void DrawSigmaSettings()
         {
@@ -452,7 +431,7 @@ namespace KSPRaytracing
             }
         }
 
-        // Parallax scatter tuning, live; "Save settings" writes the values to KSPRaytracing.cfg
+        // Parallax scatter tuning, live (saved with the window's "Save settings")
         void DrawParallaxSettings()
         {
             Section("Parallax scatters");
@@ -462,25 +441,6 @@ namespace KSPRaytracing
             NativeScene.ParallaxMaxClutterInstances = (int)Stepper("Clutter budget", NativeScene.ParallaxMaxClutterInstances, 10000f, 0f, 250000f, "{0:F0}");
             NativeScene.ParallaxMinScatterSize = Stepper("Min size", NativeScene.ParallaxMinScatterSize, 0.25f, 0f, 20f, "{0:F2} m");
             NativeScene.ParallaxMinScatterRange = Stepper("Tree range from", NativeScene.ParallaxMinScatterRange, 250f, 0f, 20000f, "{0:F0} m");
-
-            if (GUILayout.Button("Save settings"))
-            {
-                settings.parallaxMaxDistance = NativeScene.ParallaxMaxDistance;
-                settings.parallaxClutterDistance = NativeScene.ParallaxClutterDistance;
-                settings.parallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
-                settings.parallaxMinScatterSize = NativeScene.ParallaxMinScatterSize;
-                settings.parallaxMinScatterRange = NativeScene.ParallaxMinScatterRange;
-
-                var culture = System.Globalization.CultureInfo.InvariantCulture;
-                settings.Save(new System.Collections.Generic.Dictionary<string, string>
-                {
-                    ["parallaxMaxDistance"] = settings.parallaxMaxDistance.ToString(culture),
-                    ["parallaxClutterDistance"] = settings.parallaxClutterDistance.ToString(culture),
-                    ["parallaxMaxClutterInstances"] = settings.parallaxMaxClutterInstances.ToString(culture),
-                    ["parallaxMinScatterSize"] = settings.parallaxMinScatterSize.ToString(culture),
-                    ["parallaxMinScatterRange"] = settings.parallaxMinScatterRange.ToString(culture),
-                });
-            }
         }
 
         static float Stepper(string label, float value, float step, float min, float max, string format)
@@ -632,8 +592,20 @@ namespace KSPRaytracing
             GUI.DragWindow();
         }
 
+        // Every tab's settings (not the debug views) saved for the next start, or back to the defaults (KSPRaytracing.cfg's)
         void DrawFooter(bool reloads)
         {
+            if (reloads)
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Save settings"))
+                    SavedSettings.Save();
+                if (GUILayout.Button("Reset to defaults"))
+                    SavedSettings.ResetToDefaults();
+                GUILayout.EndHorizontal();
+                if (SavedSettings.Status.Length > 0)
+                    GUILayout.Label(SavedSettings.Status);
+            }
             GUILayout.BeginHorizontal();
             if (reloads && GUILayout.Button("Reload shaders"))
                 ShaderLoader.Load();
@@ -769,8 +741,6 @@ namespace KSPRaytracing
                 if (sigma != NativePlugin.Sigma) NativePlugin.Sigma = sigma;
                 if (NativePlugin.Sigma)
                     DrawSigmaSettings();
-                if (GUILayout.Button("Save the sun size, samples and denoiser"))
-                    SaveSoftShadowSettings();
             }
 
             Section("Debug");
