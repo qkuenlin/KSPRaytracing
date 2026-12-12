@@ -736,6 +736,7 @@ namespace KSPRaytracing
         void DrawIndirectRays(RaytracedShadows.IndirectRays rays)
         {
             Section("Rays");
+            rays.MaxDistance = Stepper("Ray length (beyond: the environment)", rays.MaxDistance, 50f, 50f, 10000f, "{0:F0} m");
             rays.Split = Toggle("Split trace and lighting passes", rays.Split);
             if (!rays.Split)
                 return;
@@ -1059,6 +1060,14 @@ namespace KSPRaytracing
                 RaytracedShadows.WorldDebugMode mode = Cycle("Mode", RaytracedShadows.DebugMode);
                 if (mode != RaytracedShadows.DebugMode) RaytracedShadows.DebugMode = mode;
                 RaytracedShadows.DebugGlassSeeThrough = Toggle("Glass panes as the shadow rays see them (through), else as the GI's (solid)", RaytracedShadows.DebugGlassSeeThrough);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"Ray length: {RaytracedShadows.DebugMaxDistance:F0} m");
+                if (GUILayout.Button("/2", GUILayout.Width(30))) RaytracedShadows.DebugMaxDistance = Mathf.Max(50f, RaytracedShadows.DebugMaxDistance * 0.5f);
+                if (GUILayout.Button("x2", GUILayout.Width(30))) RaytracedShadows.DebugMaxDistance = Mathf.Min(100000f, RaytracedShadows.DebugMaxDistance * 2f);
+                if (GUILayout.Button("RTGI's")) RaytracedShadows.DebugMaxDistance = RaytracedShadows.GIRays.MaxDistance;
+                if (GUILayout.Button("Reflections'")) RaytracedShadows.DebugMaxDistance = RaytracedShadows.ReflectionsRays.MaxDistance;
+                if (GUILayout.Button("100 km")) RaytracedShadows.DebugMaxDistance = 100000f;
+                GUILayout.EndHorizontal();
                 if (RaytracedShadows.DebugMode <= RaytracedShadows.WorldDebugMode.Smoothness && !RaytracedShadows.SurfaceModesAvailable)
                     GUILayout.Label("Needs native mode with rtgi: showing SunShadow");
                 if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)

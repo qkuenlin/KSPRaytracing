@@ -202,6 +202,10 @@ namespace KSPRaytracing
             public float ScreenTraceThickness = 0.02f;  // a hit: at most this fraction of the depth behind it
             public bool ScreenTraceEmission = true;
             public bool ScreenTraced => Split && ScreenTrace;
+            // The rays' length (meters): beyond it they miss and take the environment (the reflection probe or sky capture,
+            // which has the volumetric clouds the ray tracing world hasn't). Short enough that above the clouds (EVE's
+            // start about 2 km up) the rays can't reach the ground and ocean under them.
+            public float MaxDistance = 500f;
         }
         public static readonly IndirectRays GIRays = new IndirectRays();
         public static readonly IndirectRays ReflectionsRays = new IndirectRays();
@@ -213,7 +217,6 @@ namespace KSPRaytracing
         // Lat-long environment for the reflections' misses: sharp (the sky's full resolution, SkyCapture.Size per face),
         // the rays' GGX lobe and ReLAX blur it on rough surfaces
         const int ReflectionEnvironmentWidth = 2048;
-        const float GIMaxDistance = 10000f;
 
         // Shows this camera's ray traced shadow mask as is (before it goes into the sun's screen-space shadow mask)
         public static bool ShowRawMask = false;
@@ -282,7 +285,8 @@ namespace KSPRaytracing
         const string DebugRayGenName = "DebugRayGen";
         const CameraEvent DebugCameraEvent = CameraEvent.AfterImageEffects;
         const CameraEvent ForwardFadeCameraEvent = CameraEvent.BeforeForwardOpaque;
-        const float DebugMaxDistance = 100000f;
+        // The RT world view's rays (meters): set to the RTGI's or reflections' (IndirectRays.MaxDistance) to see what they reach
+        public static float DebugMaxDistance = 100000f;
 
         static readonly int RTShadowMaskProperty = Shader.PropertyToID("_RTShadowMask");
         static readonly int RTShadowInputProperty = Shader.PropertyToID("_RTShadowInput");
@@ -941,11 +945,11 @@ namespace KSPRaytracing
                     NativePlugin.SetReflectionView(nativeView, reflectionTexture, reflectionEnvironment);
                     nativeReflection = reflectionTexture;
                 }
-                NativePlugin.SetReflectionParams(nativeView, true, debugReflections ? (int)ReflectionsMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
+                NativePlugin.SetReflectionParams(nativeView, true, debugReflections ? (int)ReflectionsMode : 0, light.color * light.intensity, ReflectionsRays.MaxDistance, maxDistance);
             }
 
             if (enabled)
-                NativePlugin.SetGIParams(nativeView, true, GIDebugView ? (int)GIMode : 0, light.color * light.intensity, GIMaxDistance, maxDistance);
+                NativePlugin.SetGIParams(nativeView, true, GIDebugView ? (int)GIMode : 0, light.color * light.intensity, GIRays.MaxDistance, maxDistance);
             NativePlugin.SetGIDenoiser((int)GIDenoiser, GIAccumulatedFrames, GIPrepassBlur);
             NativePlugin.SetRelaxAntilag(GIAntilag, ReflectionsAntilag);
             NativePlugin.SetNrdValidation((int)NrdValidation);
@@ -1100,7 +1104,7 @@ namespace KSPRaytracing
                         cb.DrawRenderer(renderer, glassInputsMaterial, Mathf.Min(i, mesh.subMeshCount - 1), 0);
             }
 
-            NativePlugin.SetGlassParams(nativeView, true, light.color * light.intensity, GIMaxDistance, maxDistance);
+            NativePlugin.SetGlassParams(nativeView, true, light.color * light.intensity, ReflectionsRays.MaxDistance, maxDistance); // mirrors: the reflections' length
             cb.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventGlass, (System.IntPtr)nativeView);
             shadowCommandBuffer.SetGlobalInt(RTGlassAppliedProperty, 1);
 
