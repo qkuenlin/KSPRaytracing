@@ -650,6 +650,7 @@ namespace
         MaterialInstanceEmissive = 64, // emission times the instance's color (InstanceData.emissive)
         MaterialParallaxTerrain = 128, // Parallax's terrain (Surface.hlsli): its textures, the planet in InstanceData.emissive
         MaterialParallaxInfluence = 256, // Parallax's KSC ground: MaterialBlend's first texture mixed by its influence map
+        MaterialTerrainTint = 512,       // albedo times the instance's color (Parallax's scatters' terrain color)
     };
 
     struct TextureRequest

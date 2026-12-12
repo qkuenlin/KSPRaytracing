@@ -188,6 +188,9 @@ Surface GetSurface(uint instance, uint contribution, uint geometryIndex, uint pr
 
             if (g.flags & MaterialVertexColor)
                 albedo.rgb *= vertexColor;
+            // Parallax's scatters: times their terrain color (coloredByTerrain, white otherwise)
+            if (g.flags & MaterialTerrainTint)
+                albedo.rgb *= InstanceEmissive[instance].rgb;
         }
     }
 

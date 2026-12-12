@@ -17,6 +17,7 @@ static const uint MaterialMetallic = 16;                 // Unity's Standard: sp
 static const uint MaterialSmoothnessInSpecularAlpha = 32; // smoothness times the specular texture's alpha
 static const uint MaterialInstanceEmissive = 64;          // emission times the instance's color (InstanceEmissive)
 static const uint MaterialParallaxTerrain = 128;          // Parallax Continued's terrain (Surface.hlsli's ParallaxTerrainAlbedo)
+static const uint MaterialTerrainTint = 512;              // albedo times the instance's color (InstanceEmissive: Parallax's scatters' terrain color)
 static const uint MaterialParallaxInfluence = 256;        // MaterialBlend's first texture mixed by Parallax's influence map (emissive slot, channel in emissiveSt), towards color times the instance's (InstanceEmissive)
 
 // The mip level that covers a footprint (object space meters across) with one texel: uvPerMeter and the material's UV
