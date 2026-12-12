@@ -53,7 +53,7 @@ set(SHADER_HEADERS)
 file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsli")
 # Each entry: the compiled shader's name (its .cso and g_<name>CS), its source, its defines (comma separated, none: -)
 set(SHADERS
-    "TestPattern:TestPattern:-" "ShadowRays:ShadowRays:-" "WorldDebugRays:WorldDebugRays:-" "Skinning:Skinning:-"
+    "ShadowRays:ShadowRays:-" "WorldDebugRays:WorldDebugRays:-" "Skinning:Skinning:-"
     "Guides:Guides:-" "SigmaResolve:SigmaResolve:-" "GIDownsample:GIDownsample:-" "GIUpsample:GIUpsample:-"
     "NrdValidation:NrdValidation:-"
     # The RTGI (DIFFUSE) and the RT reflections (SPECULAR), with their GI debug views (DEBUG)

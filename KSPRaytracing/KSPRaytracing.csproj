@@ -63,7 +63,6 @@
     <Compile Include="RTWorldDebugOverlay.cs" />
     <Compile Include="NativePlugin.cs" />
     <Compile Include="SkyCapture.cs" />
-    <Compile Include="NativeTestPattern.cs" />
     <Compile Include="NativeScene.cs" />
     <Compile Include="NativeScene.Parallax.cs" />
     <Compile Include="SceneRenderers.cs" />

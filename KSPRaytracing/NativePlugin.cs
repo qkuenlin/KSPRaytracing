@@ -41,9 +41,6 @@ namespace KSPRaytracing
         delegate int PopLogFn(StringBuilder buffer, int size);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate void SetTestPatternTargetFn(IntPtr d3d11Texture);
-
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetTimeFn(float time);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -194,7 +191,6 @@ namespace KSPRaytracing
         static GetStatusFn getStatus;
         static ShutdownFn shutdown;
         static PopLogFn popLog;
-        static SetTestPatternTargetFn setTestPatternTarget;
         static SetTimeFn setTime;
         static GetStatsFn getStats;
         static SetDebugLayerFn setDebugLayer;
@@ -263,7 +259,6 @@ namespace KSPRaytracing
         public static IntPtr RenderEventAndDataFunc { get; private set; }
 
         // Keep in sync with RenderEvent in Plugin.cpp
-        public const int RenderEventTestPattern = 1;
         public const int RenderEventShadows = 2; // with data: shadow view index
         public const int RenderEventShutdown = 3;
         public const int RenderEventReloadShaders = 4;
@@ -311,7 +306,6 @@ namespace KSPRaytracing
             getStatus = GetExport<GetStatusFn>(module, "KSPRT_GetStatus");
             shutdown = GetExport<ShutdownFn>(module, "KSPRT_Shutdown");
             popLog = GetExport<PopLogFn>(module, "KSPRT_PopLog");
-            setTestPatternTarget = GetExport<SetTestPatternTargetFn>(module, "KSPRT_SetTestPatternTarget");
             setTime = GetExport<SetTimeFn>(module, "KSPRT_SetTime");
             getStats = GetExport<GetStatsFn>(module, "KSPRT_GetStats");
             setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
@@ -371,7 +365,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTestPatternTarget != null && setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null && setSigmaSettings != null &&
+                     setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null && setSigmaSettings != null &&
                      registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null && setGIView != null && setGIParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -437,12 +431,6 @@ namespace KSPRaytracing
                 popLog(buffer, buffer.Capacity);
                 Debug.Log($"[KSPRaytracing] Native: {buffer}");
             }
-        }
-
-        public static void SetTestPatternTarget(RenderTexture texture)
-        {
-            if (!Initialized) return;
-            setTestPatternTarget(texture != null ? texture.GetNativeTexturePtr() : IntPtr.Zero);
         }
 
         // Shadow views: one per camera, -1 when all are taken

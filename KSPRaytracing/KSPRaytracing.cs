@@ -76,7 +76,7 @@ namespace KSPRaytracing
             WarnIfDeferredMissing();
 
             // D3D11: ray tracing on a separate D3D12 device through the native plugin (docs/D3D12Interop.md).
-            // M3: ray traced shadows from the plugin's own scene, and the interop test pattern (debug window).
+            // M3: ray traced shadows from the plugin's own scene.
             if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11)
             {
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
@@ -458,28 +458,12 @@ namespace KSPRaytracing
         // D3D11 + native plugin: KSP uses a single local camera, "Camera 00" (and "Main Camera" in the editors)
         void OnSceneLoadedNative(Scene scene, LoadSceneMode mode)
         {
-            Debug.Log("[KSPRaytracing] Cameras: " + string.Join(", ", Camera.allCameras.Select(c => $"{c.name} (depth {c.depth})")));
-
             // Master switch off (no native device): the cameras are set up when it's switched on again
             if (!NativePlugin.Initialized)
                 return;
 
-            bool added = false;
             foreach (string name in new[] { "Camera 00", "Main Camera" })
-            {
-                Camera camera = Utils.FindCamera(name);
-                if (camera != null)
-                {
-                    AddRaytracedShadows(camera);
-                    if (camera.GetComponent<NativeTestPattern>() == null)
-                        camera.gameObject.AddComponent<NativeTestPattern>();
-                    added = true;
-                }
-            }
-
-            // Other scenes (main menu): Unity's main camera, for the interop test pattern
-            if (!added && Camera.main != null && Camera.main.GetComponent<NativeTestPattern>() == null)
-                Camera.main.gameObject.AddComponent<NativeTestPattern>();
+                AddRaytracedShadows(Utils.FindCamera(name));
         }
 
         void OnSceneLoaded(Scene scene, LoadSceneMode mode)
@@ -1049,8 +1033,6 @@ namespace KSPRaytracing
             }
             if (RaytracedShadows.NativeMode && RaytracedShadows.MaskBehindIVA)
                 RaytracedShadows.ShowIVAMask = Toggle("Show the IVA mask (red: outside skipped, yellow: margin)", RaytracedShadows.ShowIVAMask);
-            if (NativePlugin.Initialized)
-                NativeTestPattern.Show = Toggle("Native test pattern (interop)", NativeTestPattern.Show);
         }
 
         // statRows from start to end (exclusive)

@@ -40,7 +40,6 @@
 #include <vector>
 
 // Compiled by dxc at build time
-#include "TestPattern.h" // g_TestPatternCS
 #include "ShadowRays.h"  // g_ShadowRaysCS
 #include "WorldDebugRays.h" // g_WorldDebugRaysCS
 #include "IndirectRaysDiffuse.h"        // g_IndirectRaysDiffuseCS (IndirectRays.hlsl, DIFFUSE)
@@ -107,8 +106,6 @@ namespace
     std::atomic<bool> g_skinnedRefit { true }; // false: skinned BLASes are fully rebuilt every frame (diagnostics)
 
     // ----------------------------------------------------------------------------------------------------------------
-    // M1 test pattern: D3D12 compute writes a shared texture, D3D11 copies it into a Unity texture
-
     // A texture shared with D3D11 by the bridge, mirroring one of Unity's textures, with its NVRHI handle. Released
     // back to the bridge, which destroys it once the GPU is done with it.
     struct SharedTextureRelease
@@ -125,28 +122,9 @@ namespace
         explicit operator bool() const { return texture != nullptr; }
     };
 
-    struct TestPatternTarget
-    {
-        SharedTexture target;
-        nvrhi::BindingSetHandle bindings;
-    } g_testTarget;
-
-    nvrhi::ShaderHandle g_testShader;
-    nvrhi::BindingLayoutHandle g_testLayout;
-    nvrhi::ComputePipelineHandle g_testPipeline;
-
-    std::atomic<ID3D11Texture2D*> g_pendingTestTarget { nullptr };
-    std::atomic<bool> g_clearTestTarget { false };
     std::atomic<float> g_time { 0.0f };
     std::atomic<uint64_t> g_frameCount { 0 }; // main thread frames (KSPRT_SetTime)
 
-    struct TestPatternConstants
-    {
-        float time;
-        uint32_t width;
-        uint32_t height;
-        uint32_t padding;
-    };
 
     // ----------------------------------------------------------------------------------------------------------------
     // Shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
@@ -1187,7 +1165,6 @@ namespace
 
     enum RenderEvent
     {
-        RenderEvent_TestPattern = 1,
         RenderEvent_Shadows = 2, // IssuePluginEventAndData, data = shadow view index
         RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
         RenderEvent_ReloadShaders = 4, // shaders read again from PluginData/Shaders/*.cso
@@ -1226,11 +1203,6 @@ namespace
             Log("ray tracing stopped (D3D12 device lost)");
         }
         return true;
-    }
-
-    void ReleaseTestTarget()
-    {
-        g_testTarget = TestPatternTarget();
     }
 
     void ReleaseScene()
@@ -1336,7 +1308,6 @@ namespace
             g_device->waitForIdle();
 
         Fsr::Release();
-        ReleaseTestTarget();
         ReleaseShadowViews();
         ReleaseScene();
         g_shadowPipeline = nullptr;
@@ -1384,9 +1355,6 @@ namespace
         g_alphaSampler = nullptr;
         g_shadowLayout = nullptr;
         g_shadowShader = nullptr;
-        g_testPipeline = nullptr;
-        g_testLayout = nullptr;
-        g_testShader = nullptr;
         Denoiser::Destroy(); // before the device and queue go
         g_commandList = nullptr;
         g_device = nullptr;
@@ -1459,22 +1427,6 @@ namespace
     {
         std::string source;
         return LoadShader(name, embedded, embeddedSize, source);
-    }
-
-    bool CreateTestPatternPipeline()
-    {
-        g_testShader = LoadShader("TestPattern", g_TestPatternCS, sizeof(g_TestPatternCS));
-
-        g_testLayout = g_device->createBindingLayout(nvrhi::BindingLayoutDesc()
-            .setVisibility(nvrhi::ShaderType::Compute)
-            .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
-            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(TestPatternConstants))));
-
-        g_testPipeline = g_device->createComputePipeline(nvrhi::ComputePipelineDesc()
-            .setComputeShader(g_testShader)
-            .addBindingLayout(g_testLayout));
-
-        return g_testShader && g_testLayout && g_testPipeline;
     }
 
     bool CreateShadowPipeline()
@@ -1808,73 +1760,6 @@ namespace
         texture.height = height;
         result = std::move(texture);
         return true;
-    }
-
-    bool AdoptTestTarget(ID3D11Texture2D* unityTexture)
-    {
-        ReleaseTestTarget();
-
-        SharedTexture target;
-        if (!CreateSharedTexture(unityTexture, true, "TestPattern", target))
-            return false;
-
-        nvrhi::BindingSetHandle bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, target.texture))
-            .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(TestPatternConstants))),
-            g_testLayout);
-        if (!bindings)
-        {
-            Log("test pattern: NVRHI binding set creation failed");
-            return false;
-        }
-
-        g_testTarget.target = std::move(target);
-        g_testTarget.bindings = bindings;
-
-        Log("test pattern: shared " + std::to_string(g_testTarget.target.width) + "x" + std::to_string(g_testTarget.target.height) + " texture created");
-        return true;
-    }
-
-    // Render thread: D3D12 writes the test pattern, D3D11 waits for it and copies it into Unity's texture
-    void RenderTestPattern()
-    {
-        if (CheckDeviceLost())
-            return;
-
-        if (g_clearTestTarget.exchange(false))
-        {
-            g_device->waitForIdle();
-            ReleaseTestTarget();
-        }
-
-        if (ID3D11Texture2D* pending = g_pendingTestTarget.exchange(nullptr))
-        {
-            AdoptTestTarget(pending);
-            pending->Release(); // reference taken in KSPRT_SetTestPatternTarget
-        }
-
-        const SharedTexture& target = g_testTarget.target;
-        if (!target)
-            return;
-
-        TestPatternConstants constants = { g_time.load(), target.width, target.height, 0 };
-
-        g_commandList->open();
-        g_commandList->setEnableAutomaticBarriers(false); // shared texture, see CreateSharedTexture
-        g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_testPipeline).addBindingSet(g_testTarget.bindings));
-        g_commandList->setPushConstants(&constants, sizeof(constants));
-        g_commandList->dispatch((target.width + 7) / 8, (target.height + 7) / 8);
-        g_commandList->setEnableAutomaticBarriers(true);
-        g_commandList->close();
-        g_device->executeCommandList(g_commandList);
-
-        KSPD3D12_D3D12ToD3D11();
-        KSPD3D12_CopyFromShared(target.shared.get());
-
-        if (CheckDeviceLost())
-            return;
-
-        g_device->runGarbageCollection();
     }
 
     // Render thread: picks up new textures and the parameters for a shadow view, returns false when it has no textures
@@ -5305,7 +5190,6 @@ namespace
             bool bindless;
         };
         Entry entries[] = {
-            { "TestPattern", g_TestPatternCS, sizeof(g_TestPatternCS), std::addressof(g_testShader), std::addressof(g_testPipeline), g_testLayout, false },
             { "ShadowRays", g_ShadowRaysCS, sizeof(g_ShadowRaysCS), std::addressof(g_shadowShader), std::addressof(g_shadowPipeline), g_shadowLayout, true },
             { "WorldDebugRays", g_WorldDebugRaysCS, sizeof(g_WorldDebugRaysCS), std::addressof(g_debugShader), std::addressof(g_debugPipeline), g_debugLayout, true },
             { "IndirectRaysDiffuse", g_IndirectRaysDiffuseCS, sizeof(g_IndirectRaysDiffuseCS), std::addressof(g_giShader[GIDiffuse]), std::addressof(g_giPipeline[GIDiffuse]), g_giLayout, true },
@@ -5363,7 +5247,6 @@ namespace
             ReleaseAll(); // the bridge logs the device release
             g_status = "shut down";
             break;
-        case RenderEvent_TestPattern: RenderTestPattern(); break;
         case RenderEvent_ReloadShaders: ReloadShaders(); break;
         case RenderEvent_Fsr: Fsr::Render(); break;
         default: break;
@@ -5426,9 +5309,6 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
 
     g_commandList = g_device->createCommandList();
 
-    if (!CreateTestPatternPipeline())
-        return Fail("test pattern pipeline creation failed");
-
     if (!CreateShadowPipeline())
         return Fail("shadow pipeline creation failed");
 
@@ -5462,20 +5342,6 @@ KSPRT_EXPORT int KSPRT_PopLog(char* buffer, int size)
         g_log.pop_front();
     }
     return length;
-}
-
-// Unity texture (GetNativeTexturePtr of an ARGB32 RenderTexture, ID3D11Texture2D) receiving the test pattern.
-// Adopted on the render thread at the next test pattern event. nullptr stops the test pattern.
-KSPRT_EXPORT void KSPRT_SetTestPatternTarget(void* d3d11Texture)
-{
-    auto* texture = static_cast<ID3D11Texture2D*>(d3d11Texture);
-    if (texture) texture->AddRef();
-
-    if (ID3D11Texture2D* previous = g_pendingTestTarget.exchange(texture))
-        previous->Release();
-
-    if (!texture)
-        g_clearTestTarget.store(true);
 }
 
 // Shadow view (one per camera, 0..7): Unity's ray origin texture (ARGBFloat RenderTexture, w = linear view depth),
