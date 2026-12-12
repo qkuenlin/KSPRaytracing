@@ -13,11 +13,11 @@ on the same GPU, created by a native plugin that shares textures and a fence wit
 
 Stock KSP 1.12 with Deferred on the left, with KSPRaytracing on the right.
 
-![Before / after comparison: KSC, cockpit, Mun, Minmus, EVA in orbit and Duna](docs/before-after.jpg)
+![Before / after comparison: KSC, cockpit, Mun, Minmus, EVA in orbit and Duna](docs/before-after-modded.jpg)
 
 In a modded install (Scatterer, EVE Redux, Parallax Continued and more), before and after:
 
-![Before / after comparison in a modded install: launch pad, Eve, surface base and stations in orbit](docs/before-after-modded.jpg)
+![Before / after comparison in a modded install: launch pad, Eve, surface base and stations in orbit](docs/before-after.jpg)
 
 ## Installation
 
