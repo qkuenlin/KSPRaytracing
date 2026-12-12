@@ -9,6 +9,12 @@ KSP keeps running on D3D11, its default API, which every mod supports. The ray t
 on the same GPU, created by a native plugin that shares textures and a fence with Unity's D3D11 device (see
 [How it works](#how-it-works)).
 
+## Before / after
+
+Stock KSP 1.12 with Deferred on the left, with KSPRaytracing on the right.
+
+![Before / after comparison: KSC, cockpit, Mun, Minmus, EVA in orbit and Duna](docs/before-after.jpg)
+
 ## Installation
 
 Download the release zip and merge its `GameData` folder into your KSP install's `GameData`. Install
