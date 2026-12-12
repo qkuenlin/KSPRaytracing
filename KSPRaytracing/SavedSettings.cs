@@ -48,6 +48,7 @@ namespace KSPRaytracing
 
         static void AddRays(string prefix, RaytracedShadows.IndirectRays rays)
         {
+            Add(prefix + "MaxDistance", () => rays.MaxDistance, v => rays.MaxDistance = v);
             Add(prefix + "Split", () => rays.Split, v => rays.Split = v);
             Add(prefix + "ScreenTrace", () => rays.ScreenTrace, v => rays.ScreenTrace = v);
             Add(prefix + "ScreenTraceSteps", () => rays.ScreenTraceSteps, v => rays.ScreenTraceSteps = v);
