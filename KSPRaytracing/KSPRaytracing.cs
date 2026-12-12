@@ -40,9 +40,48 @@ namespace KSPRaytracing
         GUIStyle statValueStyle, statNoteStyle, statSectionValueStyle;
         GUIStyle crosshairStyle;
 
+        // The stock toolbar's button (KSP's AppLauncher, with the other mods'): opens and closes the window, as the keys do
+        KSP.UI.Screens.ApplicationLauncherButton toolbarButton;
+        const string ToolbarIconPath = "KSPRaytracing/Icons/toolbar";
+
+        void AddToolbarButton()
+        {
+            if (toolbarButton != null || KSP.UI.Screens.ApplicationLauncher.Instance == null) return;
+            Texture2D icon = GameDatabase.Instance.GetTexture(ToolbarIconPath, false);
+            if (icon == null)
+            {
+                Debug.LogWarning($"[KSPRaytracing] Toolbar icon {ToolbarIconPath} not found");
+                icon = Texture2D.whiteTexture;
+            }
+            toolbarButton = KSP.UI.Screens.ApplicationLauncher.Instance.AddModApplication(
+                () => SetShowWindow(true, false), () => SetShowWindow(false, false), null, null, null, null,
+                KSP.UI.Screens.ApplicationLauncher.AppScenes.SPACECENTER | KSP.UI.Screens.ApplicationLauncher.AppScenes.FLIGHT |
+                KSP.UI.Screens.ApplicationLauncher.AppScenes.MAPVIEW | KSP.UI.Screens.ApplicationLauncher.AppScenes.VAB |
+                KSP.UI.Screens.ApplicationLauncher.AppScenes.SPH | KSP.UI.Screens.ApplicationLauncher.AppScenes.TRACKSTATION,
+                icon);
+            if (showWindow) toolbarButton.SetTrue(false);
+        }
+
+        void RemoveToolbarButton()
+        {
+            if (toolbarButton != null && KSP.UI.Screens.ApplicationLauncher.Instance != null)
+                KSP.UI.Screens.ApplicationLauncher.Instance.RemoveModApplication(toolbarButton);
+            toolbarButton = null;
+        }
+
+        // The window shown or hidden; the toolbar button follows (unless it's the one that changed it)
+        void SetShowWindow(bool show, bool updateButton = true)
+        {
+            showWindow = show;
+            if (!updateButton || toolbarButton == null) return;
+            if (show) toolbarButton.SetTrue(false);
+            else toolbarButton.SetFalse(false);
+        }
+
         void Start()
         {
             DontDestroyOnLoad(this);
+            GameEvents.onGUIApplicationLauncherReady.Add(AddToolbarButton);
 
             settings = Settings.Load();
             windowId = UnityEngine.Random.Range(int.MinValue, int.MaxValue);
@@ -138,6 +177,8 @@ namespace KSPRaytracing
 
         void OnDestroy()
         {
+            GameEvents.onGUIApplicationLauncherReady.Remove(AddToolbarButton);
+            RemoveToolbarButton();
             SceneManager.sceneLoaded -= OnSceneLoaded;
             SceneManager.sceneLoaded -= OnSceneLoadedNative;
             GameEvents.OnCameraChange.Remove(OnCameraChange);
@@ -504,7 +545,7 @@ namespace KSPRaytracing
             bool guiKeyPressed = settings != null && Input.GetKey(settings.guiModifierKey1) && Input.GetKey(settings.guiModifierKey2) && Input.GetKey(settings.guiKey);
 
             if (guiKeyPressed && !guiKeyWasPressed)
-                showWindow = !showWindow;
+                SetShowWindow(!showWindow);
 
             guiKeyWasPressed = guiKeyPressed;
 
@@ -596,7 +637,7 @@ namespace KSPRaytracing
             if (reloads && RaytracingCamera.NativeMode && GUILayout.Button("Reload native shaders"))
                 NativePlugin.ReloadShaders();
             if (GUILayout.Button("Close"))
-                showWindow = false;
+                SetShowWindow(false);
             GUILayout.EndHorizontal();
         }
 

@@ -71,6 +71,7 @@
   <!-- Copy the plugin (and the default config if missing) into the KSP install -->
   <Target Name="CopyToKSP" AfterTargets="Build" Condition="'$(KSPDir)' != ''">
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModDir)\Plugins" />
+    <Copy SourceFiles="..\GameData\KSPRaytracing\Icons\toolbar.png" DestinationFolder="$(ModDir)\Icons" />
     <Copy SourceFiles="..\GameData\KSPRaytracing\KSPRaytracing.cfg" DestinationFolder="$(ModDir)" Condition="!Exists('$(ModDir)\KSPRaytracing.cfg')" />
   </Target>
 </Project>
