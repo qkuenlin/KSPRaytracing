@@ -15,6 +15,10 @@ Stock KSP 1.12 with Deferred on the left, with KSPRaytracing on the right.
 
 ![Before / after comparison: KSC, cockpit, Mun, Minmus, EVA in orbit and Duna](docs/before-after.jpg)
 
+In a modded install (Scatterer, EVE Redux, Parallax Continued and more), before and after:
+
+![Before / after comparison in a modded install: launch pad, Eve, surface base and stations in orbit](docs/before-after-modded.jpg)
+
 ## Installation
 
 Download the release zip and merge its `GameData` folder into your KSP install's `GameData`. Install
