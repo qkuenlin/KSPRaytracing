@@ -1,6 +1,7 @@
 // Our deferred lighting pass (DeferredLighting.cs installs it over Deferred/Internal-DeferredShading while "GGX lights"
-// or "EON diffuse" is on; EON alone: Unity's BRDF for the specular, as Deferred's pass, _RTGGXLights 0): Deferred's pass (Unity's built-in one, MIT license, with Deferred's LDR depth mask handling), its BRDF replaced
-// by the one the ray traced passes shade with (native/shaders/Lights.hlsli HitBrdf): Lambert diffuse plus GGX with
+// or "EON diffuse" is on; EON alone: Unity's BRDF for the specular, _RTGGXLights 0). Built on Unity's built-in
+// Internal-DeferredShading (Copyright (c) 2016 Unity Technologies, MIT license), its BRDF replaced by the one the ray
+// traced passes shade with (native/shaders/Lights.hlsli HitBrdf): Lambert diffuse plus GGX with
 // Smith's height correlated visibility and Schlick's Fresnel, in the same (gamma) space, without Unity's gamma space
 // approximation (the square root of the specular term) or its lower tier BRDFs. The sun, the point and spot lights and
 // the RT reflections then follow one shading model. The diffuse: Lambert, or EON (EonDiffuse.cginc, _RTEonDiffuse).
@@ -21,7 +22,8 @@ Pass {
     ZWrite Off
     Blend [_SrcBlend] [_DstBlend]
 
-    ColorMask RGB // Do not overwrite emission alpha channel flagging actual surfaces
+    // The emission buffer's alpha marks the drawn surfaces in LDR (the decode pass below), keep it
+    ColorMask RGB
 
 CGPROGRAM
 #pragma target 3.0
@@ -103,7 +105,8 @@ half4 CalculateLight (unity_v2f_deferred i)
     float3 lightDir;
 
     #if defined(DIRECTIONAL)
-        // Disable fading shadows on the main light so that we can inject cloud shadows and eclipses into the lighting all the way to the horizon
+        // The sun's shadows never fade with distance (Unity's shadow distance): the shadow mask also carries the ray
+        // traced shadows and Deferred's cloud shadows and eclipses, to the horizon. A fade center out of reach.
         unity_ShadowFadeCenterAndType = float4(1e10, 1e10, 1e10, -1);
     #endif
 
@@ -125,7 +128,7 @@ half4 CalculateLight (unity_v2f_deferred i)
     }
     else
     {
-        // Deferred's pass (UNITY_BRDF_PBS, the G-buffer's own smoothness) for the specular alone (no diffuse color, no
+        // Unity's BRDF (UNITY_BRDF_PBS, the G-buffer's own smoothness) for the specular alone (no diffuse color, no
         // ambient), plus the EON diffuse (the rays' roughness: the remapped smoothness)
         UnityLight light;
         UNITY_INITIALIZE_OUTPUT(UnityLight, light);
@@ -206,12 +209,11 @@ v2f vert (float4 vertex : POSITION, float2 texcoord : TEXCOORD0)
 
 fixed4 frag (v2f i) : SV_Target
 {
-    float4 encodedLight = tex2D(_LightBuffer, i.texcoord);
-
-    if (encodedLight.a == 0.0)  // Identify depthMasks only since we can't rely on stencil
-        discard;
-
-    return float4(-log2(encodedLight.rgb), 0.0);
+    // LDR: the stencil's background bit can't tell the IVA windows' depth masks (they write it too) from the drawn
+    // surfaces, the emission buffer's alpha does (0 where only a depth mask was drawn): those pixels are left alone
+    half4 light = tex2D(_LightBuffer, i.texcoord);
+    clip(light.a - 0.5 / 255.0);
+    return fixed4(-log2(light.rgb), 0.0);
 }
 ENDCG
 }

@@ -1,8 +1,13 @@
 // KSPRaytracing's deferred reflections pass, installed in place of Deferred's (KSPRaytracing/DeferredLighting.cs) while
-// the ray traced GI is applied to the render. Started as a copy of Deferred's Internal-DeferredReflections (itself a
-// modified Unity built-in shader that adds the diffuse ambient), with the same globals Deferred sets; where the GI is
-// traced (useRTGIOnCurrentCamera) it replaces that ambient, where the reflections are traced
-// (useRTReflectionsOnCurrentCamera) they replace the reflection probe's specular.
+// the ray traced GI or reflections apply to the render. Built on Unity's built-in Internal-DeferredReflections
+// (Copyright (c) 2016 Unity Technologies, MIT license), which only adds the reflection probes' specular. This pass also
+// adds the diffuse ambient, as Deferred's does (Deferred sets the globals below for its own pass; this one reads them so
+// the two match where nothing is traced):
+// - The ambient: the probe seen through a wide lobe, scaled and desaturated by Deferred's settings, never below KSP's
+//   own ambient color. Where the GI is traced (useRTGIOnCurrentCamera) the GI replaces it.
+// - The specular: the probe's, unless Deferred's SSR or its switches replace it on this camera. Where the reflections
+//   are traced (useRTReflectionsOnCurrentCamera) they replace it.
+// - IVA cameras: the probe is rendered in world space, the IVA in its own space, internalSpaceToWorld maps between.
 
 Shader "KSPRaytracing/Internal-DeferredReflections" {
 Properties {
@@ -33,21 +38,17 @@ sampler2D _CameraGBufferTexture0;
 sampler2D _CameraGBufferTexture1;
 sampler2D _CameraGBufferTexture2;
 
-int useReflectionProbeOnCurrentCamera;
-int disableProbeReflectionsOnCurrentCamera;
-int useSSROnCurrentCamera;
-float deferredAmbientBrightness, deferredAmbientTint;
-float4x4 internalSpaceToWorld; // Transform from internal space to world if on IVA camera, identity matrix otherwise
-
-half3 distanceFromAABB(half3 p, half3 aabbMin, half3 aabbMax)
-{
-    return max(max(p - aabbMax, aabbMin - p), half3(0.0, 0.0, 0.0));
-}
-
-float3 legacyAmbientColor;
+// Set by Deferred per camera
+int useReflectionProbeOnCurrentCamera;      // 0: no probe on this camera, the pass adds nothing
+int disableProbeReflectionsOnCurrentCamera; // 1: no probe specular
+int useSSROnCurrentCamera;                  // 1: Deferred's SSR draws the specular instead
+float deferredAmbientBrightness;            // the ambient's scale
+float deferredAmbientTint;                  // how much of the probe's color the ambient keeps (0: grey)
+float3 legacyAmbientColor;                  // KSP's ambient color
+float4x4 internalSpaceToWorld;              // IVA cameras: their space to the world's, identity otherwise
 
 // Ray traced diffuse GI from KSPRaytracing (rgb = irradiance / pi, w = 0 where not traced), replacing the ambient
-// above on the cameras it's traced for (set before this pass, cleared after it)
+// on the cameras it's traced for (set before this pass, cleared after it)
 sampler2D _RTGITexture;
 int useRTGIOnCurrentCamera;
 
@@ -61,13 +62,37 @@ int useRTReflectionsOnCurrentCamera;
 // range weight, blue: the G-buffer's albedo; added over the render
 float _RTReflectionsPassDebug;
 
+// Perceptual roughness of the probe lookup standing in for the irradiance (a wide, blurry mip)
+static const float AmbientLookupRoughness = 0.55;
+// Width of the switch from KSP's ambient to the probe's, in units of their magnitude
+static const float AmbientFloorBlend = 0.01;
+
+half3 distanceFromAABB(half3 p, half3 aabbMin, half3 aabbMax)
+{
+    return max(max(p - aabbMax, aabbMin - p), half3(0.0, 0.0, 0.0));
+}
+
+// The diffuse ambient where nothing is traced, from the probe (probeNormal in the probe's space)
+float3 ProbeAmbient(float3 probeNormal, half4 probeHDR)
+{
+    float3 probe = Unity_GlossyEnvironment(UNITY_PASS_TEXCUBE(unity_SpecCube0), probeHDR, probeNormal, AmbientLookupRoughness);
+    probe *= deferredAmbientBrightness;
+
+    // Towards grey by the tint setting: a fully colored sky overpowers the scene's own colors
+    float grey = length(probe);
+    float3 ambient = grey + deferredAmbientTint * (probe - grey);
+
+    // KSP's ambient color wherever the probe gives less (inside buildings, the night side)
+    float level = length(ambient);
+    float floorLevel = length(legacyAmbientColor);
+    return lerp(legacyAmbientColor, ambient, saturate((level - floorLevel) / AmbientFloorBlend));
+}
+
 half4 frag (unity_v2f_deferred i) : SV_Target
 {
     [branch]
     if (useReflectionProbeOnCurrentCamera == 0)
-    {
-        return 0.0.xxxx;
-    }
+        return 0.0;
 
     // Stripped from UnityDeferredCalculateLightParams, refactor into function ?
     i.ray = i.ray * (_ProjectionParams.z / i.ray.z);
@@ -88,53 +113,32 @@ half4 frag (unity_v2f_deferred i) : SV_Target
     float3 eyeVec = normalize(worldPos - _WorldSpaceCameraPos);
     half oneMinusReflectivity = 1 - SpecularStrength(data.specularColor);
 
-    UnityLight light;
-    light.color = half3(0, 0, 0);
-    light.dir = half3(0, 1, 0);
-
-    UnityIndirect ind;
-    ind.diffuse = 0;
-    ind.specular = 0;
-
-    float blendDistance = unity_SpecCube1_ProbePosition.w; // will be set to blend distance for this probe
-
-    // The reflection probe is only ever rendered in one space, not matching IVA orientation
-    // Rotate normals when in IVA to sample the probe correctly
-    float3 actualWorldNormal = data.normalWorld;
-    data.normalWorld = mul(internalSpaceToWorld, float4(data.normalWorld, 0.0));
+    // The probe lookups in the probe's (the world's) space; the shading below stays in the camera's
+    float3 probeNormal = mul((float3x3)internalSpaceToWorld, data.normalWorld);
 
     // Unused member don't need to be initialized
     UnityGIInput d;
-    d.worldPos = mul(internalSpaceToWorld, worldPos);
-    d.worldViewDir = mul(internalSpaceToWorld, float4(-eyeVec, 0.0));
+    d.worldPos = mul((float3x3)internalSpaceToWorld, worldPos); // rotated only, as Deferred's pass
+    d.worldViewDir = mul((float3x3)internalSpaceToWorld, -eyeVec);
     d.probeHDR[0] = unity_SpecCube0_HDR;
     d.boxMin[0].w = 1; // 1 in .w allow to disable blending in UnityGI_IndirectSpecular call since it doesn't work in Deferred
-        
+
+    float blendDistance = unity_SpecCube1_ProbePosition.w; // will be set to blend distance for this probe
     #ifdef UNITY_SPECCUBE_BOX_PROJECTION
     d.probePosition[0]  = unity_SpecCube0_ProbePosition;
     d.boxMin[0].xyz     = unity_SpecCube0_BoxMin - float4(blendDistance,blendDistance,blendDistance,0);
     d.boxMax[0].xyz     = unity_SpecCube0_BoxMax + float4(blendDistance,blendDistance,blendDistance,0);
     #endif
 
+    UnityIndirect ind;
+    ind.specular = 0;
     [branch]
-    if (useSSROnCurrentCamera == 0.0 && disableProbeReflectionsOnCurrentCamera == 0.0)
+    if (useSSROnCurrentCamera == 0 && disableProbeReflectionsOnCurrentCamera == 0)
     {
-        Unity_GlossyEnvironmentData g = UnityGlossyEnvironmentSetup(data.smoothness, d.worldViewDir, data.normalWorld, data.specularColor);
+        Unity_GlossyEnvironmentData g = UnityGlossyEnvironmentSetup(data.smoothness, d.worldViewDir, probeNormal, data.specularColor);
         ind.specular = UnityGI_IndirectSpecular(d, data.occlusion, g);
     }
-
-    ind.diffuse = deferredAmbientBrightness * Unity_GlossyEnvironment (UNITY_PASS_TEXCUBE(unity_SpecCube0), d.probeHDR[0], data.normalWorld, 0.55);
-    ind.diffuse = lerp(length(ind.diffuse).xxx, ind.diffuse, deferredAmbientTint); // Limit the tint because it overpowers other colors without white balance
-
-    data.normalWorld = actualWorldNormal;
-
-    float diffuseMagnitude = length(ind.diffuse);
-
-    float legacyAmbientMagnitude = length(legacyAmbientColor);
-
-    ind.diffuse = lerp(legacyAmbientColor, ind.diffuse, saturate((diffuseMagnitude - legacyAmbientMagnitude) * 100.0));
-
-    ind.diffuse *= data.occlusion; // Take the occlusion into account for the one IVA where it's used and for AO
+    ind.diffuse = ProbeAmbient(probeNormal, d.probeHDR[0]) * data.occlusion;
 
     [branch]
     if (useRTGIOnCurrentCamera != 0)
@@ -159,6 +163,10 @@ half4 frag (unity_v2f_deferred i) : SV_Target
         return half4(useRTGIOnCurrentCamera != 0 && rtgiDebug.w > 0.0 ? 1.0 : 0.0, RTRangeWeight(viewPos.z), Luminance(data.diffuseColor), 1.0);
     }
 
+    UnityLight light;
+    light.color = half3(0, 0, 0);
+    light.dir = half3(0, 1, 0);
+
     half3 rgb = UNITY_BRDF_PBS (data.diffuseColor, data.specularColor, oneMinusReflectivity, data.smoothness, data.normalWorld, -eyeVec, light, ind).rgb;
 
     // Calculate falloff value, so reflections on the edges of the probe would gradually blend to previous reflection.
@@ -178,11 +186,10 @@ Pass
 {
     ZWrite Off
     ZTest Always
-    Blend [_SrcBlend] [_DstBlend]
-
     Cull Off
-
-    ColorMask RGB // Do not overwrite emission alpha channel flagging actual surfaces from depthMasks in LDR
+    Blend [_SrcBlend] [_DstBlend]
+    // The emission buffer's alpha marks the drawn surfaces in LDR (DeferredShading.shader's decode pass), keep it
+    ColorMask RGB
 
     CGPROGRAM
         #pragma target 3.0

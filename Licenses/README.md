@@ -1,11 +1,19 @@
 # Third-party licenses
 
-KSPRaytracing is licensed under the GPL-3.0 (`LICENSE`). It uses or ships:
+KSPRaytracing is licensed under the MIT license (`LICENSE`). It uses or ships these components, each under its own
+license:
 
 | Component | Used for | License |
 |---|---|---|
 | [NVRHI](https://github.com/NVIDIA-RTX/NVRHI) | D3D12 command lists, resources, acceleration structures (in `KSPRaytracingNative.dll`) | MIT, `NVRHI-LICENSE.txt` |
 | [NRI](https://github.com/NVIDIA-RTX/NRI) | NRD's rendering interface (in `KSPRaytracingNative.dll`) | MIT, `NRI-LICENSE.txt` |
-| [NRD](https://github.com/NVIDIA-RTX/NRD) | SIGMA, ReBLUR and ReLAX denoisers (in `KSPRaytracingNative.dll`) | NVIDIA RTX SDKs license, `NRD-LICENSE.txt` |
+| [NRD](https://github.com/NVIDIA-RTX/NRD) | SIGMA, ReBLUR and ReLAX denoisers (in `KSPRaytracingNative.dll`, object code) | NVIDIA RTX SDKs license, `NRD-LICENSE.txt` |
 | [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | FSR: its API headers, and the signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` shipped in `PluginData` | MIT (the headers and the signed DLLs are in the license's MIT list), `FidelityFX-LICENSE.md` |
-| [Deferred](https://github.com/LGhassen/Deferred) | Small rendering helpers adapted from it (`Utils.cs`) | GPL-3.0 |
+| Unity built-in shaders | The deferred lighting and reflections passes start from Unity's `Internal-DeferredShading` and `Internal-DeferredReflections` (in the `raytracingshaders` bundle) | MIT, `Unity-BuiltinShaders-LICENSE.txt` |
+
+KSPRaytracing uses NVIDIA® Real-time Denoisers (NRD), © NVIDIA Corporation. It is not sponsored or endorsed by NVIDIA,
+AMD or Unity Technologies.
+
+KSPRaytracing works with the [Deferred](https://github.com/LGhassen/Deferred) mod at runtime (it reads the globals and
+stencil values Deferred sets, and installs its own lighting passes in place of Deferred's); it contains none of
+Deferred's code.

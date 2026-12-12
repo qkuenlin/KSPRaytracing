@@ -5,8 +5,8 @@
 // - Unity's baked lightmaps (non-directional) as KSP's, scaled by _RTSceneryLightmapKept (RaytracingCamera: the GI
 //   lights them instead, the baked light isn't counted twice; 1 where the GI isn't applied), whole where it's brighter
 //   than _RTSceneryLightmapSources (the windows and the lamps baked in: light sources the RT world lacks).
-// - Specular as Deferred's replacements (LegacyToStandard): _SpecColor and _Shininess when the material has them, else
-//   Deferred's diffuse defaults.
+// - Specular from the legacy Blinn-Phong properties (LegacySpecular below): _SpecColor and _Shininess when the material
+//   has them, else a rough dielectric.
 // - Emission: _Illum (its own emissive texture: the window panes, the lamps) * _EmissiveColor * _Emission, day and night,
 //   as KSP's; _Emissive * _EmissiveColor for Deferred's scenery shaders.
 // - Also stands in for Deferred's KSP/Scenery/* replacements on the lightmapped renderers (the VAB's props): Deferred's
@@ -57,13 +57,21 @@ Shader "KSPRaytracing/SceneryLightmapper"
             float2 uv_Emissive;
         };
 
-        // Deferred's LegacyToStandard.cginc
+        // Legacy Blinn-Phong to the specular workflow. Unity's legacy shaders raise n.h to _Shininess * 128; that exponent
+        // maps to a GGX roughness by Walter et al. ("Microfacet models for refraction", 2007): alpha = sqrt(2 / (n + 2)).
+        // The specular map (the albedo's alpha) scales the smoothness. The legacy specular color is an unnormalized
+        // lobe's peak; over the hemisphere a normalized one integrates to pi times less.
         void LegacySpecular(float legacyShininess, float specularMap, float3 legacySpecularColor, out float smoothness, out float3 specular)
         {
-            legacySpecularColor = saturate(legacySpecularColor);
-            smoothness = pow(legacyShininess, 0.215) * specularMap * sqrt(length(legacySpecularColor));
-            specular = legacySpecularColor * (1.0 / UNITY_PI);
+            float exponent = max(legacyShininess, 0.0) * 128.0;
+            float alpha = sqrt(2.0 / (exponent + 2.0));
+            smoothness = saturate(1.0 - sqrt(alpha)) * specularMap;
+            specular = saturate(legacySpecularColor) / UNITY_PI;
         }
+
+        // No legacy specular: a rough dielectric (F0 0.04, as Unity's Standard shader's non-metals)
+        static const float DefaultSmoothness = 0.3;
+        static const float DefaultSpecular = 0.04;
 
         void surf(Input i, inout SurfaceOutputStandardSpecular o)
         {
@@ -78,8 +86,8 @@ Shader "KSPRaytracing/SceneryLightmapper"
             }
             else
             {
-                LegacySpecular(0.5, color.a, 0.5.xxx, o.Smoothness, o.Specular);
-                if (color.a >= 0.99) o.Smoothness = 0.45;
+                o.Smoothness = DefaultSmoothness * color.a;
+                o.Specular = DefaultSpecular;
             }
 
             o.Emission = (tex2D(_Illum, i.uv_MainTex).rgb * _Emission + tex2D(_Emissive, i.uv_Emissive).rgb) * _EmissiveColor.rgb;

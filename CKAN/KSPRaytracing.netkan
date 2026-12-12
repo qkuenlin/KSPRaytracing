@@ -7,7 +7,7 @@ abstract: Hardware ray traced shadows, global illumination and reflections, and 
 author: qkuenlin
 $kref: '#/ckan/github/qkuenlin/KSPRaytracing'
 ksp_version: 1.12
-license: GPL-3.0
+license: MIT
 resources:
   repository: https://github.com/qkuenlin/KSPRaytracing
 tags:

@@ -286,5 +286,8 @@ is the one to use.
 
 ## License
 
-GPL-3.0, see [LICENSE](LICENSE) (parts adapted from the Deferred mod, GPL-3.0). Third party: NVRHI and NRI (NVIDIA,
-MIT), NRD (NVIDIA RTX SDKs license), the FidelityFX SDK and its signed DLLs (AMD, MIT); see [Licenses](Licenses).
+MIT, see [LICENSE](LICENSE). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs license), the FidelityFX
+SDK and its signed DLLs (AMD, MIT), Unity's built-in deferred shaders (MIT); see [Licenses](Licenses).
+
+KSPRaytracing uses NVIDIA® Real-time Denoisers (NRD), © NVIDIA Corporation. It is not sponsored or endorsed by NVIDIA,
+AMD or Unity Technologies.
