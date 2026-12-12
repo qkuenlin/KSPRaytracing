@@ -648,6 +648,8 @@ namespace
         MaterialVertexColor = 1, MaterialBlend = 2, MaterialFirstObjectXZ = 4,
         MaterialSpecularInAlbedoAlpha = 8, MaterialMetallic = 16, MaterialSmoothnessInSpecularAlpha = 32,
         MaterialInstanceEmissive = 64, // emission times the instance's color (InstanceData.emissive)
+        MaterialParallaxTerrain = 128, // Parallax's terrain (Surface.hlsli): its textures, the planet in InstanceData.emissive
+        MaterialParallaxInfluence = 256, // Parallax's KSC ground: MaterialBlend's first texture mixed by its influence map
     };
 
     struct TextureRequest
