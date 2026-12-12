@@ -93,6 +93,7 @@ namespace KSPRaytracing
             public Material material;
             public bool clutter;       // ground clutter: near the camera only
             public Source pickSource;  // pick tool label
+            public Color terrainColor = Color.white; // coloredByTerrain: the quad's (TerrainColorOf), the instances' InstanceEmissive
         }
 
         enum ScatterKind { LeftOut, Tree, Clutter }
@@ -104,7 +105,7 @@ namespace KSPRaytracing
             public FieldInfo quadSourceVertices, quadSourceTriangles;                             // its mesh as Parallax distributed on
             public FieldInfo dataBuffer, dataRealCount, dataScatter, dataRenderer, dataCleaned, dataPaused; // ScatterData
             public FieldInfo rendererMesh, rendererMaterial, rendererScatter;                     // ScatterRenderer
-            public FieldInfo scatterName, scatterDistribution, distributionAlign;                 // Scatter, distributionParams
+            public FieldInfo scatterName, scatterDistribution, distributionAlign, distributionColored; // Scatter, distributionParams
             public FieldInfo managerInstance, managerRenderers, sharedParent;                     // ScatterManager, SharedScatter
         }
 
@@ -182,6 +183,7 @@ namespace KSPRaytracing
 
             Type distribution = p.scatterDistribution?.FieldType;
             p.distributionAlign = distribution?.GetField("alignToTerrainNormal", AnyInstance); // optional
+            p.distributionColored = distribution?.GetField("coloredByTerrain", AnyInstance);   // optional
 
             bool complete = p.scatterQuadData != null && p.quadQuad != null && p.quadScatters != null && p.quadRuntimePlanetNormal != null &&
                             p.dataBuffer != null && p.dataRealCount != null && p.dataScatter != null && p.dataRenderer != null &&
@@ -262,17 +264,18 @@ namespace KSPRaytracing
                                 if (group.clutter && !IsQuadNear(quad, ParallaxClutterDistance * ClutterReleaseFactor))
                                     continue;
 
-                                if (ReferenceEquals(group.buffer, buffer))
+                                // Keeps its mesh, material set and textures in the caches; its material set built again
+                                // (its textures changed): registered again with the new one
+                                int set = group.material != null && group.sourceMesh != null ?
+                                    GetMaterialSet(new[] { group.material }, group.sourceMesh) : -1;
+                                if (ReferenceEquals(group.buffer, buffer) && (group.materialSet < 0 || set == group.materialSet))
                                 {
-                                    // Keeps its mesh, material set and textures in the caches
                                     group.mesh.lastUsedTime = Time.unscaledTime;
-                                    if (group.material != null && group.sourceMesh != null)
-                                        GetMaterialSet(new[] { group.material }, group.sourceMesh);
                                     scatterSeen.Add(key);
                                     continue;
                                 }
 
-                                NativePlugin.ReleaseMesh(group.id); // redistributed: new buffer
+                                NativePlugin.ReleaseMesh(group.id); // redistributed (new buffer), or new material set
                                 scatterGroups.Remove(key);
                             }
 
@@ -358,13 +361,15 @@ namespace KSPRaytracing
             }
             Vector3 localNormal = ((Matrix4x4)RotationOnly(quadToWorld)).transpose.MultiplyVector(planetNormal).normalized;
 
-            bool align = false;
+            bool align = false, colored = false;
             object distribution = p.scatterDistribution?.GetValue(scatter);
             if (distribution != null && p.distributionAlign != null)
             {
                 object value = p.distributionAlign.GetValue(distribution);
                 align = value is bool b ? b : value is int i ? i != 0 : value is float f && f != 0f;
             }
+            if (distribution != null && p.distributionColored != null)
+                colored = p.distributionColored.GetValue(distribution) is bool c && c;
 
             // Aligned to the terrain: the normal of the triangle each instance stands on, from the mesh Parallax distributed on
             // (its own source buffers: its subdivision can make it finer than the quad's mesh, the instances' triangle
@@ -410,8 +415,29 @@ namespace KSPRaytracing
                 sourceMesh = mesh,
                 material = material,
                 clutter = clutter,
-                pickSource = new Source { label = $"Parallax scatter {name} ({count} instances), mesh {mesh.name}, material {(material != null ? material.shader.name : "none")}" },
+                terrainColor = colored ? TerrainColorOf(quad) : Color.white,
+                pickSource = new Source
+                {
+                    label = $"Parallax scatter {name} ({count} instances), mesh {mesh.name}, material {(material != null ? material.shader.name : "none")}",
+                    labelMaterial = material,
+                    materialSet = entry.alphaData ? materialSet : -1,
+                    entry = entry,
+                },
             };
+        }
+
+        // Parallax's coloredByTerrain: each instance times the average of the vertex colors of the terrain triangle it
+        // stands on (TerrainScatters.compute's OUTPUT_TERRAIN_COLOR, in its matrix's last row; the shader's
+        // mainTex.rgb *= _Color; mainTex.rgb *= i.color). Here per group: the quad's average vertex color.
+        static Color TerrainColorOf(PQ quad)
+        {
+            Mesh mesh = quad != null ? quad.mesh : null;
+            if (mesh == null || !mesh.isReadable) return Color.white;
+            Color[] colors = mesh.colors;
+            if (colors == null || colors.Length == 0) return Color.white;
+            float r = 0f, g = 0f, b = 0f;
+            foreach (Color color in colors) { r += color.r; g += color.g; b += color.b; }
+            return new Color(r / colors.Length, g / colors.Length, b / colors.Length, 0f);
         }
 
         static bool IsQuadNear(PQ quad, float distance)
@@ -469,6 +495,8 @@ namespace KSPRaytracing
                     mask = RaytracingScene.MaskScenery,
                     materialSet = group.materialSet,
                     key = ScatterKey(group.id),
+                    // Parallax's instanced shaders' albedo times it (MaterialTerrainTint); no owner (w 0)
+                    emissive = new Color(group.terrainColor.r, group.terrainColor.g, group.terrainColor.b, 0f),
                 };
                 frameSources.Add(group.pickSource);
             }

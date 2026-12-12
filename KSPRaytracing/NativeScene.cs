@@ -104,7 +104,8 @@ namespace KSPRaytracing
         const int MaterialSmoothnessInSpecularAlpha = 32; // smoothness times the specular texture's alpha
         const int MaterialInstanceEmissive = 64;          // emission times the instance's color (Instance.emissive, EmissiveDriver)
         const int MaterialParallaxTerrain = 128;          // Parallax's terrain (SetParallaxTerrain), the planet in Instance.emissive
-        const int MaterialParallaxInfluence = 256;        // Parallax's KSC ground: the terrain texture mixed by the influence map
+        const int MaterialParallaxInfluence = 256;
+        const int MaterialTerrainTint = 512;              // Parallax's scatters: albedo times the instance's color (its terrain color, white without coloredByTerrain)        // Parallax's KSC ground: the terrain texture mixed by the influence map
 
         // The KSC ground's grass, per meter on the ground pieces' XZ plane: their UV0 densities differ (the VAB's is 5.5x
         // the others') while the grass tiling is 1 everywhere, so the game can't be mapping it with UV0. 0.029 is the UV0
@@ -141,6 +142,9 @@ namespace KSPRaytracing
             public float lastUsedTime;
             public readonly List<TextureEntry> textures = new List<TextureEntry>(); // kept alive while the set is used
             public bool needsUv1; // a material samples a texture with UV1 (the KSC ground's blend mask)
+            public int textureSignature; // its materials' textures when built (TextureSignature)
+            public MaterialEntry[] entries; // as registered (pick tool)
+            public float checkedTime;    // when that was last compared
         }
 
         // RTGI: what changes a renderer's emitted color at runtime. Its emissive submeshes under that driver are flagged
@@ -361,6 +365,7 @@ namespace KSPRaytracing
             public EmissiveSetup emissive; // RTGI: what drives its emitted color (with a material set)
             public int ownerId = -1;       // OwnerIdOf, -1: not looked up yet
             public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
+            public Material labelMaterial; // pick tool: a scatter group's material
             public bool staticBatch; // a static batch's combined mesh (renderer: one of its members), vertices in world space
             public bool parallaxTerrain; // Parallax terrain (MaterialParallaxTerrain): its instance carries the planet (InstancePlanetOf)
             public bool parallaxGround;  // Parallax's KSC ground (MaterialParallaxInfluence): its instance carries its terrain color (InstanceTerrainColorOf)
@@ -511,6 +516,8 @@ namespace KSPRaytracing
         public static void OnSceneLoaded()
         {
             internalOffsets.Clear();
+            structureTerrainColors.Clear();
+            rendererTerrainColors.Clear();
             if (meshes.Count > 0 || skinnedMeshes.Count > 0)
                 Debug.Log($"[KSPRaytracing] Native scene: scene loaded, {meshes.Count} meshes and {skinnedMeshes.Count} skinned meshes released");
             ReleaseScene();
@@ -649,7 +656,9 @@ namespace KSPRaytracing
                 return "instance list no longer known, pick again";
 
             Source source = historySources[slot][index];
-            if (source.label != null) return source.label;
+            if (source.label != null)
+                return source.label + (source.labelMaterial != null ? "\nmaterial properties: " + DescribeMaterialProperties(source.labelMaterial) : "") +
+                       DescribeRtMaterial(source);
             Renderer renderer = source.renderer;
             if (renderer == null) return "renderer destroyed since";
 
@@ -695,11 +704,71 @@ namespace KSPRaytracing
                 else emission += ", no property block";
             }
 
+            string rt = DescribeRtMaterial(source);
+
             return $"{string.Join("/", path)}\n" +
                    $"layer {renderer.gameObject.layer}, {origin}, {(source.skinned != null ? "skinned, " : "")}shadows {renderer.shadowCastingMode}, " +
                    $"mask 0x{source.mask:X}, mesh id {source.entry?.id}\n" +
                    $"mesh {(mesh != null ? $"{mesh.name} ({mesh.vertexCount} vertices{(mesh.isReadable ? "" : ", not readable")})" : "none")}, size {renderer.bounds.size}\n" +
-                   $"materials: {string.Join(", ", materials)}" + emission + submesh;
+                   $"materials: {string.Join(", ", materials)}" + emission + submesh + rt;
+        }
+
+        static string DescribeMaterialProperties(Material material)
+        {
+            var properties = new List<string>();
+            Shader shader = material.shader;
+            for (int i = 0; shader != null && i < shader.GetPropertyCount(); i++)
+            {
+                string name = shader.GetPropertyName(i);
+                switch (shader.GetPropertyType(i))
+                {
+                    case UnityEngine.Rendering.ShaderPropertyType.Color: properties.Add($"{name}={material.GetColor(name)}"); break;
+                    case UnityEngine.Rendering.ShaderPropertyType.Vector: properties.Add($"{name}={material.GetVector(name)}"); break;
+                    case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                        Texture texture = material.GetTexture(name);
+                        properties.Add($"{name}={(texture != null ? texture.name : "none")}"); break;
+                    default: properties.Add($"{name}={material.GetFloat(name)}"); break;
+                }
+            }
+            return $"keywords [{string.Join(" ", material.shaderKeywords)}], " + string.Join(", ", properties);
+        }
+
+        // Pick tool: what the ray tracing world has for the source: its material set's entries and their textures
+        static string DescribeRtMaterial(Source source)
+        {
+            string text = $"\nRT: material set {source.materialSet}, mesh {(source.entry == null ? "none" : source.entry.alphaData ? "with vertex data" : "without vertex data")}" +
+                          (source.parallaxGround ? $", Parallax ground, instance color {InstanceTerrainColorOf(source.renderer)}" : "") +
+                          (source.parallaxTerrain ? ", Parallax terrain" : "");
+            MaterialSetEntry set = null;
+            foreach (MaterialSetEntry candidate in materialSets.Values)
+                if (candidate.id == source.materialSet) { set = candidate; break; }
+            if (source.materialSet >= 0 && set == null) return text + " (not in the cache)";
+            if (set == null || set.entries == null) return text;
+
+            for (int i = 0; i < set.entries.Length; i++)
+            {
+                MaterialEntry e = set.entries[i];
+                text += $"\n  entry {i}: flags {e.flags}, color {e.color}, albedo {DescribeRtTexture(e.albedoTextureId)}, alpha {DescribeRtTexture(e.textureId)} cutoff {e.cutoff}";
+                if (e.albedo2TextureId >= 0 || e.maskTextureId >= 0)
+                    text += $", albedo2 {DescribeRtTexture(e.albedo2TextureId)} color2 {e.color2}, mask {DescribeRtTexture(e.maskTextureId)}";
+                if (e.specularTextureId >= 0 || e.emissiveTextureId >= 0)
+                    text += $", specular {DescribeRtTexture(e.specularTextureId)}, emissive {DescribeRtTexture(e.emissiveTextureId)}";
+            }
+            return text;
+        }
+
+        static string DescribeRtTexture(int id)
+        {
+            if (id < 0) return "none";
+            foreach (TextureEntry entry in textures.Values)
+            {
+                if (entry.id != id) continue;
+                Texture texture = entry.texture;
+                if (texture == null) return $"{id} (destroyed)";
+                string format = texture is Texture2D t2 ? t2.format.ToString() : texture.GetType().Name;
+                return $"{id} ({texture.name}, {format} {texture.width}x{texture.height}, {texture.mipmapCount} mips, ptr 0x{texture.GetNativeTexturePtr().ToInt64():X})";
+            }
+            return $"{id} (released)";
         }
 
         // Pick tool: the triangle hit, its UVs and texel (to tell glass apart from what shares its submesh and material)
@@ -1210,17 +1279,81 @@ namespace KSPRaytracing
         }
 
         // The terrain color Parallax gives a KSC ground renderer (StructureGroundTerrain: the PQS's vertex color at its
-        // structure, from the PQS mods' OnVertexBuild), in the renderer's property block as _TerrainColor, filled in when
-        // Parallax gets to it (white until then, as its shader's default)
+        // structure), in the renderer's property block as _TerrainColor. Parallax fills it in only for the current main
+        // body, when it gets to it, and leaves white otherwise (the white grass seen in flight): then ours, the same way
+        // (StructureTerrainColorOf).
         static readonly int TerrainColorProperty = Shader.PropertyToID("_TerrainColor");
 
         static Color InstanceTerrainColorOf(Renderer renderer)
         {
-            if (!renderer.HasPropertyBlock()) return Color.white;
-            if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
-            renderer.GetPropertyBlock(propertyBlock);
-            Color color = propertyBlock.GetColor(TerrainColorProperty);
-            return color == new Color(0f, 0f, 0f, 0f) ? Color.white : color; // not set: Unity's zero
+            if (renderer.HasPropertyBlock())
+            {
+                if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
+                renderer.GetPropertyBlock(propertyBlock);
+                Color color = propertyBlock.GetColor(TerrainColorProperty);
+                // Unset (Unity's zero) or Parallax's white placeholder: no terrain's vertex color is exactly white
+                if (color != new Color(0f, 0f, 0f, 0f) && (color.r < 1f || color.g < 1f || color.b < 1f))
+                    return color;
+            }
+            return StructureTerrainColorOf(renderer);
+        }
+
+        // Per structure (the renderer's ancestor right under its PQS), as Parallax's GetStructureTerrainColor and
+        // GetTerrainColor: the PQS mods' vertex build at the structure's position, its vertex color. Cleared with the scene.
+        static readonly Dictionary<Transform, Color> structureTerrainColors = new Dictionary<Transform, Color>();
+        // Not public in KSP's assembly (Parallax builds against a publicized one)
+        static readonly System.Reflection.FieldInfo PqsModsField = typeof(PQS).GetField("mods",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.MethodInfo PqsBuildHeightMethod = typeof(PQS).GetMethod("Mod_OnVertexBuildHeight",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+            null, new[] { typeof(PQS.VertexBuildData), typeof(bool) }, null);
+        static readonly Dictionary<Renderer, Color> rendererTerrainColors = new Dictionary<Renderer, Color>();
+
+        static Color StructureTerrainColorOf(Renderer renderer)
+        {
+            if (rendererTerrainColors.TryGetValue(renderer, out Color known))
+                return known;
+            known = ComputeStructureTerrainColor(renderer);
+            rendererTerrainColors[renderer] = known;
+            return known;
+        }
+
+        static Color ComputeStructureTerrainColor(Renderer renderer)
+        {
+            PQS pqs = renderer.GetComponentInParent<PQS>();
+            if (pqs == null) return Color.white;
+            Transform structure = renderer.transform;
+            while (structure.parent != null && structure.parent != pqs.transform)
+                structure = structure.parent;
+            if (structureTerrainColors.TryGetValue(structure, out Color color))
+                return color;
+
+            color = Color.white;
+            var mods = PqsModsField?.GetValue(pqs) as PQSMod[];
+            if (mods != null && PqsBuildHeightMethod != null)
+            {
+                try
+                {
+                    var data = new PQS.VertexBuildData
+                    {
+                        directionFromCenter = ((Vector3d)pqs.transform.InverseTransformPoint(structure.position)).normalized,
+                        vertHeight = pqs.radius,
+                    };
+                    PqsBuildHeightMethod.Invoke(pqs, new object[] { data, true });
+                    foreach (PQSMod mod in mods)
+                        mod.OnVertexBuild(data);
+                    color = data.vertColor;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"[KSPRaytracing] Parallax KSC ground: terrain color of {structure.name} failed: {e.Message}");
+                    color = Color.white;
+                }
+            }
+            structureTerrainColors[structure] = color;
+            Debug.Log($"[KSPRaytracing] Parallax KSC ground: {structure.name}'s terrain color {color} (computed: Parallax's property block " +
+                      $"had none for {renderer.name})");
+            return color;
         }
 
         // Alpha testing: a material in the alpha test render queue (or with an alpha test keyword) with a main texture. Not every cutout shader has a
@@ -1271,6 +1404,38 @@ namespace KSPRaytracing
             return DefaultCutoff;
         }
 
+        // How often a material set's textures are compared with its materials' (TextureSignature)
+        const float TextureCheckSeconds = 2f;
+        static int rebuiltSetsLogged;
+        static readonly List<int> texturePropertyIds = new List<int>();
+
+        // The textures of the materials (their instance ids, 0 for none or destroyed), hashed
+        static int TextureSignature(Material[] materials, int count)
+        {
+            int hash = 17;
+            for (int i = 0; i < count && i < materials.Length; i++)
+            {
+                Material material = materials[i];
+                if (material == null) continue;
+                texturePropertyIds.Clear();
+                material.GetTexturePropertyNameIDs(texturePropertyIds);
+                foreach (int property in texturePropertyIds)
+                {
+                    Texture texture = material.GetTexture(property);
+                    hash = hash * 31 + (texture != null ? texture.GetInstanceID() : 0);
+                }
+            }
+            return hash;
+        }
+
+        static string MaterialNames(Material[] materials, int count)
+        {
+            var names = new List<string>();
+            for (int i = 0; i < count && i < materials.Length; i++)
+                names.Add(materials[i] != null ? materials[i].name : "none");
+            return string.Join(", ", names);
+        }
+
         // The renderer's material set (one entry per submesh), registered once per combination of materials; -1 when
         // none of its materials is alpha cut (always one with VertexDataForAll, unless it has no material)
         static int GetMaterialSet(Renderer renderer, Mesh mesh) => GetMaterialSet(renderer.sharedMaterials, mesh.subMeshCount);
@@ -1295,9 +1460,29 @@ namespace KSPRaytracing
             if (currentEmissive.driver != EmissiveDriver.None)
                 keyBuilder.Append((int)currentEmissive.driver).Append(currentEmissive.property);
             string key = keyBuilder.ToString();
-            if (!materialSets.TryGetValue(key, out MaterialSetEntry set))
+            if (materialSets.TryGetValue(key, out MaterialSetEntry set) && Time.unscaledTime - set.checkedTime >= TextureCheckSeconds)
             {
-                set = new MaterialSetEntry { id = nextMeshId++ };
+                // Its materials' textures replaced or destroyed since (Parallax's, through KSPTextureLoader, unloaded and
+                // loaded again, or assigned once loaded): built again, or its textures gone it would be opaque and
+                // untextured (the plugin's no data geometry info: flat white looking KSC ground, square tree leaves)
+                set.checkedTime = Time.unscaledTime;
+                int signature = TextureSignature(materials, subMeshCount);
+                if (signature != set.textureSignature)
+                {
+                    if (rebuiltSetsLogged < 20)
+                    {
+                        rebuiltSetsLogged++;
+                        Debug.Log($"[KSPRaytracing] Native scene: material set {set.id} ({MaterialNames(materials, subMeshCount)}) built again, its textures changed");
+                    }
+                    NativePlugin.ReleaseMesh(set.id);
+                    uv1MaterialSets.Remove(set.id);
+                    materialSets.Remove(key);
+                    set = null;
+                }
+            }
+            if (set == null)
+            {
+                set = new MaterialSetEntry { id = nextMeshId++, checkedTime = Time.unscaledTime, textureSignature = TextureSignature(materials, subMeshCount) };
                 var entries = new MaterialEntry[subMeshCount];
                 for (int i = 0; i < subMeshCount; i++)
                 {
@@ -1306,6 +1491,7 @@ namespace KSPRaytracing
                 }
 
                 NativePlugin.RegisterMaterialSet(set.id, entries);
+                set.entries = entries;
                 materialSets[key] = set;
                 if (set.needsUv1) uv1MaterialSets.Add(set.id);
             }
@@ -1378,6 +1564,10 @@ namespace KSPRaytracing
                 }
             }
 
+            // Parallax's scatters (Custom/ParallaxInstanced*): times their terrain color, carried by the instance
+            if (VertexDataForAll && material.shader != null && material.shader.name.StartsWith("Custom/ParallaxInstanced"))
+                entry.flags |= MaterialTerrainTint;
+
             if (IsGlass(material))
             {
                 TextureEntry mask = GetTexture(material.GetTexture("_Illum"));
@@ -1407,6 +1597,20 @@ namespace KSPRaytracing
                 entry.flags = 0;
                 entry.color = WaterColor;
                 entry.specular = new Color(0.02f, 0.02f, 0.02f, 0.92f);
+                return true;
+            }
+            if (shader.StartsWith("Terrain/PQS/") && material.HasProperty("_texCutoff") &&
+                material.HasProperty("_MainTex") && material.GetTexture("_MainTex") is Texture2D scatterTexture)
+            {
+                // Stock land scatter (Terrain/PQS/Aerial Cutout: trees, rocks): its texture, alpha cut at _texCutoff, not
+                // the terrain's vertex colors (white squares). Its _Color is no albedo tint (0.1 grey, alpha 0.4).
+                TextureEntry texture = GetTexture(scatterTexture);
+                set.textures.Add(texture);
+                entry.flags = 0;
+                entry.albedoTextureId = entry.textureId = texture.id;
+                Vector2 scale = material.GetTextureScale("_MainTex"), offset = material.GetTextureOffset("_MainTex");
+                entry.scaleX = scale.x; entry.scaleY = scale.y; entry.offsetX = offset.x; entry.offsetY = offset.y;
+                entry.cutoff = GetCutoff(material);
                 return true;
             }
             if (shader.StartsWith("Terrain/PQS/"))
