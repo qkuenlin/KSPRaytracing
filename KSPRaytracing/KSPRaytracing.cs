@@ -1009,15 +1009,6 @@ namespace KSPRaytracing
             Section("Debug");
             GUILayout.Label($"Upscales dispatched: {info[2]}, last result {info[3]} (0: OK), frames presented: {FsrUpscaler.PresentedFrames}");
             FsrUpscaler.DebugView = Toggle("FSR's debug view", FsrUpscaler.DebugView);
-            FsrUpscaler.Present = Cycle("Present shows", FsrUpscaler.Present);
-            if (GUILayout.Button("Log one frame's cameras (KSP.log)"))
-                FsrUpscaler.LogNextFrame = true;
-            FsrUpscaler.FlipJitterX = Toggle("Flip the jitter's x (check: steady and sharp is right)", FsrUpscaler.FlipJitterX);
-            FsrUpscaler.FlipJitterY = Toggle("Flip the jitter's y (check: steady and sharp is right)", FsrUpscaler.FlipJitterY);
-            FsrUpscaler.JitterOff = Toggle("No jitter (check: spatial only, blurrier)", FsrUpscaler.JitterOff);
-            FsrUpscaler.FlipInput = Toggle("Flip the input vertically (check: upright is right)", FsrUpscaler.FlipInput);
-            FsrUpscaler.OceanMotion = Toggle("Ocean surface's depth and motion (else Unity's, under it)", FsrUpscaler.OceanMotion);
-            FsrUpscaler.SkyMotion = Toggle("Sky's motion from the camera's rotation (else Unity's)", FsrUpscaler.SkyMotion);
         }
 
         // The RT world tab's bottom

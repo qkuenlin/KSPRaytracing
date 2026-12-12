@@ -3,11 +3,10 @@
 // Pass 1, its motion vectors (_CameraMotionVectorsTexture, UV space, current minus previous) into an RGHalf texture
 // Pass 2, the final image (_MainTex, the screen: its lower left corner, _FsrCorner.xy of it) clamped to 0..1: FSR
 // takes it as display referred, gamma space color. Read upright whether the camera target is stored upside down or not
-// (Unity's negative _MainTex_TexelSize.y; with mods' post-processing), _FsrCorner.z flipping on top (a check)
+// (Unity's negative _MainTex_TexelSize.y; with mods' post-processing)
 // Passes 3 and 4, IVA: the IVA camera's depth and motion vectors where it drew (its depth not at the far plane), the
 // outside's kept elsewhere
-// Pass 5, the IVA camera's depth buffer (_FsrDepthSource, its target's) into an RFloat texture: its _CameraDepthTexture
-// Pass 6, Scatterer's ocean surface depth (oceanGbufferDepth, after the transparent pass, while it's there) into an
+// Pass 5, Scatterer's ocean surface depth (oceanGbufferDepth, after the transparent pass, while it's there) into an
 // RFloat texture, far when the ocean isn't drawn this frame (_FsrOceanOn); passes 0 and 1 take the ocean's surface
 // where it's in front, and the sky's motion from the camera's rotation
 Shader "KSPRaytracing/FsrInputs"
@@ -22,17 +21,16 @@ Shader "KSPRaytracing/FsrInputs"
 
     sampler2D _MainTex;
     float4 _MainTex_TexelSize;
-    float4 _FsrCorner; // xy: the corner's size in UV, z: 1 flips
+    float4 _FsrCorner; // xy: the corner's size in UV
     UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
     sampler2D _CameraMotionVectorsTexture;
 
-    // Scatterer's ocean surface (its oceanGbufferDepth, copied by pass 6 after the transparent pass; far where there's no
+    // Scatterer's ocean surface (its oceanGbufferDepth, copied by pass 5 after the transparent pass; far where there's no
     // ocean, or none drawn this frame), and the main camera's matrices (GPU projections, not flipped, non-jittered):
     // world position and previous frame's, and the same without the translation, for the sky
     sampler2D _FsrOceanDepth;
     sampler2D oceanGbufferDepth;
     float _FsrOceanOn;
-    float _FsrSkyMotionOn;
     float4x4 _FsrMainInverseViewProj;
     float4x4 _FsrMainPreviousViewProj;
     float4x4 _FsrSkyInverseViewProj;
@@ -84,7 +82,7 @@ Shader "KSPRaytracing/FsrInputs"
             float4 previous = mul(_FsrMainPreviousViewProj, float4(position.xyz / position.w, 1.0));
             return i.uv - (previous.xy / previous.w * 0.5 + 0.5);
         }
-        if (IsFar(depth) && _FsrSkyMotionOn > 0.5)
+        if (IsFar(depth))
         {
             // A direction (w = 0): any depth along the pixel's ray
             float4 position = mul(_FsrSkyInverseViewProj, float4(ndc, 0.5, 1.0));
@@ -107,8 +105,7 @@ Shader "KSPRaytracing/FsrInputs"
     float4 fragColor(v2f_img i) : SV_Target
     {
         float2 uv = i.uv * _FsrCorner.xy;
-        bool flipped = (_MainTex_TexelSize.y < 0) != (_FsrCorner.z > 0.5);
-        if (flipped) uv.y = 1 - uv.y;
+        if (_MainTex_TexelSize.y < 0) uv.y = 1 - uv.y;
         return saturate(tex2D(_MainTex, uv));
     }
 
@@ -142,13 +139,6 @@ Shader "KSPRaytracing/FsrInputs"
         float4 previous = mul(_FsrIvaPreviousViewProj, float4(position.xyz / position.w, 1.0));
         float2 previousUv = previous.xy / previous.w * 0.5 + 0.5;
         return i.uv - previousUv; // Unity's convention: current minus previous, in UV
-    }
-
-    UNITY_DECLARE_DEPTH_TEXTURE(_FsrDepthSource); // sampled as _CameraDepthTexture is (same orientation)
-
-    float fragCopyDepth(v2f_img i) : SV_Target
-    {
-        return SAMPLE_DEPTH_TEXTURE(_FsrDepthSource, i.uv);
     }
     ENDCG
 
@@ -197,15 +187,6 @@ Shader "KSPRaytracing/FsrInputs"
             CGPROGRAM
             #pragma vertex vert_img
             #pragma fragment fragIvaMotion
-            #pragma target 5.0
-            ENDCG
-        }
-
-        Pass
-        {
-            CGPROGRAM
-            #pragma vertex vert_img
-            #pragma fragment fragCopyDepth
             #pragma target 5.0
             ENDCG
         }
