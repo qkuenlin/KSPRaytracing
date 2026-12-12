@@ -529,13 +529,13 @@ namespace KSPRaytracing
             if (Initialized && setNrdValidation != null) setNrdValidation(mode);
         }
 
-        // RT reflections' denoiser, every view: 0 off, 1 ReLAX specular, 2 ReLAX specular SH
+        // RT reflections' denoiser, every view: RaytracingCamera.ReflectionsDenoiserMode (off, ReLAX, ReLAX SH, ReBLUR, ReBLUR SH)
         public static void SetReflectionDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
         {
             if (Initialized && setReflectionDenoiser != null) setReflectionDenoiser(mode, maxAccumulatedFrames, prepassBlurRadius);
         }
 
-        // GI denoiser (NRD ReLAX), every view: 0 off, 1 ReLAX diffuse, 2 ReLAX diffuse SH
+        // GI denoiser, every view: RaytracingCamera.GIDenoiserMode (off, ReLAX, ReLAX SH, ReBLUR, ReBLUR SH)
         public static void SetGIDenoiser(int mode, int maxAccumulatedFrames, float prepassBlurRadius)
         {
             if (Initialized) setGIDenoiser(mode, maxAccumulatedFrames, prepassBlurRadius);

@@ -1,31 +1,271 @@
 # KSPRaytracing
 
-Hardware ray traced sun shadows for Kerbal Space Program, using Unity 2019.4's experimental DXR API.
+Hardware ray tracing for Kerbal Space Program 1.12: ray traced sun shadows, global illumination, reflections, glass and
+water reflections, and AMD FSR upscaling.
 
-Requirements:
-- KSP 1.12 started with `-force-d3d12`, and a DXR capable GPU.
-- The [Deferred](https://github.com/LGhassen/Deferred) mod (a CKAN dependency, see `CKAN/KSPRaytracing.netkan`).
-  Ray traced shadows also work with KSP's stock forward rendering, but forward rendering itself is much slower;
-  a message is shown at startup when Deferred is missing (`warnWithoutDeferred` in the config).
+KSP keeps running on D3D11, its default API, which every mod supports. The ray tracing runs on a separate D3D12 device
+on the same GPU, created by a native plugin that shares textures and a fence with Unity's D3D11 device (see
+[How it works](#how-it-works)).
+
+## Requirements
+
+- KSP 1.12 on Windows, started normally (D3D11).
+- A GPU with DXR tier 1.1 (inline ray tracing): NVIDIA RTX 20 series or newer, AMD RX 6000 series or newer, Intel Arc.
+- The [Deferred](https://github.com/LGhassen/Deferred) mod. The shadows also work with KSP's stock forward rendering,
+  but forward rendering is much slower, and the GI, reflections and shading need Deferred's G-buffer. A message is
+  shown at startup when Deferred is missing (`warnWithoutDeferred` in the config).
+- For FSR: AMD's signed FidelityFX upscaler DLL, which isn't in this repository (see [FSR](#fsr-dll)).
+
+## Features
+
+All of them can be turned on and off, and tuned, in the settings window (**Ctrl+Alt+R**, keys set in
+`KSPRaytracing.cfg`). **Save settings** keeps the window's values for the next start
+(`GameData/KSPRaytracing/PluginData/settings.cfg`); **Reset to defaults** goes back to the config's.
+
+### Ray traced shadows
+- Sun shadows traced from every pixel against the whole ray tracing world, replacing KSP's shadow cascades in the sun's
+  screen-space shadow mask: no cascade resolution limits, no shadow acne or peter-panning, shadows at any distance
+  within the ray length (10 km by default).
+- Soft shadows from the sun's real angular size (scalable), several rays per pixel, denoised by NVIDIA's NRD SIGMA
+  (Shadows tab, *Denoiser*: SIGMA or Off).
+- Shadows in the IVA, cast by the cockpit and the outside.
+- Fades back to KSP's cascades towards the end of the ray traced range, so distant terrain keeps its shadows.
+
+### Ray traced global illumination (RTGI)
+- One bounce of diffuse light per pixel from the G-buffer, replacing Deferred's ambient: light bouncing off the ground,
+  parts and buildings, color bleeding, ambient occlusion from real geometry.
+- Lit by the sun (with its ray traced shadow at the hit), KSP's point and spot lights, emissive surfaces (cockpit
+  lights, engine glow), and the sky captured from KSP's (or Scatterer's) sky.
+- Denoised by NRD ReBLUR in NRD's SH mode (spherical gaussians, keeps normal map detail) by default. The denoiser can be
+  changed in the settings window (RTGI tab, *Denoiser*: Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH).
+- Traced and denoised at a quarter of the render resolution by default (half per axis), or at full or a sixteenth
+  (a quarter per axis) resolution, then upsampled to the image (RTGI tab, *Resolution*).
+- Checkerboard rays (half the traced pixels each frame, reconstructed by the denoiser; on by default) and an optional
+  screen-space trace before the rays.
+- The IVA lit by the GI: KSP's baked IVA lightmaps are dimmed while it does.
+
+### Ray traced reflections
+- Glossy reflections from each pixel's roughness (GGX), replacing the reflection probe's specular and Deferred's SSR:
+  parts reflecting each other and the terrain, off-screen objects included. Denoised by NRD ReLAX
+  in SH mode by default; changed in the settings window (Reflections tab, *Denoiser*: Off, ReLAX,
+  ReLAXSH, ReBLUR, ReBLURSH).
+- Like the RTGI: a quarter of the render resolution by default, full or a sixteenth selectable (Reflections tab,
+  *Resolution*), with checkerboard rays on by default.
+- Glass and water reflections: helmet visors, windows and Scatterer's ocean get exact mirror reflections with Fresnel,
+  at a quarter resolution by default (full or a sixteenth selectable, Glass, water tab).
+- Dark glossy areas of textures (painted windows) optionally treated as mirrors.
+
+### Shading
+- GGX/Trowbridge–Reitz specular for the sun and the lights in Deferred's lighting pass, in place of Unity's (Shading
+  tab, *Specular shading model*: GGX or Unity; GGX by default).
+- EON diffuse ([Portsmouth, Kutz and Hill 2024](https://arxiv.org/abs/2410.18026): Fujii's Oren-Nayar plus its
+  multiple scattering, energy preserving) in place of Lambert, in the render's lights and at the rays' hits (Shading
+  tab, *Diffuse shading model*: EON or Lambert; EON by default). Its roughness comes from the same surface's GGX:
+  - GGX alpha = perceptual roughness² (after the roughness curve below);
+  - Oren-Nayar σ = atan(alpha) / √2 (Frostbite's mapping, appendix B of *Moving Frostbite to PBR*);
+  - Oren-Nayar A = 1 − 0.5 σ² / (σ² + 0.33), B = 0.45 σ² / (σ² + 0.09);
+  - EON roughness r = B / A (Fujii's parameter).
+- A tunable roughness curve: Deferred's conversion from KSP's shininess leaves most parts rough, so every pass
+  (the RT reflections, the GGX lights and the reflections pass) reads the G-buffer's roughness as roughness ^ x
+  (x above 1: smoother; 1.8 by default), with its own curve for the terrain (1 by default). The G-buffer itself is
+  left as Deferred wrote it (Shading tab, *Roughness curve* and *Ground's roughness curve*).
+
+### The ray tracing world
+- Parts, kerbals (skinned on the GPU every frame), flags, KSC buildings, PQS terrain, IVA interiors, Parallax
+  Continued's terrain and scatters (trees, rocks, ground clutter near the camera), planets' oceans and Scatterer's
+  ocean (as a sea level sphere).
+- Kept in sync incrementally: KSP's events, plus scans spread over frames with a time budget.
+- Can skip the outside behind the cockpit while in IVA.
+
+### FSR upscaling
+- AMD FSR (FidelityFX SDK, FSR 4 where the GPU supports it, else FSR 3) for the whole 3D view: galaxy, scaled space,
+  local scene, IVA and other mods' effects, all rendered at the lower resolution; the UI stays at the display
+  resolution.
+- Native AA (no scaling), Quality, Balanced, Performance and Ultra Performance modes, sharpening, and texture mip bias.
+- Works in flight, IVA, map view, the tracking station and the editors.
+
+### Debug and diagnostics
+- Per-pass GPU timings and memory (Timings and Memory tabs).
+- Debug views: the ray tracing world (lit, albedo, normals, emissive, distance, sun shadow, object categories, instance
+  ids, with a pick tool), the GI alone, the reflections alone, glass and water alone, the raw shadow mask, NRD's
+  validation overlay, FSR's debug view.
+- An on/off switch and an A/B bypass to compare with the game's own rendering.
+
+## Mods
+
+### Tested together
+
+Tested in one install, all loaded together:
+
+- [Deferred](https://github.com/LGhassen/Deferred) (required)
+- [Scatterer](https://github.com/LGhassen/Scatterer)
+- [EVE Redux and its volumetric clouds](https://github.com/LGhassen/EnvironmentalVisualEnhancements)
+- [Parallax Continued](https://github.com/Gameslinx/Tessellation)
+- [TUFX](https://github.com/KSPModStewards/TUFX)
+- Kopernicus, ReStock / ReStock+, TexturesUnlimited, Waterfall, Firefly, Conformal Decals, Distant Object Enhancement,
+  Singularity, Shabby, Kerbal Konstructs, OPM, and a large set of part mods (Near Future, Far Future, Kerbal Atomics,
+  Cryo Engines, SystemHeat, Kerbalism, Tantares, Wild Blue Industries...)
+
+### Mods with specific behavior
+
+Everything below happens through reflection or Unity's own APIs: none of these mods is a dependency, and nothing
+happens without them.
+
+- **Deferred**
+  - Required for the GI, the reflections and the shading. KSPRaytracing installs its own versions of Deferred's
+    reflections pass (where the GI and the RT reflections replace the ambient and the probe's specular) and lighting
+    pass (GGX, EON), and gives Deferred's back when they're off.
+  - Deferred's SSR is turned off on the flight camera while the RT reflections replace it, and back on afterwards.
+  - Deferred's SMAA is turned off while FSR is on.
+  - Its terrain shaders' stencil value marks the ground (smoothness remapping for the ground).
+- **Scatterer**
+  - The ray traced shadows go into the sun's screen-space shadow mask before Scatterer reads it: its copy of the mask
+    and its caustics include them; its godrays still read KSP's cascade shadow map, which is left untouched.
+  - Its ocean is added to the ray tracing world as a sea level sphere, with its water color.
+  - RT water reflections read Scatterer's ocean G-buffer (depth, waves' normals). While they're on, Scatterer's own
+    ocean sky reflections and its ocean SSR are turned off (in memory only, its settings aren't saved), and given back
+    after.
+  - With FSR, the ocean surface gives FSR its depth and motion (Unity's would be the sea floor's under it).
+  - Scatterer's TAA and SMAA are turned off while FSR is on.
+  - Its sky is in KSP's reflection probes: the GI's sky is captured from there when Scatterer is installed.
+- **EVE Redux**
+  - Cloud shadows and eclipses multiply into the screen-space shadow mask after the ray traced shadows.
+  - Its wet surfaces' command buffer runs before the ray tracing, so the puddles' smoothness and normals are
+    reflected.
+  - Volumetric clouds with FSR: they're rendered at the render resolution and jittered with the rest of the frame
+    (EVE's own reprojection follows FSR's jitter), and remade when the render size changes.
+  - Its screen-space cloud quad is never put in the ray tracing world.
+- **Parallax Continued**
+  - Its terrain shading (textures by slope and altitude) and its KSC ground are reproduced in the ray tracing world's
+    materials.
+  - Its scatters (drawn with GPU instancing, with no renderers) are read from Parallax's GPU buffers and added as
+    instances: trees and rocks up to a distance, ground clutter near the camera, tinted by the terrain's color.
+- **TUFX (Unity's post-processing stack)**: its anti-aliasing (FXAA, SMAA, TAA) is turned off while FSR is on, and
+  given back after. FSR's jitter is applied after TUFX resets the camera's projection.
+- **TexturesUnlimited**: its editor reflection probe (8 bit, rendered once) is passed over for Deferred's HDR VAB/SPH
+  probe as the GI's sky in the editors.
+- **ReStock, SystemHeat**: modules driving an emissive color (ReStock's radiators' heat glow, SystemHeat's color
+  animator) light the GI like the stock cockpit lights.
+
+## FSR DLL
+
+The FSR upscaler DLL, `amd_fidelityfx_upscaler_dx12.dll` (about 57 MB), is **not in this repository**. Get it from AMD's
+[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (the SDK 2.x releases' signed DLLs) and
+put it in `native/external/FidelityFX/signedbin/`, next to `amd_fidelityfx_loader_dx12.dll`. The native build copies
+both into `GameData/KSPRaytracing/PluginData`. Without it, everything else works and the Upscaling tab offers no FSR.
 
 ## How it works
 
-- **Ray tracing world** (`RaytracingScene`): hidden proxy copies of parts, KSC, PQS terrain (within ray range),
-  IVA interiors and optionally kerbals, rebuilt as the scene changes. Proxies keep Unity's acceleration structure
-  safe from KSP destroying or rebuilding its meshes.
-- **Shadows** (`RaytracingCamera`): one hard shadow ray per pixel, from world positions reconstructed from depth.
-- **Integration** (`ShadowMaskInjector`): the result replaces (or is combined with) the shadow cascades in the sun's
-  screen-space shadow mask (`LightEvent.AfterScreenspaceMask`). The cascade shadow map itself is untouched, and mods
-  that combine into the mask afterwards (EVE-Redux cloud shadows and eclipses, Scatterer caustics) stack on top.
-- **Debug window** (Ctrl+Alt+R): toggles and a view of the ray tracing world (shaded, normals, distance, sun shadow,
-  categories, instance ids).
+### Overview
+
+```mermaid
+flowchart LR
+    subgraph KSP["KSP process"]
+        subgraph Unity["Unity 2019.4, D3D11"]
+            Managed["KSPRaytracing.dll (C#)<br/>RaytracingCamera, NativeScene,<br/>ShadowMaskInjector, FsrUpscaler"]
+            Deferred["Deferred / KSP<br/>G-buffer, lighting"]
+            D3D11["D3D11 device<br/>Unity's RenderTextures"]
+        end
+        subgraph Native["KSPRaytracingNative.dll (PluginData)"]
+            Plugin["Plugin.cpp<br/>scene, BLAS/TLAS, passes"]
+            NRD["NRD<br/>SIGMA, ReBLUR, ReLAX"]
+            FSR["Fsr.cpp<br/>FidelityFX SDK"]
+            Bridge["Bridge<br/>D3D12 device on the same adapter,<br/>shared textures, shared fence"]
+        end
+        D3D12["D3D12 device<br/>NVRHI, inline RayQuery (SM 6.5)"]
+    end
+    Managed -- "LoadLibrary / GetProcAddress<br/>meshes, instances, cameras, settings" --> Plugin
+    Managed -- "IssuePluginEvent<br/>(render thread)" --> Plugin
+    Plugin --> NRD
+    Plugin --> Bridge
+    FSR --> Bridge
+    Bridge --> D3D12
+    Bridge <-->|"shared textures + fence<br/>(CopyResource in and out)"| D3D11
+    Deferred --> D3D11
+```
+
+- **Device**: KSP loads mods from GameData, so Unity never calls the native plugin's load hook. The C# side passes a
+  texture's native pointer; the bridge takes Unity's `ID3D11Device` from it, finds its adapter by LUID and creates a
+  D3D12 device there. NVRHI handles command lists, descriptors, barriers and acceleration structures.
+- **Loading**: the DLL lives in `PluginData` (KSP would try to load any `.dll` elsewhere in GameData as a C# assembly),
+  loaded with `LoadLibrary` and called through `GetProcAddress` delegates.
+- **Shared textures**: created on D3D11, opened on D3D12. Unity renders into its own RenderTextures; the plugin copies
+  them into the shared ones, works on D3D12, and copies the results back. One shared fence orders both directions on
+  the GPU.
+- **Scene**: every mesh is registered once from Unity's own GPU buffers (one BLAS each); skinned meshes are skinned on
+  the GPU every frame and their BLAS refit; every frame the C# side sends the instances (transform, mesh, material,
+  category) and the TLAS is rebuilt. Materials (textures, colors, emission) go into bindless tables for the GI and
+  reflection hits.
+- **Shaders**: HLSL compute with inline `RayQuery`, compiled with `dxc` and embedded in the DLL. The Unity side's
+  shaders are in an asset bundle (`raytracingshaders`).
+
+### A frame
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Unity camera (D3D11)
+    participant P as Native plugin (D3D12)
+    participant D as Deferred / KSP passes
+    participant UI as UI camera
+
+    Note over U: G-buffer and depth (at the render size with FSR)
+    U->>U: RayInputs: ray origins, NRD guides, IVA and ground masks
+    U->>P: plugin event (the camera's view)
+    P->>P: copy the inputs in (shared textures), fence
+    P->>P: scene updates, skinning, BLAS refits, TLAS
+    P->>P: shadow rays + SIGMA
+    P->>P: GI rays + ReBLUR diffuse, reflection rays + ReLAX specular
+    P->>U: fence, copy the shadow mask, GI and reflections back
+    U->>D: sun's screen-space mask: ray traced shadows written in (ShadowMaskInjector)
+    D->>D: reflections pass: RTGI and RT reflections replace the ambient and the probes
+    D->>D: lighting pass: GGX and EON, shadows from the mask
+    U->>U: transparent pass (Scatterer's ocean)
+    U->>P: glass event: mirror rays for visors, windows and the ocean
+    P->>U: glass reflections, composited over the image
+    Note over U: image effects (TUFX, Scatterer, EVE)
+    UI->>P: FSR event: the 3D view, its depth and motion vectors
+    P->>UI: upscaled image, drawn before the UI
+```
+
+- **Per camera**: each ray traced camera (`RaytracingCamera`, the flight camera and the IVA camera) has its own view in
+  the plugin, with its own textures and denoiser histories. Its command buffer runs before Deferred's reflections pass
+  (after the G-buffer), or after the depth texture in forward rendering.
+- **Shadows into KSP's pipeline**: the result goes into the sun's screen-space shadow mask (`LightEvent.AfterScreenspaceMask`),
+  so KSP's and other mods' shaders see it as the sun's shadows. KSP's cascade shadow map itself is left as it is.
+- **FSR**: while on, every 3D camera renders into the screen's lower left corner at the render resolution
+  (`Camera.rect`) with a jittered projection, so other mods' effects run at that size with no changes on their side.
+  The UI camera copies that corner, FSR upscales it on the D3D12 device, and the output is drawn before the UI.
+
+More detail on the interop: [docs/D3D12Interop.md](docs/D3D12Interop.md).
+
+## Configuration
+
+`GameData/KSPRaytracing/KSPRaytracing.cfg` holds the defaults (ray length, layers, IVA, skinned meshes, shadow samples,
+Parallax scatter distances and budgets, glass materials, the window's keys). Notable:
+
+- `rtgi = true` registers every mesh with its UVs, normals and materials, needed for the GI, the reflections and the
+  glass reflections. With `false`, only the shadows run.
+- `nativeDebugLayer = true` forwards the D3D12 debug layer to KSP.log (slow, needs Windows' Graphics Tools).
 
 ## Building
 
 1. Copy `KSPDir.props.example` to `KSPDir.props` and set your KSP install path.
-2. Plugin: build `KSPRaytracing.sln` (Rider: the `KSP (DX12)` run configuration builds, then starts KSP).
-   The build copies `KSPRaytracing.dll` and the default config into `GameData/KSPRaytracing` of your install.
-3. Shaders: open `shaders/KSPRaytracingShaders` with Unity 2019.4.18f1 and run *Assets > Build KSPRaytracing shaders*.
-   The bundle is written to `GameData/KSPRaytracing/Shaders` and copied into your install.
+2. **Native plugin**: Visual Studio Build Tools with the *Desktop development with C++* workload (MSVC, CMake, the
+   Windows SDK with `dxc`). Run `git submodule update --init` (NVRHI, NRD, NRI), put the FSR DLL in place (see
+   [FSR DLL](#fsr-dll)), configure `native/` with CMake and build `KSPRaytracingNative` in Release. The DLL, its PDB and
+   the FidelityFX DLLs are copied into `GameData/KSPRaytracing/PluginData` of the repo and of your install.
+3. **C# plugin**: build `KSPRaytracing.sln` (Rider: the `KSP (DX11)` run configuration builds, then starts KSP). The build copies
+   `KSPRaytracing.dll` and the default config into `GameData/KSPRaytracing` of your install.
+4. **Shaders**: open `shaders/KSPRaytracingShaders` with Unity 2019.4.18f1 and run *Assets > Build KSPRaytracing
+   shaders*. The bundle is written to `GameData/KSPRaytracing/Shaders` and copied into your install.
 
 The `.run` configuration assumes KSP in `~/Desktop/KSP Dev`, adjust it in Rider if yours is elsewhere.
+
+The Unity DXR backend (`-force-d3d12`, `RaytracingScene`) still exists, with the shadows only; the native D3D11 mode
+is the one to use.
+
+## License
+
+GPL-3.0 (parts adapted from the Deferred mod, GPL-3.0). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs
+license), the FidelityFX SDK and its DLLs (AMD, MIT).

@@ -149,7 +149,7 @@ namespace KSPRaytracing
         public static float GISceneryLightmapSources = 1.5f;
         static readonly int RTSceneryLightmapSourcesProperty = Shader.PropertyToID("_RTSceneryLightmapSources"); // SceneryLightmapper.shader
 
-        // GI denoiser (NRD ReLAX; SH: spherical gaussian resolved per pixel, keeps normal map detail), keep in sync with
+        // GI denoiser (NRD ReLAX or ReBLUR; SH: spherical gaussian resolved per pixel, keeps normal map detail), keep in sync with
         // Denoiser::GIMode
         public enum GIDenoiserMode { Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH } // KSPRT_SetGIDenoiser's modes
         // RTGI resolution: the value is render pixels per traced pixel, per axis (KSPRT_SetGIScale, any integer up to 8)
