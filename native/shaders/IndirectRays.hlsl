@@ -757,6 +757,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint groupIn
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
     PROCEED_WITH_ALPHA_TEST_SOLID_GLASS(query)
+    // Terrain one sided (AlphaTest.hlsli): past its back faces, a few at most (overlapping quads)
+    for (uint pass = 0; pass < 3 && COMMITTED_TERRAIN_BACK_FACE(query); pass++)
+    {
+        ray.TMin = query.CommittedRayT() + 0.001;
+        query.TraceRayInline(Scene, RAY_FLAG_NONE, s_rayMask, ray);
+        PROCEED_WITH_ALPHA_TEST_SOLID_GLASS(query)
+    }
 
     const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     float oceanT;

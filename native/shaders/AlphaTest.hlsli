@@ -32,6 +32,16 @@ bool PassesAlphaTest(uint contribution, uint geometryIndex, uint primitive, floa
 static const uint CategoryWater = 1u << 7; // RaytracingScene.MaskWater, in the instance's InstanceID
 static const float WaterBaseOpacity = 0.35;
 
+// Terrain (RaytracingScene.MaskTerrain, in the instance's InstanceID) is one sided for every ray, as for the shadow rays
+// (they cull back faces): Parallax draws the ground displaced from our flat quads, a ray starting on the drawn ground
+// below them would hit their underside at once (dark patches in the GI and the reflections). The bounce rays can't cull
+// back faces (closed scenery is one sided for the shadow rays only, the VAB seen from inside), so they trace again
+// past a terrain back face.
+static const uint CategoryTerrain = 1u << 0;
+#define COMMITTED_TERRAIN_BACK_FACE(query) \
+    ((query).CommittedStatus() == COMMITTED_TRIANGLE_HIT && ((query).CommittedInstanceID() & CategoryTerrain) != 0 && \
+     !(query).CommittedTriangleFrontFace())
+
 uint WaterHash(uint x)
 {
     x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
