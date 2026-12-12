@@ -1,6 +1,3 @@
-using System.Collections.Generic;
-using System.IO;
-using System.Text.RegularExpressions;
 using UnityEngine;
 
 namespace KSPRaytracing
@@ -68,60 +65,16 @@ namespace KSPRaytracing
         [Persistent] public KeyCode guiModifierKey2 = KeyCode.LeftAlt;
         [Persistent] public KeyCode guiKey = KeyCode.R;
 
-        // The cfg file the settings came from, for Save
-        string path;
-
         public static Settings Load()
         {
             foreach (UrlDir.UrlConfig url in GameDatabase.Instance.GetConfigs("KSPRaytracing_config"))
             {
-                var settings = new Settings { path = url.parent?.fullPath };
+                var settings = new Settings();
                 ConfigNode.LoadObjectFromConfig(settings, url.config);
                 return settings;
             }
 
             return new Settings();
-        }
-
-        // Writes these values into the cfg file, keeping its comments and layout: existing "key = value" lines are
-        // updated, missing keys are added before the node's closing brace. Returns false (logged) on failure.
-        public bool Save(Dictionary<string, string> values)
-        {
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
-            {
-                Debug.LogWarning($"[KSPRaytracing] Settings file not found ({path}), not saved");
-                return false;
-            }
-
-            try
-            {
-                string text = File.ReadAllText(path);
-                string newline = text.Contains("\r\n") ? "\r\n" : "\n";
-
-                foreach (var kv in values)
-                {
-                    var line = new Regex(@"^([ \t]*)" + Regex.Escape(kv.Key) + @"[ \t]*=.*?(\r?)$", RegexOptions.Multiline);
-                    if (line.IsMatch(text))
-                    {
-                        text = line.Replace(text, m => m.Groups[1].Value + kv.Key + " = " + kv.Value + m.Groups[2].Value, 1);
-                    }
-                    else
-                    {
-                        int end = text.LastIndexOf('}');
-                        if (end < 0) continue;
-                        text = text.Substring(0, end) + "\t" + kv.Key + " = " + kv.Value + newline + text.Substring(end);
-                    }
-                }
-
-                File.WriteAllText(path, text);
-                Debug.Log($"[KSPRaytracing] Settings saved to {path}");
-                return true;
-            }
-            catch (System.Exception e)
-            {
-                Debug.LogWarning($"[KSPRaytracing] Saving settings to {path} failed: {e.Message}");
-                return false;
-            }
         }
     }
 }

@@ -98,7 +98,18 @@ namespace KSPRaytracing
             Deactivate();
         }
 
-        void OnFloatingOriginShift(Vector3d offset, Vector3d nonFrame) => reset = motionReset = true;
+        // A floating origin shift: the history thrown away for a real recentering (the camera jumping in Unity's space,
+        // KSP's threshold 500 m), not for the small ones of every physics frame while Krakensbane is on (from ~750 m/s, or
+        // the continuous mode: the origin set on the vessel each step, the world moved by the frame's offset): those
+        // the motion vectors already follow (the moved transforms' own), a reset every frame would leave FSR aliased
+        const double OriginResetDistance = 100.0;
+
+        void OnFloatingOriginShift(Vector3d offset, Vector3d nonFrame)
+        {
+            if (offset.magnitude < OriginResetDistance) return;
+            reset = motionReset = true;
+            Debug.Log($"[KSPRaytracing] FSR: history reset, floating origin shifted {offset.magnitude:F0} m");
+        }
 
         // The frame's cameras and textures, after KSP's own camera work
         void LateUpdate()
