@@ -49,7 +49,8 @@ namespace KSPRaytracing
             public int materialSet; // alpha cut materials of the renderer, -1 = opaque
             public int key;         // stable across frames: renderer instance id, or ScatterKey for a scatter group
             public Color emissive;  // RTGI: the emitted color of its MaterialInstanceEmissive submeshes (EmissiveDriver), rgb;
-                                    // a: minus its owner (OwnerIdOf), >= 0 for none
+                                    // a: minus its owner (OwnerIdOf), >= 0 for none. Parallax terrain: the planet
+                                    // (InstancePlanetOf: its center in object space, its radius in a)
         }
 
         // The owner of a renderer or light: in an IVA its prop (none outside a prop: the whole interior would lose the
@@ -102,6 +103,8 @@ namespace KSPRaytracing
         const int MaterialMetallic = 16;              // Unity's Standard: specular.r and the specular texture's r are metallic
         const int MaterialSmoothnessInSpecularAlpha = 32; // smoothness times the specular texture's alpha
         const int MaterialInstanceEmissive = 64;          // emission times the instance's color (Instance.emissive, EmissiveDriver)
+        const int MaterialParallaxTerrain = 128;          // Parallax's terrain (SetParallaxTerrain), the planet in Instance.emissive
+        const int MaterialParallaxInfluence = 256;        // Parallax's KSC ground: the terrain texture mixed by the influence map
 
         // The KSC ground's grass, per meter on the ground pieces' XZ plane: their UV0 densities differ (the VAB's is 5.5x
         // the others') while the grass tiling is 1 everywhere, so the game can't be mapping it with UV0. 0.029 is the UV0
@@ -359,6 +362,8 @@ namespace KSPRaytracing
             public int ownerId = -1;       // OwnerIdOf, -1: not looked up yet
             public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
             public bool staticBatch; // a static batch's combined mesh (renderer: one of its members), vertices in world space
+            public bool parallaxTerrain; // Parallax terrain (MaterialParallaxTerrain): its instance carries the planet (InstancePlanetOf)
+            public bool parallaxGround;  // Parallax's KSC ground (MaterialParallaxInfluence): its instance carries its terrain color (InstanceTerrainColorOf)
             public InternalModel internalModel; // IVA: the interior the renderer belongs to (placed with its part)
             public bool internalModelChecked;
 
@@ -596,8 +601,17 @@ namespace KSPRaytracing
                 }
                 if (source.ownerId < 0)
                     source.ownerId = OwnerIdOf(renderer);
-                Color emissive = source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white;
-                emissive.a = -source.ownerId;
+                Color emissive;
+                if (source.parallaxTerrain)
+                {
+                    emissive = InstancePlanetOf(renderer); // no owner, no emission
+                }
+                else
+                {
+                    emissive = source.parallaxGround ? InstanceTerrainColorOf(renderer) :
+                               source.materialSet >= 0 ? InstanceEmissiveOf(source) : Color.white;
+                    emissive.a = -source.ownerId;
+                }
 
                 if (count == instances.Length)
                     Array.Resize(ref instances, count * 2);
@@ -1179,7 +1193,34 @@ namespace KSPRaytracing
             source.entry = entry;
             source.materialSet = entry.alphaData ? materialSet : -1;
             source.emissive = source.materialSet >= 0 ? emissive : default;
+            source.parallaxTerrain = source.materialSet >= 0 && IsParallaxTerrain(renderer.sharedMaterial);
+            source.parallaxGround = source.materialSet >= 0 && IsParallaxGround(renderer.sharedMaterials);
             scanKeep.Add(renderer);
+        }
+
+        static bool IsParallaxTerrain(Material material) =>
+            VertexDataForAll && material != null && material.shader != null && material.shader.name == ParallaxTerrainShader;
+
+        static bool IsParallaxGround(Material[] materials)
+        {
+            if (!VertexDataForAll) return false;
+            foreach (Material material in materials)
+                if (material != null && material.shader != null && material.shader.name == ParallaxKscTerrainShader) return true;
+            return false;
+        }
+
+        // The terrain color Parallax gives a KSC ground renderer (StructureGroundTerrain: the PQS's vertex color at its
+        // structure, from the PQS mods' OnVertexBuild), in the renderer's property block as _TerrainColor, filled in when
+        // Parallax gets to it (white until then, as its shader's default)
+        static readonly int TerrainColorProperty = Shader.PropertyToID("_TerrainColor");
+
+        static Color InstanceTerrainColorOf(Renderer renderer)
+        {
+            if (!renderer.HasPropertyBlock()) return Color.white;
+            if (propertyBlock == null) propertyBlock = new MaterialPropertyBlock();
+            renderer.GetPropertyBlock(propertyBlock);
+            Color color = propertyBlock.GetColor(TerrainColorProperty);
+            return color == new Color(0f, 0f, 0f, 0f) ? Color.white : color; // not set: Unity's zero
         }
 
         // Alpha testing: a material in the alpha test render queue (or with an alpha test keyword) with a main texture. Not every cutout shader has a
@@ -1374,6 +1415,17 @@ namespace KSPRaytracing
                 return true;
             }
 
+            if (shader == ParallaxTerrainShader && material.HasProperty("_MainTexLow"))
+            {
+                SetParallaxTerrain(material, set, ref entry);
+                return true;
+            }
+            if (shader == ParallaxKscTerrainShader && material.HasProperty("_TarmacTexture"))
+            {
+                SetParallaxKscTerrain(material, set, ref entry);
+                return true;
+            }
+
             if (shader.StartsWith("KSP/Scenery/Diffuse Ground KSC") && material.HasProperty("_NearGrassTexture"))
             {
                 entry.flags = MaterialBlend | MaterialFirstObjectXZ;
@@ -1389,6 +1441,109 @@ namespace KSPRaytracing
                 return true;
             }
             return false;
+        }
+
+        // Parallax Continued's terrain shaders, which replace the PQS terrain's (Terrain/PQS/*) and the KSC ground's
+        // (KSP/Scenery/Diffuse Ground KSC*). Without them both fell back to one texture on the mesh UVs: the terrain a
+        // flat sand color (_MainTexLow on the quads' UVs, which aren't its), the KSC grounds flat tarmac grey.
+        const string ParallaxTerrainShader = "Custom/Parallax", ParallaxKscTerrainShader = "Custom/ParallaxKSCTerrain";
+
+        // Parallax's texture blend keywords (set from the body's terrain altitudes against the blend ranges), in
+        // MaterialEntry.maskSt.w for Surface.hlsli: 0 all three by altitude, 1 low and mid, 2 mid and high, 3-5 one of them
+        static readonly string[] ParallaxBlendKeywords =
+            { "PARALLAX_FULL", "PARALLAX_DOUBLE_LOWMID", "PARALLAX_DOUBLE_MIDHIGH", "PARALLAX_SINGLE_LOW", "PARALLAX_SINGLE_MID", "PARALLAX_SINGLE_HIGH" };
+
+        static int ParallaxBlendMode(Material material)
+        {
+            for (int i = 0; i < ParallaxBlendKeywords.Length; i++)
+                if (material.IsKeywordEnabled(ParallaxBlendKeywords[i])) return i;
+            return 0;
+        }
+
+        static float FloatOf(Material material, string property, float fallback) =>
+            material.HasProperty(property) ? material.GetFloat(property) : fallback;
+
+        // Custom/Parallax (MaterialParallaxTerrain, see Surface.hlsli): its low, mid, high and steep textures, world mapped
+        // (biplanar on the planet relative position, _Tiling per meter), blended by altitude (_LowMidBlend*, _MidHighBlend*)
+        // and slope (_Steep*), each mixed with the vertex colors by its channel of the influence map (Parallax always
+        // enables INFLUENCE_MAPPING on the terrain). The texture slots: albedo low, albedo2 mid, mask high, specular steep,
+        // emissive the influence map. The instance gives the planet's center and radius (NativeScene's instances of
+        // Parallax terrain, InstancePlanetOf).
+        static void SetParallaxTerrain(Material material, MaterialSetEntry set, ref MaterialEntry entry)
+        {
+            entry.flags = MaterialParallaxTerrain;
+            entry.albedoTextureId = TextureIdOf(material, "_MainTexLow", set, out _);
+            entry.albedo2TextureId = TextureIdOf(material, "_MainTexMid", set, out _);
+            entry.maskTextureId = TextureIdOf(material, "_MainTexHigh", set, out _);
+            entry.specularTextureId = TextureIdOf(material, "_MainTexSteep", set, out _);
+            entry.emissiveTextureId = TextureIdOf(material, "_InfluenceMap", set, out _);
+
+            float tiling = FloatOf(material, "_Tiling", 0.2f);
+            entry.scaleX = tiling; entry.scaleY = tiling; entry.offsetX = 0f; entry.offsetY = 0f;
+            entry.st2 = new Vector4(FloatOf(material, "_LowMidBlendStart", 1f), FloatOf(material, "_LowMidBlendEnd", 2f),
+                                    FloatOf(material, "_MidHighBlendStart", 4f), FloatOf(material, "_MidHighBlendEnd", 5f));
+            entry.maskSt = new Vector4(FloatOf(material, "_SteepPower", 1f), FloatOf(material, "_SteepContrast", 1f),
+                                       FloatOf(material, "_SteepMidpoint", 0f), ParallaxBlendMode(material));
+            entry.color = Color.white;
+            entry.specular = Color.clear;
+            entry.emissive = Color.clear;
+
+            Shader shader = material.shader;
+            if (loggedSurfaceShaders.Add(shader))
+                Debug.Log($"[KSPRaytracing] RTGI: Parallax terrain (material {material.name}): blend {ParallaxBlendKeywords[(int)entry.maskSt.w]}, " +
+                          $"tiling {tiling}, altitudes {entry.st2}, steep {entry.maskSt}, textures low {entry.albedoTextureId}, " +
+                          $"mid {entry.albedo2TextureId}, high {entry.maskTextureId}, steep {entry.specularTextureId}, influence {entry.emissiveTextureId}");
+        }
+
+        // Custom/ParallaxKSCTerrain: as the stock KSC ground (MaterialBlend), its tarmac (_TarmacTexture times
+        // _TarmacColor, UV0) over the terrain by _BlendMaskTexture (UV1, or UV0 with _BlendMaskUsesUV0). The terrain part is
+        // one of Parallax's textures, mapped on the pieces' XZ plane at _Tiling per meter: the mid one (Kerbin's grass,
+        // where the KSC stands), or the only one of a single texture body, mixed towards _TerrainColor times its luminance
+        // by its channel of the influence map (MaterialParallaxInfluence: the texture alone is a saturated lime green).
+        // _TerrainColor is per renderer (its property block, Parallax's terrain color under the KSC): the instance's
+        // (InstanceTerrainColorOf), times the material's (white) here.
+        // Its altitude and slope blend are left out (no slots left).
+        static void SetParallaxKscTerrain(Material material, MaterialSetEntry set, ref MaterialEntry entry)
+        {
+            int mode = ParallaxBlendMode(material);
+            string terrain = mode == 3 ? "_MainTexLow" : mode == 5 ? "_MainTexHigh" : "_MainTexMid";
+            entry.flags = MaterialBlend | MaterialFirstObjectXZ;
+            entry.albedoTextureId = TextureIdOf(material, terrain, set, out _);
+            float tiling = FloatOf(material, "_Tiling", 0.2f);
+            entry.scaleX = tiling; entry.scaleY = tiling; entry.offsetX = 0f; entry.offsetY = 0f;
+            Color terrainColor = material.HasProperty("_TerrainColor") ? material.GetColor("_TerrainColor") : Color.white;
+            entry.color = new Color(terrainColor.r, terrainColor.g, terrainColor.b, 1f);
+            entry.emissiveTextureId = TextureIdOf(material, "_InfluenceMap", set, out _);
+            if (entry.emissiveTextureId >= 0)
+            {
+                entry.flags |= MaterialParallaxInfluence;
+                entry.emissiveSt = terrain == "_MainTexLow" ? new Vector4(1f, 0f, 0f, 0f) : terrain == "_MainTexHigh" ? new Vector4(0f, 0f, 1f, 0f) : new Vector4(0f, 1f, 0f, 0f);
+            }
+            entry.emissive = Color.clear;
+
+            entry.albedo2TextureId = TextureIdOf(material, "_TarmacTexture", set, out entry.st2);
+            Color tarmac = material.HasProperty("_TarmacColor") ? material.GetColor("_TarmacColor") : Color.white;
+            entry.color2 = new Color(tarmac.r, tarmac.g, tarmac.b, 1f);
+            entry.maskTextureId = TextureIdOf(material, "_BlendMaskTexture", set, out entry.maskSt);
+            set.needsUv1 = FloatOf(material, "_BlendMaskUsesUV0", 0f) <= 0.5f;
+
+            Shader shader = material.shader;
+            if (loggedSurfaceShaders.Add(shader))
+                Debug.Log($"[KSPRaytracing] RTGI: Parallax KSC ground (material {material.name}): terrain {terrain} at {tiling} per meter, " +
+                          $"influence {entry.emissiveTextureId} channel {entry.emissiveSt}, terrain color {entry.color}, " +
+                          $"tarmac {entry.albedo2TextureId} times {entry.color2}, mask {entry.maskTextureId} on {(set.needsUv1 ? "UV1" : "UV0")}");
+        }
+
+        // The planet a Parallax terrain instance's material needs (MaterialParallaxTerrain): its center in the renderer's
+        // object space, its radius in w (positive: Lights.hlsli's owners are in w too, negative). Parallax's own: the
+        // current main body (_PlanetOrigin, _PlanetRadius). The center is found in doubles: hundreds of km away.
+        static Color InstancePlanetOf(Renderer renderer)
+        {
+            CelestialBody body = FlightGlobals.currentMainBody;
+            if (body == null) return Color.clear;
+            Transform t = renderer.transform;
+            Vector3 center = t.InverseTransformVector((Vector3)(body.position - (Vector3d)t.position));
+            return new Color(center.x, center.y, center.z, (float)body.Radius);
         }
 
         public static Color WaterColor = new Color(0.02f, 0.06f, 0.08f, 1f);
