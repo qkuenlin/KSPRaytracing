@@ -9,6 +9,8 @@ KSP keeps running on D3D11, its default API, which every mod supports. The ray t
 on the same GPU, created by a native plugin that shares textures and a fence with Unity's D3D11 device (see
 [How it works](#how-it-works)).
 
+**[Download](https://github.com/qkuenlin/KSPRaytracing/releases)** · **[Forum thread](https://forum.kerbalspaceprogram.com/topic/232337-112x-kspraytracing-010-raytracing-for-ksp/)** (discussion, questions and announcements) · **[Issues](https://github.com/qkuenlin/KSPRaytracing/issues)**
+
 ## Before / after
 
 Stock KSP 1.12 with Deferred on the left, with KSPRaytracing on the right.
