@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="KSPRaytracing logo" width="96" align="right">
+
 # KSPRaytracing
 
 Hardware ray tracing for Kerbal Space Program 1.12: ray traced sun shadows, global illumination, reflections, glass and
@@ -7,6 +9,12 @@ KSP keeps running on D3D11, its default API, which every mod supports. The ray t
 on the same GPU, created by a native plugin that shares textures and a fence with Unity's D3D11 device (see
 [How it works](#how-it-works)).
 
+## Installation
+
+Download the release zip and merge its `GameData` folder into your KSP install's `GameData`. Install
+[Deferred](https://github.com/LGhassen/Deferred) too. The zip includes AMD's FSR DLLs; the source repository doesn't
+(see [FSR DLL](#fsr-dll)).
+
 ## Requirements
 
 - KSP 1.12 on Windows, started normally (D3D11).
@@ -14,11 +22,11 @@ on the same GPU, created by a native plugin that shares textures and a fence wit
 - The [Deferred](https://github.com/LGhassen/Deferred) mod. The shadows also work with KSP's stock forward rendering,
   but forward rendering is much slower, and the GI, reflections and shading need Deferred's G-buffer. A message is
   shown at startup when Deferred is missing (`warnWithoutDeferred` in the config).
-- For FSR: AMD's signed FidelityFX upscaler DLL, which isn't in this repository (see [FSR](#fsr-dll)).
+- For FSR: AMD's signed FidelityFX upscaler DLL: in the release zip, not in this repository (see [FSR DLL](#fsr-dll)).
 
 ## Features
 
-All of them can be turned on and off, and tuned, in the settings window (**Ctrl+Alt+R**, keys set in
+All of them can be turned on and off, and tuned, in the settings window (the **RT** button in KSP's toolbar, or **Ctrl+Alt+R**, keys set in
 `KSPRaytracing.cfg`). **Save settings** keeps the window's values for the next start
 (`GameData/KSPRaytracing/PluginData/settings.cfg`); **Reset to defaults** goes back to the config's.
 
@@ -149,8 +157,9 @@ happens without them.
 
 ## FSR DLL
 
-The FSR upscaler DLL, `amd_fidelityfx_upscaler_dx12.dll` (about 57 MB), is **not in this repository**. Get it from AMD's
-[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (the SDK 2.x releases' signed DLLs) and
+The FSR upscaler DLL, `amd_fidelityfx_upscaler_dx12.dll` (about 57 MB), is **not in this repository** (the release
+zip has it). To build from source, get it from AMD's
+[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (`Kits/FidelityFX/signedbin/`) and
 put it in `native/external/FidelityFX/signedbin/`, next to `amd_fidelityfx_loader_dx12.dll`. The native build copies
 both into `GameData/KSPRaytracing/PluginData`. Without it, everything else works and the Upscaling tab offers no FSR.
 
@@ -245,7 +254,7 @@ More detail on the interop: [docs/D3D12Interop.md](docs/D3D12Interop.md).
 Parallax scatter distances and budgets, glass materials, the window's keys). Notable:
 
 - `rtgi = true` registers every mesh with its UVs, normals and materials, needed for the GI, the reflections and the
-  glass reflections. With `false`, only the shadows run.
+  glass reflections (on by default). With `false`, only the shadows run, with less memory.
 - `nativeDebugLayer = true` forwards the D3D12 debug layer to KSP.log (slow, needs Windows' Graphics Tools).
 
 ## Building
@@ -267,5 +276,5 @@ is the one to use.
 
 ## License
 
-GPL-3.0 (parts adapted from the Deferred mod, GPL-3.0). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs
-license), the FidelityFX SDK and its DLLs (AMD, MIT).
+GPL-3.0, see [LICENSE](LICENSE) (parts adapted from the Deferred mod, GPL-3.0). Third party: NVRHI and NRI (NVIDIA,
+MIT), NRD (NVIDIA RTX SDKs license), the FidelityFX SDK and its signed DLLs (AMD, MIT); see [Licenses](Licenses).

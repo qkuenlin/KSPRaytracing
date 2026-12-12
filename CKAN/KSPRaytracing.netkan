@@ -3,7 +3,7 @@
 # Before submitting: set the $kref repository, the license and the resources.
 identifier: KSPRaytracing
 name: KSPRaytracing
-abstract: Hardware ray traced sun shadows (requires -force-d3d12 and a DXR capable GPU)
+abstract: Hardware ray traced shadows, global illumination and reflections, and FSR upscaling (needs a DXR 1.1 GPU)
 author: qkuenlin
 $kref: '#/ckan/github/qkuenlin/KSPRaytracing'
 ksp_version: 1.12
