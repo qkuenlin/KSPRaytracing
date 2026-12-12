@@ -1,4 +1,4 @@
-// Point and spot lights of the scene (RaytracedShadows' GILights, KSPRT_SetGILights) lighting ray hits: Unity's
+// Point and spot lights of the scene (RaytracingCamera' GILights, KSPRT_SetGILights) lighting ray hits: Unity's
 // legacy point and spot light falloff, Lambert without 1 / pi as Unity's lighting, ray traced shadows. A light's own
 // part (or IVA interior) doesn't shadow it: KSP's lamps sit inside their part's mesh.
 // Include after the Scene declaration (t1).

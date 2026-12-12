@@ -5,15 +5,17 @@ using UnityEngine.Rendering;
 
 namespace KSPRaytracing
 {
-    // Hardware ray traced shadows for the main directional light. Works with forward rendering (stock KSP) and
-    // deferred rendering (Deferred mod). Two backends:
+    // The ray tracing on a camera, and the ray traced effects' settings: the sun's shadows, and in native mode the RTGI,
+    // the RT reflections, the glass and water reflections and the debug views. Works with forward rendering (stock KSP)
+    // and deferred rendering (Deferred mod). Two backends:
     // - D3D12 (-force-d3d12): Unity 2019.4's experimental DXR API, scene in RaytracingScene.
     // - D3D11 (native mode): the native plugin's own D3D12 device (docs/D3D12Interop.md), scene in NativeScene.
     //
-    // Per camera: ray origins are reconstructed from the depth buffer, one shadow ray per pixel is traced, and the
-    // resulting mask is written into the sun's screen-space shadow mask by ShadowMaskInjector.
+    // Per camera: ray origins are reconstructed from the depth buffer (RayInputs.shader), one shadow ray per pixel is
+    // traced, and the resulting mask is written into the sun's screen-space shadow mask by ShadowMaskInjector; in native
+    // mode the camera's view (NativePlugin.AllocateView) runs the other passes in the same render event.
     // Also hosts the ray tracing world debug view (primary rays from the camera into the ray tracing world).
-    public class RaytracedShadows : MonoBehaviour
+    public class RaytracingCamera : MonoBehaviour
     {
         // The ray traced sun shadows (the shadow rays, Unity's cascades replaced); the rest runs without them
         public static bool Enabled = true;
@@ -30,7 +32,7 @@ namespace KSPRaytracing
 
         // Quick A/B (debug window): as Suspended for the render (no shadow rays, GI, reflections, GGX, Deferred's and
         // Scatterer's own passes back), but the device and the registered scene are kept, back on at once. The denoisers
-        // restart their histories when the views run again (Plugin.cpp, ShadowView::lastFrame).
+        // restart their histories when the views run again (Plugin.cpp, CameraView::lastFrame).
         public static bool Bypassed = false;
 
         // Replaces the screen with primary rays traced from the camera into the ray tracing world
@@ -161,7 +163,7 @@ namespace KSPRaytracing
         // The glass and water mirror rays' own (RecordGlass: traced at this scale from the full resolution glass G-buffer,
         // GlassComposite.shader upsamples)
         // IVA: the flight cameras' pixels the cockpit covers (the IVA camera's coverage, the previous frame's, with a margin:
-        // ShadowInputs.shader pass 2) read as sky: no shadow, GI or reflection rays there, skipped by the denoisers
+        // RayInputs.shader pass 2) read as sky: no shadow, GI or reflection rays there, skipped by the denoisers
         public static bool MaskBehindIVA = true;
         public static bool ShowIVAMask = false; // its debug view, over the IVA camera's image
         const float IVAMaskErode = 6f; // pixels
@@ -397,10 +399,10 @@ namespace KSPRaytracing
 
         // Shadow rays: before lighting in deferred, after the depth texture in forward (both before the sun's
         // screen-space shadow mask is computed). The event follows the camera's rendering path.
-        CommandBuffer shadowCommandBuffer, debugCommandBuffer, forwardFadeCommandBuffer;
+        CommandBuffer rayCommandBuffer, debugCommandBuffer, forwardFadeCommandBuffer;
         CommandBuffer giResetCommandBuffer; // the RTGI and RT reflection flags off again after this camera's reflections pass
-        CameraEvent shadowCameraEvent;
-        bool shadowBufferAttached, forwardFadeAttached;
+        CameraEvent rayCameraEvent;
+        bool rayBufferAttached, forwardFadeAttached;
 
         // Native mode: this camera's shadow view in the native plugin, and the textures it was given
         int nativeView = -1;
@@ -458,7 +460,7 @@ namespace KSPRaytracing
         float maxDistance = 10000f;
         Vector4 bias = new Vector4(0.01f, 0.001f, 0.0005f, 0f);
         // Shadow terminator of coarse curved meshes: the ray origins lifted off their flat triangles near it, about a
-        // facet's half width in meters (ShadowInputs.shader TerminatorLift, 0: off)
+        // facet's half width in meters (RayInputs.shader TerminatorLift, 0: off)
         public static float TerminatorLift = 0.05f;
 
         // The editors (VAB, SPH) keep their props, vehicles and walking kerbals on layer 16, KSP's IVA kerbal layer in flight
@@ -488,7 +490,7 @@ namespace KSPRaytracing
             }
 
             bool hasRayTracingShader = ShaderLoader.RayTracingShaders.TryGetValue("RaytracedShadows", out rayTracingShader);
-            if ((!NativeMode && !hasRayTracingShader) || ShaderLoader.Find("KSPRaytracing/ShadowInputs") == null)
+            if ((!NativeMode && !hasRayTracingShader) || ShaderLoader.Find("KSPRaytracing/RayInputs") == null)
             {
                 Debug.LogError("[KSPRaytracing] Shaders not found in the bundle");
                 Destroy(this);
@@ -497,7 +499,7 @@ namespace KSPRaytracing
 
             if (NativeMode)
             {
-                nativeView = NativePlugin.AllocateShadowView();
+                nativeView = NativePlugin.AllocateView();
                 if (nativeView < 0)
                 {
                     Debug.LogError($"[KSPRaytracing] No native shadow view left for camera {targetCamera.name}");
@@ -506,9 +508,9 @@ namespace KSPRaytracing
                 }
             }
 
-            inputsMaterial = new Material(ShaderLoader.Find("KSPRaytracing/ShadowInputs"));
+            inputsMaterial = new Material(ShaderLoader.Find("KSPRaytracing/RayInputs"));
 
-            shadowCommandBuffer = new CommandBuffer { name = "KSPRaytracing shadow rays" };
+            rayCommandBuffer = new CommandBuffer { name = "KSPRaytracing rays" };
             debugCommandBuffer = new CommandBuffer { name = "KSPRaytracing world debug view" };
             targetCamera.AddCommandBuffer(DebugCameraEvent, debugCommandBuffer);
             giResetCommandBuffer = new CommandBuffer { name = "KSPRaytracing RTGI off" };
@@ -529,7 +531,7 @@ namespace KSPRaytracing
                 RaytracingScene.AddUser();
             activeComponents++;
 
-            Debug.Log($"[KSPRaytracing] Ray traced shadows enabled on camera {targetCamera.name}" + (NativeMode ? $" (native, view {nativeView})" : ""));
+            Debug.Log($"[KSPRaytracing] Ray tracing enabled on camera {targetCamera.name}" + (NativeMode ? $" (native, view {nativeView})" : ""));
         }
 
         int cameraBufferCount = -1; // the camera's command buffers when last checked (UpdateCameraEvents)
@@ -541,12 +543,12 @@ namespace KSPRaytracing
             // ambient that RTGI replaces; still before the lighting that reads the shadow mask
             CameraEvent wanted = deferred ? CameraEvent.BeforeReflections : CameraEvent.AfterDepthTexture;
 
-            if (!shadowBufferAttached || wanted != shadowCameraEvent)
+            if (!rayBufferAttached || wanted != rayCameraEvent)
             {
-                if (shadowBufferAttached) targetCamera.RemoveCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
-                targetCamera.AddCommandBuffer(wanted, shadowCommandBuffer);
-                shadowCameraEvent = wanted;
-                shadowBufferAttached = true;
+                if (rayBufferAttached) targetCamera.RemoveCommandBuffer(rayCameraEvent, rayCommandBuffer);
+                targetCamera.AddCommandBuffer(wanted, rayCommandBuffer);
+                rayCameraEvent = wanted;
+                rayBufferAttached = true;
             }
 
             // Last at its event: what other mods add there runs before (they write into the G-buffer: EVE's wet surfaces,
@@ -554,15 +556,15 @@ namespace KSPRaytracing
             // camera's buffers change; ours moved to the end by adding it again.
             if (targetCamera.commandBufferCount != cameraBufferCount)
             {
-                CommandBuffer[] buffers = targetCamera.GetCommandBuffers(shadowCameraEvent);
+                CommandBuffer[] buffers = targetCamera.GetCommandBuffers(rayCameraEvent);
                 // By name: GetCommandBuffers returns new wrappers, never our own CommandBuffer object
-                int ours = System.Array.FindLastIndex(buffers, b => b.name == shadowCommandBuffer.name);
-                Debug.Log($"[KSPRaytracing] {targetCamera.name} {shadowCameraEvent} buffers: {string.Join(", ", buffers.Select(b => b.name))}");
+                int ours = System.Array.FindLastIndex(buffers, b => b.name == rayCommandBuffer.name);
+                Debug.Log($"[KSPRaytracing] {targetCamera.name} {rayCameraEvent} buffers: {string.Join(", ", buffers.Select(b => b.name))}");
                 if (ours >= 0 && ours < buffers.Length - 1)
                 {
-                    targetCamera.RemoveCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
-                    targetCamera.AddCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
-                    Debug.Log($"[KSPRaytracing] {targetCamera.name}: shadow pass moved after {string.Join(", ", buffers.Skip(ours + 1).Select(b => b.name))} ({shadowCameraEvent})");
+                    targetCamera.RemoveCommandBuffer(rayCameraEvent, rayCommandBuffer);
+                    targetCamera.AddCommandBuffer(rayCameraEvent, rayCommandBuffer);
+                    Debug.Log($"[KSPRaytracing] {targetCamera.name}: shadow pass moved after {string.Join(", ", buffers.Skip(ours + 1).Select(b => b.name))} ({rayCameraEvent})");
                 }
                 cameraBufferCount = targetCamera.commandBufferCount;
             }
@@ -647,7 +649,7 @@ namespace KSPRaytracing
             if (ShaderLoader.RayTracingShaders.TryGetValue("RaytracedShadows", out RayTracingShader rts) && rts != null)
                 rayTracingShader = rts;
 
-            Shader inputsShader = ShaderLoader.Find("KSPRaytracing/ShadowInputs");
+            Shader inputsShader = ShaderLoader.Find("KSPRaytracing/RayInputs");
             if (inputsShader != null && inputsMaterial.shader != inputsShader)
                 inputsMaterial.shader = inputsShader;
 
@@ -679,9 +681,9 @@ namespace KSPRaytracing
 
         void OnPreRender()
         {
-            if (shadowCommandBuffer == null) return;
+            if (rayCommandBuffer == null) return;
 
-            shadowCommandBuffer.Clear();
+            rayCommandBuffer.Clear();
             debugCommandBuffer.Clear();
             glassCommandBuffer.Clear();
             Shader.SetGlobalInt(RTGlassAppliedProperty, 0);
@@ -735,67 +737,67 @@ namespace KSPRaytracing
 
             if (!NativeMode && RaytracingScene.ClaimBuildThisFrame())
             {
-                shadowCommandBuffer.BuildRayTracingAccelerationStructure(accelerationStructure);
+                rayCommandBuffer.BuildRayTracingAccelerationStructure(accelerationStructure);
                 if (RaytracingScene.DynamicStructure != null)
-                    shadowCommandBuffer.BuildRayTracingAccelerationStructure(RaytracingScene.DynamicStructure);
+                    rayCommandBuffer.BuildRayTracingAccelerationStructure(RaytracingScene.DynamicStructure);
             }
 
             // Ray origins: world positions from depth, pushed along the normal and towards the light. Set in the command
             // buffer, not on the material: the material is read when the render thread runs the buffer, by then possibly
             // holding the next frame's camera (one frame of wrong ray origins while moving: a shadow flicker).
-            shadowCommandBuffer.SetGlobalMatrix(RTShadowProjectionProperty, targetCamera.projectionMatrix);
-            shadowCommandBuffer.SetGlobalMatrix(RTShadowCameraToWorldProperty, cameraToWorld);
-            shadowCommandBuffer.SetGlobalVector(RTShadowLightDirProperty, lightDir);
-            shadowCommandBuffer.SetGlobalVector(RTShadowBiasProperty, new Vector4(bias.x, bias.y, bias.z, Mathf.Max(0f, TerminatorLift)));
+            rayCommandBuffer.SetGlobalMatrix(RTShadowProjectionProperty, targetCamera.projectionMatrix);
+            rayCommandBuffer.SetGlobalMatrix(RTShadowCameraToWorldProperty, cameraToWorld);
+            rayCommandBuffer.SetGlobalVector(RTShadowLightDirProperty, lightDir);
+            rayCommandBuffer.SetGlobalVector(RTShadowBiasProperty, new Vector4(bias.x, bias.y, bias.z, Mathf.Max(0f, TerminatorLift)));
             // The gbuffer's normals are in the camera's space (internal space for the IVA camera): rotated to the world
-            shadowCommandBuffer.SetGlobalFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
-            shadowCommandBuffer.SetGlobalMatrix(RTShadowNormalToWorldProperty, spaceToWorld);
+            rayCommandBuffer.SetGlobalFloat(RTShadowUseGBufferNormalsProperty, deferred ? 1f : 0f);
+            rayCommandBuffer.SetGlobalMatrix(RTShadowNormalToWorldProperty, spaceToWorld);
             // The gbuffer isn't bound as globals yet at this event: normals (GBuffer2) and smoothness (GBuffer1 alpha, the
             // reflections' roughness) set explicitly
             if (deferred)
             {
-                shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture2Property, BuiltinRenderTextureType.GBuffer2);
-                shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture1Property, BuiltinRenderTextureType.GBuffer1);
+                rayCommandBuffer.SetGlobalTexture(CameraGBufferTexture2Property, BuiltinRenderTextureType.GBuffer2);
+                rayCommandBuffer.SetGlobalTexture(CameraGBufferTexture1Property, BuiltinRenderTextureType.GBuffer1);
 
                 // The albedo, for the hull windows (SmoothnessRemap.cginc)
-                shadowCommandBuffer.SetGlobalTexture(CameraGBufferTexture0Property, BuiltinRenderTextureType.GBuffer0);
+                rayCommandBuffer.SetGlobalTexture(CameraGBufferTexture0Property, BuiltinRenderTextureType.GBuffer0);
             }
             bool ivaMask = !internalSpace && MaskBehindIVA && NativeMode && ivaCoverage != null && Time.frameCount - ivaCoverageFrame == 1;
             if (!internalSpace) IVAMaskActive = ivaMask;
             if (ivaMask)
             {
-                shadowCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
+                rayCommandBuffer.SetGlobalTexture(RTIVAMaskProperty, ivaCoverage);
                 // This camera's directions into the mask's view: through the interior's space now (the cockpit moves with
                 // the vessel), into the IVA camera as it was then
-                shadowCommandBuffer.SetGlobalMatrix(RTIVAMaskReprojectProperty,
+                rayCommandBuffer.SetGlobalMatrix(RTIVAMaskReprojectProperty,
                     ivaCoverageViewProj * InternalToWorld().inverse * targetCamera.cameraToWorldMatrix);
             }
-            shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, ivaMask ? 1f : 0f);
-            // The ground mask from the stencil (ShadowInputs pass 4), before the passes reading the smoothness: the guides
+            rayCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, ivaMask ? 1f : 0f);
+            // The ground mask from the stencil (RayInputs pass 4), before the passes reading the smoothness: the guides
             // below, then the reflections and lighting passes. A temporary texture of the camera's size, released with the
             // camera's rendering.
             bool groundMask = deferred && inputsMaterial.passCount > 5;
             if (groundMask)
             {
-                shadowCommandBuffer.GetTemporaryRT(RTGroundMaskProperty, -1, -1, 0, FilterMode.Point, RenderTextureFormat.R8);
-                shadowCommandBuffer.SetRenderTarget(RTGroundMaskProperty, BuiltinRenderTextureType.CameraTarget);
-                shadowCommandBuffer.ClearRenderTarget(false, true, Color.clear);
-                shadowCommandBuffer.DrawProcedural(Matrix4x4.identity, inputsMaterial, 4, MeshTopology.Triangles, 3);
+                rayCommandBuffer.GetTemporaryRT(RTGroundMaskProperty, -1, -1, 0, FilterMode.Point, RenderTextureFormat.R8);
+                rayCommandBuffer.SetRenderTarget(RTGroundMaskProperty, BuiltinRenderTextureType.CameraTarget);
+                rayCommandBuffer.ClearRenderTarget(false, true, Color.clear);
+                rayCommandBuffer.DrawProcedural(Matrix4x4.identity, inputsMaterial, 4, MeshTopology.Triangles, 3);
                 if (ShowGroundMask)
                     debugCommandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, inputsMaterial, 5);
             }
-            shadowCommandBuffer.SetGlobalFloat(RTGroundMaskOnProperty, groundMask ? 1f : 0f);
-            shadowCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
+            rayCommandBuffer.SetGlobalFloat(RTGroundMaskOnProperty, groundMask ? 1f : 0f);
+            rayCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
-                shadowCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
+                rayCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
             // The screen trace's hits: the G-buffer's albedo and specular as they are
             bool screenMaterial = NativeMode && deferred && (GIRays.ScreenTraced || ReflectionsRays.ScreenTraced) && albedoTexture != null && specularTexture != null;
             if (screenMaterial)
             {
-                shadowCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer0, albedoTexture);
-                shadowCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer1, specularTexture);
+                rayCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer0, albedoTexture);
+                rayCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer1, specularTexture);
             }
-            shadowCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, 0f);
+            rayCommandBuffer.SetGlobalFloat(RTIVAMaskOnProperty, 0f);
             if (internalSpace && MaskBehindIVA && NativeMode && inputsMaterial.passCount > 2)
             {
                 if (ivaCoverage == null || ivaCoverage.width != inputTexture.width || ivaCoverage.height != inputTexture.height)
@@ -803,8 +805,8 @@ namespace KSPRaytracing
                     Utils.ReleaseRenderTexture(ref ivaCoverage);
                     ivaCoverage = Utils.CreateRenderTexture(inputTexture.width, inputTexture.height, RenderTextureFormat.R8, false);
                 }
-                shadowCommandBuffer.SetGlobalFloat(RTIVAMaskErodeProperty, IVAMaskErode);
-                shadowCommandBuffer.Blit(null, ivaCoverage, inputsMaterial, 2);
+                rayCommandBuffer.SetGlobalFloat(RTIVAMaskErodeProperty, IVAMaskErode);
+                rayCommandBuffer.Blit(null, ivaCoverage, inputsMaterial, 2);
                 ivaCoverageFrame = Time.frameCount;
                 ivaCoverageViewProj = targetCamera.projectionMatrix * targetCamera.worldToCameraMatrix;
                 if (ShowIVAMask && inputsMaterial.passCount > 3)
@@ -819,7 +821,7 @@ namespace KSPRaytracing
                 // The native plugin copies the ray origins to its D3D12 device and the mask back, on the render thread
                 if (nativeInput != inputTexture || nativeMask != shadowMask)
                 {
-                    NativePlugin.SetShadowView(nativeView, inputTexture, shadowMask, inputsMaterial.passCount > 1 ? guideTexture : null);
+                    NativePlugin.SetView(nativeView, inputTexture, shadowMask, inputsMaterial.passCount > 1 ? guideTexture : null);
                     nativeInput = inputTexture;
                     nativeMask = shadowMask;
                 }
@@ -835,7 +837,7 @@ namespace KSPRaytracing
                 float angularRadius = ComputeSunAngularRadius(cameraPosition);
                 if (!internalSpace) SunAngularRadius = angularRadius;
                 NativePlugin.SetShadowParams(nativeView, lightDir, maxDistance, angularRadius * SunSizeScale, Enabled ? ShadowSamples : 0);
-                NativePlugin.SetShadowCamera(nativeView, targetCamera, spaceToWorld);
+                NativePlugin.SetViewCamera(nativeView, targetCamera, spaceToWorld);
                 SetOcean();
                 SetRayMask();
                 NativePlugin.SetShadowStabilization(nativeView, StabilizedFrames(lightDir));
@@ -848,28 +850,28 @@ namespace KSPRaytracing
                               glassCompositeMaterial != null && (glassVisible || oceanWanted);
                 bool giApplied = RecordGI(internalSpace ? sunLight : light, deferred, out bool reflectionsApplied);
                 RecordGlass(internalSpace ? sunLight : light, spaceToWorld, cameraPosition);
-                shadowCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventShadows, NativePlugin.CommitShadowFrame(nativeView));
+                rayCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventView, NativePlugin.CommitViewFrame(nativeView));
                 if (giApplied)
                 {
-                    shadowCommandBuffer.SetGlobalTexture(RTGITextureProperty, giTexture);
-                    shadowCommandBuffer.SetGlobalInt(UseRTGIProperty, 1);
+                    rayCommandBuffer.SetGlobalTexture(RTGITextureProperty, giTexture);
+                    rayCommandBuffer.SetGlobalInt(UseRTGIProperty, 1);
                 }
                 if (reflectionsApplied)
                 {
-                    shadowCommandBuffer.SetGlobalTexture(RTReflectionTextureProperty, reflectionTexture);
-                    shadowCommandBuffer.SetGlobalInt(UseRTReflectionsProperty, 1);
+                    rayCommandBuffer.SetGlobalTexture(RTReflectionTextureProperty, reflectionTexture);
+                    rayCommandBuffer.SetGlobalInt(UseRTReflectionsProperty, 1);
                 }
                 ReflectionsAppliedFrame[internalSpace ? 1 : 0] = reflectionsApplied ? Time.frameCount : -1;
             }
             else if (Enabled)
             {
-                shadowCommandBuffer.SetRayTracingShaderPass(rayTracingShader, "KSPRaytracing");
-                BindStructures(shadowCommandBuffer);
-                shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowInputProperty, inputTexture);
-                shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowMaskProperty, shadowMask);
-                shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
-                shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
-                shadowCommandBuffer.DispatchRays(rayTracingShader, ShadowRayGenName, (uint)shadowMask.width, (uint)shadowMask.height, 1, targetCamera);
+                rayCommandBuffer.SetRayTracingShaderPass(rayTracingShader, "KSPRaytracing");
+                BindStructures(rayCommandBuffer);
+                rayCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowInputProperty, inputTexture);
+                rayCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTShadowMaskProperty, shadowMask);
+                rayCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
+                rayCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
+                rayCommandBuffer.DispatchRays(rayTracingShader, ShadowRayGenName, (uint)shadowMask.width, (uint)shadowMask.height, 1, targetCamera);
             }
 
             if (Enabled) ShadowMaskInjector.Activate(light, shadowMask);
@@ -979,7 +981,7 @@ namespace KSPRaytracing
             return apply;
         }
 
-        // The ray traced world's ocean for this view's frame (NativePlugin.SetShadowOcean): Scatterer's, while it draws
+        // The ray traced world's ocean for this view's frame (NativePlugin.SetViewOcean): Scatterer's, while it draws
         // it for the flight camera, at the body's radius, in its upwelling color
         // The instances this view's rays see: the flight cameras leave the interiors out (traced at their place inside
         // their parts, they poke through the hulls: shadows on the outside), unless the parts around the interior are
@@ -987,7 +989,7 @@ namespace KSPRaytracing
         void SetRayMask()
         {
             uint mask = internalSpace || SceneSources.HideIvaShells ? 0xFFu : 0xFFu & ~RaytracingScene.MaskIVA;
-            NativePlugin.SetShadowRayMask(nativeView, mask);
+            NativePlugin.SetViewRayMask(nativeView, mask);
         }
 
         void SetOcean()
@@ -996,9 +998,9 @@ namespace KSPRaytracing
             if (!internalSpace)
                 oceanInWorldFrame = OceanInWorld && body != null && body.ocean && Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1;
             if (oceanInWorldFrame && body != null)
-                NativePlugin.SetShadowOcean(nativeView, (Vector3)body.position, (float)body.Radius, ScattererOcean.WaterAlbedo);
+                NativePlugin.SetViewOcean(nativeView, (Vector3)body.position, (float)body.Radius, ScattererOcean.WaterAlbedo);
             else
-                NativePlugin.SetShadowOcean(nativeView, Vector3.zero, 0f, Color.black);
+                NativePlugin.SetViewOcean(nativeView, Vector3.zero, 0f, Color.black);
         }
 
         bool glassWanted; // this frame: on, with glass or water in view
@@ -1106,7 +1108,7 @@ namespace KSPRaytracing
 
             NativePlugin.SetGlassParams(nativeView, true, light.color * light.intensity, ReflectionsRays.MaxDistance, maxDistance); // mirrors: the reflections' length
             cb.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventGlass, (System.IntPtr)nativeView);
-            shadowCommandBuffer.SetGlobalInt(RTGlassAppliedProperty, 1);
+            rayCommandBuffer.SetGlobalInt(RTGlassAppliedProperty, 1);
 
             glassCommandBuffer.SetGlobalTexture(RTGlassOutputProperty, glassOutput);
             glassCommandBuffer.SetGlobalTexture(RTGlassPositionsProperty, glassPositions);
@@ -1178,42 +1180,42 @@ namespace KSPRaytracing
             environmentCubeScale = scale;
             if (cube == null && sky != GISkySource.ReflectionProbe)
             {
-                SetAmbientSH(shadowCommandBuffer, AmbientSH());
+                SetAmbientSH(rayCommandBuffer, AmbientSH());
                 if (Time.unscaledTime - lastAmbientLog > 10f)
                 {
                     lastAmbientLog = Time.unscaledTime;
                     Debug.Log("[KSPRaytracing] GI sky: Unity ambient " + $"{RenderSettings.ambientMode}, light {RenderSettings.ambientLight}, sky {RenderSettings.ambientSkyColor}, intensity {RenderSettings.ambientIntensity}, SH L0 ({RenderSettings.ambientProbe[0, 0]:F3}, {RenderSettings.ambientProbe[1, 0]:F3}, {RenderSettings.ambientProbe[2, 0]:F3})");
                 }
-                shadowCommandBuffer.Blit(null, giEnvironment, giMaterial, 2);
-                if (reflections) shadowCommandBuffer.Blit(null, reflectionEnvironment, giMaterial, 2);
+                rayCommandBuffer.Blit(null, giEnvironment, giMaterial, 2);
+                if (reflections) rayCommandBuffer.Blit(null, reflectionEnvironment, giMaterial, 2);
             }
             else if (cube != null)
             {
                 // A blurred level, about GIEnvironmentFaceSize px per face: one ray per pixel of a diffuse bounce, less noise
                 float mip = Mathf.Max(0f, Mathf.Log(Mathf.Max(cube.width, 1) / (float)Mathf.Max(GIEnvironmentFaceSize, 1), 2f));
-                shadowCommandBuffer.SetGlobalTexture(RTGIEnvironmentCubeProperty, cube);
-                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentScaleProperty, scale);
+                rayCommandBuffer.SetGlobalTexture(RTGIEnvironmentCubeProperty, cube);
+                rayCommandBuffer.SetGlobalFloat(RTGIEnvironmentScaleProperty, scale);
                 // The tiles: mip k of a 128 px face probe (Unity's roughness steps), offset for larger cubes
                 float tileOffset = Mathf.Max(0f, Mathf.Round(Mathf.Log(Mathf.Max(cube.width, 1) / (float)EnvironmentTileFace, 2f)));
-                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentTileMipOffsetProperty, tileOffset);
-                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMaxMipProperty, Mathf.Max(cube.mipmapCount - 1, 0));
+                rayCommandBuffer.SetGlobalFloat(RTGIEnvironmentTileMipOffsetProperty, tileOffset);
+                rayCommandBuffer.SetGlobalFloat(RTGIEnvironmentMaxMipProperty, Mathf.Max(cube.mipmapCount - 1, 0));
                 if (reflections)
                 {
                     // The reflections: the sharpest level
-                    shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, 0f);
-                    shadowCommandBuffer.Blit(null, reflectionEnvironment, giMaterial, 1);
+                    rayCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, 0f);
+                    rayCommandBuffer.Blit(null, reflectionEnvironment, giMaterial, 1);
                 }
-                shadowCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, Mathf.Min(mip, cube.mipmapCount - 1));
-                shadowCommandBuffer.Blit(null, giEnvironment, giMaterial, 1);
+                rayCommandBuffer.SetGlobalFloat(RTGIEnvironmentMipProperty, Mathf.Min(mip, cube.mipmapCount - 1));
+                rayCommandBuffer.Blit(null, giEnvironment, giMaterial, 1);
             }
             else
             {
-                shadowCommandBuffer.SetRenderTarget(giEnvironment);
-                shadowCommandBuffer.ClearRenderTarget(false, true, Color.black);
+                rayCommandBuffer.SetRenderTarget(giEnvironment);
+                rayCommandBuffer.ClearRenderTarget(false, true, Color.black);
                 if (reflections)
                 {
-                    shadowCommandBuffer.SetRenderTarget(reflectionEnvironment);
-                    shadowCommandBuffer.ClearRenderTarget(false, true, Color.black);
+                    rayCommandBuffer.SetRenderTarget(reflectionEnvironment);
+                    rayCommandBuffer.ClearRenderTarget(false, true, Color.black);
                 }
             }
 
@@ -1377,15 +1379,15 @@ namespace KSPRaytracing
             }
             else
             {
-                BindStructures(shadowCommandBuffer);
-                shadowCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTDebugOutputProperty, debugTexture);
-                shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTDebugProjectionProperty, projParams);
-                shadowCommandBuffer.SetRayTracingMatrixParam(rayTracingShader, RTDebugCameraToWorldProperty, cameraToWorld);
-                shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTDebugCameraPosProperty, camPosParam);
-                shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTDebugMaxDistanceProperty, DebugMaxDistance);
-                shadowCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
-                shadowCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
-                shadowCommandBuffer.DispatchRays(rayTracingShader, DebugRayGenName, (uint)width, (uint)height, 1, targetCamera);
+                BindStructures(rayCommandBuffer);
+                rayCommandBuffer.SetRayTracingTextureParam(rayTracingShader, RTDebugOutputProperty, debugTexture);
+                rayCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTDebugProjectionProperty, projParams);
+                rayCommandBuffer.SetRayTracingMatrixParam(rayTracingShader, RTDebugCameraToWorldProperty, cameraToWorld);
+                rayCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTDebugCameraPosProperty, camPosParam);
+                rayCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTDebugMaxDistanceProperty, DebugMaxDistance);
+                rayCommandBuffer.SetRayTracingVectorParam(rayTracingShader, RTShadowLightDirProperty, lightDir);
+                rayCommandBuffer.SetRayTracingFloatParam(rayTracingShader, RTShadowMaxDistanceProperty, maxDistance);
+                rayCommandBuffer.DispatchRays(rayTracingShader, DebugRayGenName, (uint)width, (uint)height, 1, targetCamera);
             }
 
             debugMaterial.SetTexture(RTDebugTextureProperty, debugTexture);
@@ -1423,29 +1425,29 @@ namespace KSPRaytracing
 
         void OnDestroy()
         {
-            if (shadowCommandBuffer == null) return; // destroyed in Start (unsupported)
+            if (rayCommandBuffer == null) return; // destroyed in Start (unsupported)
 
             ShadowMaskInjector.Deactivate();
 
             if (targetCamera != null)
             {
-                if (shadowBufferAttached) targetCamera.RemoveCommandBuffer(shadowCameraEvent, shadowCommandBuffer);
+                if (rayBufferAttached) targetCamera.RemoveCommandBuffer(rayCameraEvent, rayCommandBuffer);
                 if (forwardFadeAttached) targetCamera.RemoveCommandBuffer(ForwardFadeCameraEvent, forwardFadeCommandBuffer);
                 targetCamera.RemoveCommandBuffer(DebugCameraEvent, debugCommandBuffer);
                 targetCamera.RemoveCommandBuffer(GIResetCameraEvent, giResetCommandBuffer);
                 targetCamera.RemoveCommandBuffer(GlassCameraEvent, glassCommandBuffer);
             }
 
-            shadowCommandBuffer.Release();
+            rayCommandBuffer.Release();
             debugCommandBuffer.Release();
             forwardFadeCommandBuffer.Release();
             giResetCommandBuffer.Release();
             glassCommandBuffer.Release();
-            shadowCommandBuffer = null;
+            rayCommandBuffer = null;
 
             if (nativeView >= 0)
             {
-                NativePlugin.FreeShadowView(nativeView);
+                NativePlugin.FreeView(nativeView);
                 nativeView = -1;
                 NativeScene.RemoveUser();
             }

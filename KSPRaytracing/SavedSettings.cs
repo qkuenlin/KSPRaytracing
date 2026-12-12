@@ -46,7 +46,7 @@ namespace KSPRaytracing
             return (T)Convert.ChangeType(text, type, CultureInfo.InvariantCulture);
         }
 
-        static void AddRays(string prefix, RaytracedShadows.IndirectRays rays)
+        static void AddRays(string prefix, RaytracingCamera.IndirectRays rays)
         {
             Add(prefix + "MaxDistance", () => rays.MaxDistance, v => rays.MaxDistance = v);
             Add(prefix + "Split", () => rays.Split, v => rays.Split = v);
@@ -62,76 +62,76 @@ namespace KSPRaytracing
             if (entries.Count > 0) return;
 
             // Shadows
-            Add("shadows", () => RaytracedShadows.Enabled, v => RaytracedShadows.Enabled = v);
+            Add("shadows", () => RaytracingCamera.Enabled, v => RaytracingCamera.Enabled = v);
             Add("shadowCascadesReplaced", () => ShadowMaskInjector.Replace, v => ShadowMaskInjector.Replace = v);
-            Add("terminatorLift", () => RaytracedShadows.TerminatorLift, v => RaytracedShadows.TerminatorLift = v);
-            Add("sunSizeScale", () => RaytracedShadows.SunSizeScale, v => RaytracedShadows.SunSizeScale = v);
-            Add("shadowSamples", () => RaytracedShadows.ShadowSamples, v => RaytracedShadows.ShadowSamples = v);
+            Add("terminatorLift", () => RaytracingCamera.TerminatorLift, v => RaytracingCamera.TerminatorLift = v);
+            Add("sunSizeScale", () => RaytracingCamera.SunSizeScale, v => RaytracingCamera.SunSizeScale = v);
+            Add("shadowSamples", () => RaytracingCamera.ShadowSamples, v => RaytracingCamera.ShadowSamples = v);
             Add("shadowDenoiser", () => NativePlugin.Sigma, v => NativePlugin.Sigma = v);
             Add("sigmaPlaneDistanceSensitivity", () => NativePlugin.SigmaPlaneDistanceSensitivity, v => NativePlugin.SigmaPlaneDistanceSensitivity = v);
             Add("sigmaMaxStabilizedFrames", () => NativePlugin.SigmaMaxStabilizedFrames, v => NativePlugin.SigmaMaxStabilizedFrames = v);
             Add("sigmaDisocclusionThreshold", () => NativePlugin.SigmaDisocclusionThreshold, v => NativePlugin.SigmaDisocclusionThreshold = v);
 
             // RTGI
-            Add("rtgi", () => RaytracedShadows.ApplyGI, v => RaytracedShadows.ApplyGI = v);
-            Add("giResolution", () => RaytracedShadows.GIResolution, v => RaytracedShadows.GIResolution = v);
-            Add("giCheckerboard", () => RaytracedShadows.GICheckerboard, v => RaytracedShadows.GICheckerboard = v);
-            Add("giIVALightmap", () => RaytracedShadows.GIIVALightmap, v => RaytracedShadows.GIIVALightmap = v);
-            Add("giSceneryLightmap", () => RaytracedShadows.GISceneryLightmap, v => RaytracedShadows.GISceneryLightmap = v);
-            Add("giSceneryLightmapSources", () => RaytracedShadows.GISceneryLightmapSources, v => RaytracedShadows.GISceneryLightmapSources = v);
-            AddRays("giRays", RaytracedShadows.GIRays);
-            Add("giDenoiser", () => RaytracedShadows.GIDenoiser, v => RaytracedShadows.GIDenoiser = v);
-            Add("giAccumulatedFrames", () => RaytracedShadows.GIAccumulatedFrames, v => RaytracedShadows.GIAccumulatedFrames = v);
-            Add("giPrepassBlur", () => RaytracedShadows.GIPrepassBlur, v => RaytracedShadows.GIPrepassBlur = v);
-            Add("giAntilag", () => RaytracedShadows.GIAntilag, v => RaytracedShadows.GIAntilag = v);
+            Add("rtgi", () => RaytracingCamera.ApplyGI, v => RaytracingCamera.ApplyGI = v);
+            Add("giResolution", () => RaytracingCamera.GIResolution, v => RaytracingCamera.GIResolution = v);
+            Add("giCheckerboard", () => RaytracingCamera.GICheckerboard, v => RaytracingCamera.GICheckerboard = v);
+            Add("giIVALightmap", () => RaytracingCamera.GIIVALightmap, v => RaytracingCamera.GIIVALightmap = v);
+            Add("giSceneryLightmap", () => RaytracingCamera.GISceneryLightmap, v => RaytracingCamera.GISceneryLightmap = v);
+            Add("giSceneryLightmapSources", () => RaytracingCamera.GISceneryLightmapSources, v => RaytracingCamera.GISceneryLightmapSources = v);
+            AddRays("giRays", RaytracingCamera.GIRays);
+            Add("giDenoiser", () => RaytracingCamera.GIDenoiser, v => RaytracingCamera.GIDenoiser = v);
+            Add("giAccumulatedFrames", () => RaytracingCamera.GIAccumulatedFrames, v => RaytracingCamera.GIAccumulatedFrames = v);
+            Add("giPrepassBlur", () => RaytracingCamera.GIPrepassBlur, v => RaytracingCamera.GIPrepassBlur = v);
+            Add("giAntilag", () => RaytracingCamera.GIAntilag, v => RaytracingCamera.GIAntilag = v);
 
             // Reflections
-            Add("reflections", () => RaytracedShadows.ApplyReflections, v => RaytracedShadows.ApplyReflections = v);
-            Add("reflectionsResolution", () => RaytracedShadows.ReflectionsResolution, v => RaytracedShadows.ReflectionsResolution = v);
-            Add("reflectionsCheckerboard", () => RaytracedShadows.ReflectionsCheckerboard, v => RaytracedShadows.ReflectionsCheckerboard = v);
-            AddRays("reflectionsRays", RaytracedShadows.ReflectionsRays);
-            Add("reflectionsDenoiser", () => RaytracedShadows.ReflectionsDenoiser, v => RaytracedShadows.ReflectionsDenoiser = v);
-            Add("reflectionsAccumulatedFrames", () => RaytracedShadows.ReflectionsAccumulatedFrames, v => RaytracedShadows.ReflectionsAccumulatedFrames = v);
-            Add("reflectionsPrepassBlur", () => RaytracedShadows.ReflectionsPrepassBlur, v => RaytracedShadows.ReflectionsPrepassBlur = v);
-            Add("reflectionsAntilag", () => RaytracedShadows.ReflectionsAntilag, v => RaytracedShadows.ReflectionsAntilag = v);
-            Add("specularResolve", () => RaytracedShadows.SpecularResolve, v => RaytracedShadows.SpecularResolve = v);
-            Add("specularResolveStrength", () => RaytracedShadows.SpecularResolveStrength, v => RaytracedShadows.SpecularResolveStrength = v);
+            Add("reflections", () => RaytracingCamera.ApplyReflections, v => RaytracingCamera.ApplyReflections = v);
+            Add("reflectionsResolution", () => RaytracingCamera.ReflectionsResolution, v => RaytracingCamera.ReflectionsResolution = v);
+            Add("reflectionsCheckerboard", () => RaytracingCamera.ReflectionsCheckerboard, v => RaytracingCamera.ReflectionsCheckerboard = v);
+            AddRays("reflectionsRays", RaytracingCamera.ReflectionsRays);
+            Add("reflectionsDenoiser", () => RaytracingCamera.ReflectionsDenoiser, v => RaytracingCamera.ReflectionsDenoiser = v);
+            Add("reflectionsAccumulatedFrames", () => RaytracingCamera.ReflectionsAccumulatedFrames, v => RaytracingCamera.ReflectionsAccumulatedFrames = v);
+            Add("reflectionsPrepassBlur", () => RaytracingCamera.ReflectionsPrepassBlur, v => RaytracingCamera.ReflectionsPrepassBlur = v);
+            Add("reflectionsAntilag", () => RaytracingCamera.ReflectionsAntilag, v => RaytracingCamera.ReflectionsAntilag = v);
+            Add("specularResolve", () => RaytracingCamera.SpecularResolve, v => RaytracingCamera.SpecularResolve = v);
+            Add("specularResolveStrength", () => RaytracingCamera.SpecularResolveStrength, v => RaytracingCamera.SpecularResolveStrength = v);
 
             // Glass and water
-            Add("glassReflections", () => RaytracedShadows.GlassReflections, v => RaytracedShadows.GlassReflections = v);
-            Add("waterReflections", () => RaytracedShadows.OceanReflections, v => RaytracedShadows.OceanReflections = v);
-            Add("glassResolution", () => RaytracedShadows.GlassResolution, v => RaytracedShadows.GlassResolution = v);
-            Add("glassReflectance", () => RaytracedShadows.GlassReflectance, v => RaytracedShadows.GlassReflectance = v);
-            Add("waterReflectance", () => RaytracedShadows.WaterReflectance, v => RaytracedShadows.WaterReflectance = v);
+            Add("glassReflections", () => RaytracingCamera.GlassReflections, v => RaytracingCamera.GlassReflections = v);
+            Add("waterReflections", () => RaytracingCamera.OceanReflections, v => RaytracingCamera.OceanReflections = v);
+            Add("glassResolution", () => RaytracingCamera.GlassResolution, v => RaytracingCamera.GlassResolution = v);
+            Add("glassReflectance", () => RaytracingCamera.GlassReflectance, v => RaytracingCamera.GlassReflectance = v);
+            Add("waterReflectance", () => RaytracingCamera.WaterReflectance, v => RaytracingCamera.WaterReflectance = v);
 
             // Shading
             Add("ggxLights", () => DeferredLighting.GGXLights, v => DeferredLighting.GGXLights = v);
             Add("eonDiffuse", () => DeferredLighting.EonDiffuse, v => DeferredLighting.EonDiffuse = v);
-            Add("roughnessCurve", () => RaytracedShadows.RoughnessCurve, v => RaytracedShadows.RoughnessCurve = v);
-            Add("groundRoughnessCurve", () => RaytracedShadows.GroundRoughnessCurve, v => RaytracedShadows.GroundRoughnessCurve = v);
-            Add("windowMirrors", () => RaytracedShadows.WindowMirrors, v => RaytracedShadows.WindowMirrors = v);
-            Add("windowSmoothnessThreshold", () => RaytracedShadows.WindowSmoothnessThreshold, v => RaytracedShadows.WindowSmoothnessThreshold = v);
-            Add("windowAlbedoThreshold", () => RaytracedShadows.WindowAlbedoThreshold, v => RaytracedShadows.WindowAlbedoThreshold = v);
-            Add("giSpecular", () => RaytracedShadows.GISpecular, v => RaytracedShadows.GISpecular = v);
+            Add("roughnessCurve", () => RaytracingCamera.RoughnessCurve, v => RaytracingCamera.RoughnessCurve = v);
+            Add("groundRoughnessCurve", () => RaytracingCamera.GroundRoughnessCurve, v => RaytracingCamera.GroundRoughnessCurve = v);
+            Add("windowMirrors", () => RaytracingCamera.WindowMirrors, v => RaytracingCamera.WindowMirrors = v);
+            Add("windowSmoothnessThreshold", () => RaytracingCamera.WindowSmoothnessThreshold, v => RaytracingCamera.WindowSmoothnessThreshold = v);
+            Add("windowAlbedoThreshold", () => RaytracingCamera.WindowAlbedoThreshold, v => RaytracingCamera.WindowAlbedoThreshold = v);
+            Add("giSpecular", () => RaytracingCamera.GISpecular, v => RaytracingCamera.GISpecular = v);
 
             // RT world
-            Add("giSky", () => RaytracedShadows.GISky, v => RaytracedShadows.GISky = v);
-            Add("giMissAmbient", () => RaytracedShadows.GIMissAmbient, v => RaytracedShadows.GIMissAmbient = v);
-            Add("giMissAmbientBoostScale", () => RaytracedShadows.GIMissAmbientBoostScale, v => RaytracedShadows.GIMissAmbientBoostScale = v);
-            Add("giEnvironmentFaceSize", () => RaytracedShadows.GIEnvironmentFaceSize, v => RaytracedShadows.GIEnvironmentFaceSize = v);
+            Add("giSky", () => RaytracingCamera.GISky, v => RaytracingCamera.GISky = v);
+            Add("giMissAmbient", () => RaytracingCamera.GIMissAmbient, v => RaytracingCamera.GIMissAmbient = v);
+            Add("giMissAmbientBoostScale", () => RaytracingCamera.GIMissAmbientBoostScale, v => RaytracingCamera.GIMissAmbientBoostScale = v);
+            Add("giEnvironmentFaceSize", () => RaytracingCamera.GIEnvironmentFaceSize, v => RaytracingCamera.GIEnvironmentFaceSize = v);
             Add("lights", () => GILights.Enabled, v => GILights.Enabled = v);
-            Add("rangeFadeStart", () => RaytracedShadows.RangeFadeStart, v => RaytracedShadows.RangeFadeStart = v);
+            Add("rangeFadeStart", () => RaytracingCamera.RangeFadeStart, v => RaytracingCamera.RangeFadeStart = v);
             Add("nativeIncludeSkinned", () => NativeScene.IncludeSkinned, v => NativeScene.IncludeSkinned = v);
             Add("nativeSkinnedRefit", () => NativePlugin.SkinnedRefit, v => NativePlugin.SkinnedRefit = v);
             Add("editorSkinnedPerFrame", () => NativeScene.EditorSkinnedPerFrame, v => NativeScene.EditorSkinnedPerFrame = Mathf.Max(0, v));
             Add("includeWater", () => NativeScene.IncludeWater, v => NativeScene.IncludeWater = v);
-            Add("oceanInWorld", () => RaytracedShadows.OceanInWorld, v => RaytracedShadows.OceanInWorld = v);
+            Add("oceanInWorld", () => RaytracingCamera.OceanInWorld, v => RaytracingCamera.OceanInWorld = v);
             Add("parallaxMaxDistance", () => NativeScene.ParallaxMaxDistance, v => NativeScene.ParallaxMaxDistance = v);
             Add("parallaxClutterDistance", () => NativeScene.ParallaxClutterDistance, v => NativeScene.ParallaxClutterDistance = v);
             Add("parallaxMaxClutterInstances", () => NativeScene.ParallaxMaxClutterInstances, v => NativeScene.ParallaxMaxClutterInstances = v);
             Add("parallaxMinScatterSize", () => NativeScene.ParallaxMinScatterSize, v => NativeScene.ParallaxMinScatterSize = v);
             Add("parallaxMinScatterRange", () => NativeScene.ParallaxMinScatterRange, v => NativeScene.ParallaxMinScatterRange = v);
-            Add("maskBehindIVA", () => RaytracedShadows.MaskBehindIVA, v => RaytracedShadows.MaskBehindIVA = v);
+            Add("maskBehindIVA", () => RaytracingCamera.MaskBehindIVA, v => RaytracingCamera.MaskBehindIVA = v);
             Add("includeSkinned", () => RaytracingScene.IncludeSkinned, v => RaytracingScene.IncludeSkinned = v);           // Unity DXR mode
             Add("skinnedRefreshFrames", () => RaytracingScene.SkinnedRefreshFrames, v => RaytracingScene.SkinnedRefreshFrames = v);
 

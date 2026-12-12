@@ -5,7 +5,7 @@ using UnityEngine;
 
 namespace KSPRaytracing
 {
-    // Scatterer's own ocean reflections off while the RT water reflections replace them (RaytracedShadows.OceanReflections),
+    // Scatterer's own ocean reflections off while the RT water reflections replace them (RaytracingCamera.OceanReflections),
     // and its ocean SSR also while Deferred's SSR is off (DeferredSSR),
     // through reflection on Scatterer's (and Deferred's) internals, Scatterer's settings untouched (nothing saved):
     // - its sky reflections: the ocean material's SKY_REFLECTIONS_ON keyword, swapped for SKY_REFLECTIONS_OFF;

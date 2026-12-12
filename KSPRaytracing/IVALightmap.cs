@@ -5,7 +5,7 @@ namespace KSPRaytracing
 {
     // The IVA's baked lightmap, dimmed while the ray traced GI lights the IVA. KSP's InternalSpace materials (and
     // Deferred's replacements of them) emit lightmap.r * _LightColor1 + lightmap.g * _LightColor2: both colors are scaled
-    // by the fraction kept (RaytracedShadows.GIIVALightmap) on the interiors' materials, and put back one frame after the
+    // by the fraction kept (RaytracingCamera.GIIVALightmap) on the interiors' materials, and put back one frame after the
     // GI stops lighting the IVA. The materials can be shared with KSP's prefabs: their original colors are kept until
     // they're restored, so nothing stays dimmed.
     public static class IVALightmap

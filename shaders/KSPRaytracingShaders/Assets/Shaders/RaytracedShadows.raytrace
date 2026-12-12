@@ -54,7 +54,7 @@ bool AnyHit(float3 origin, float3 direction, float tMin, float tMax)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Shadows: one hard shadow ray per pixel, from the world positions written by RTShadowInputs.shader.
+// Shadows: one hard shadow ray per pixel, from the world positions written by RayInputs.shader.
 
 Texture2D<float4> _RTShadowInput;     // xyz = biased world position, w = 1 if valid surface, 0 for sky
 RWTexture2D<float> _RTShadowMask;     // 1 = lit, 0 = shadowed

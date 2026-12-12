@@ -129,7 +129,7 @@ void main(uint3 id : SV_DispatchThreadID)
             motion = float3((prevClip.xy / prevClip.w * 0.5 + 0.5) - uv, prevClip.w - eyeDepth);
     }
 
-    // A NaN or zero normal (a G-buffer normal of 0: ShadowInputs' normalize of it, seen in the VAB) or a NaN motion would
+    // A NaN or zero normal (a G-buffer normal of 0: RayInputs' normalize of it, seen in the VAB) or a NaN motion would
     // spread through SIGMA's blur and stay in its history: every still pixel black, only the moving ones (whose history
     // is rejected) left
     if (!all(isfinite(motion))) motion = 0.0;
@@ -137,7 +137,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 normal = guide.w > 0.0 && normalLength > 1e-8 && isfinite(normalLength) ? guide.xyz * rsqrt(normalLength) : -ray.Direction;
 
     OutViewZ[pixel] = eyeDepth;
-    // ShadowInputs' guide w = 1 + smoothness: NRD's linear roughness is Unity's perceptual roughness (1 - smoothness)
+    // RayInputs' guide w = 1 + smoothness: NRD's linear roughness is Unity's perceptual roughness (1 - smoothness)
     // Water: fully smooth (WaterSurfaceAt, AlphaTest.hlsli: its G-buffer smoothness is the one below it)
     float roughness = water ? 0.0 : guide.w > 0.0 ? saturate(2.0 - guide.w) : 1.0;
     OutNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, roughness, 0.0);

@@ -24,7 +24,7 @@ struct Constants
     float3 lightDir;        // towards the light
     float maxDistance;      // primary rays
     float shadowMaxDistance;
-    uint mode;              // RaytracedShadows.WorldDebugMode
+    uint mode;              // RaytracingCamera.WorldDebugMode
     uint width;
     uint height;
     uint lightCount;        // point and spot lights (Lights.hlsli)

@@ -1,13 +1,13 @@
-// The G-buffer's smoothness as KSPRaytracing's passes read it (RaytracedShadows sets the globals before each camera
+// The G-buffer's smoothness as KSPRaytracing's passes read it (RaytracingCamera sets the globals before each camera
 // renders): the G-buffer itself is left as Deferred's shaders wrote it, every reader applies the same remap, so the RT
-// reflections (ShadowInputs' guides), the GGX lights (DeferredShading.shader) and the reflections pass
+// reflections (RayInputs' guides), the GGX lights (DeferredShading.shader) and the reflections pass
 // (DeferredReflections.shader) agree.
-// - Roughness curve (RaytracedShadows.RoughnessCurve): perceptual roughness' = roughness ^ _RTRoughnessCurve (above 1:
+// - Roughness curve (RaytracingCamera.RoughnessCurve): perceptual roughness' = roughness ^ _RTRoughnessCurve (above 1:
 //   smoother; Deferred's conversion from KSP's shininess leaves most parts rough). 0 (not set yet): unchanged.
-// - The ground's own curve (RaytracedShadows.GroundRoughnessCurve, _RTGroundRoughnessCurve) where _RTGroundMask is set:
-//   Deferred's terrain shaders' stencil (2), copied into the mask after the G-buffer (ShadowInputs pass 4; with a uv
+// - The ground's own curve (RaytracingCamera.GroundRoughnessCurve, _RTGroundRoughnessCurve) where _RTGroundMask is set:
+//   Deferred's terrain shaders' stencil (2), copied into the mask after the G-buffer (RayInputs pass 4; with a uv
 //   only, the readers that have one).
-// - Hull windows as mirrors (RaytracedShadows.WindowMirrors, _RTWindowEnabled, the flight camera): the parts' windows
+// - Hull windows as mirrors (RaytracingCamera.WindowMirrors, _RTWindowEnabled, the flight camera): the parts' windows
 //   are areas of their opaque texture, recognised by their values only: very smooth and dark. Smoothness above
 //   _RTWindowSmoothness with the albedo's luminance below _RTWindowAlbedo goes to 1 (soft edges over 0.05 of each),
 //   tested before the curve.
@@ -18,7 +18,7 @@ float _RTRoughnessCurve;
 float _RTWindowEnabled;
 float _RTWindowSmoothness;
 float _RTWindowAlbedo;
-sampler2D _RTGroundMask;       // 1 on the ground (ShadowInputs pass 4), this camera's
+sampler2D _RTGroundMask;       // 1 on the ground (RayInputs pass 4), this camera's
 float _RTGroundMaskOn;         // 1: _RTGroundMask is this camera's
 float _RTGroundRoughnessCurve; // the ground's curve (0: the parts')
 

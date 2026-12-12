@@ -1,6 +1,6 @@
 // Ray traced sun shadows (docs/D3D12Interop.md): shadow rays with inline RayQuery against the native scene's TLAS,
 // spread over the sun's disc (soft shadows: samples per pixel directions in the cone of the sun's apparent size, a new
-// random pattern every frame, not denoised yet). Input: world space ray origins from KSPRaytracing/ShadowInputs (biased along the normal and
+// random pattern every frame, not denoised yet). Input: world space ray origins from KSPRaytracing/RayInputs (biased along the normal and
 // towards the light, w = linear view depth, 0 on sky). Output: shadow mask (1 = lit, 0 = shadowed) for ShadowMaskInjector.
 // SIGMA mode (FlagSigma): one ray per pixel to a random point of the sun's disc, closest occluder, and the penumbra
 // for NRD SIGMA (SIGMA_FrontEnd_PackPenumbra) in Penumbra; the mask gets the raw ray until SIGMA writes it. As NRD
@@ -13,7 +13,7 @@
 Texture2D<float4> Input : register(t0);
 RaytracingAccelerationStructure Scene : register(t1);
 Texture2D<float2> BlueNoise : register(t4); // 64x64 tile, two independent channels
-Texture2D<float4> Guide : register(t5);     // world normals (ShadowInputs pass 1), w = 0 on sky; with FlagGuide
+Texture2D<float4> Guide : register(t5);     // world normals (RayInputs pass 1), w = 0 on sky; with FlagGuide
 RWTexture2D<float> Mask : register(u0);
 RWTexture2D<float> Penumbra : register(u1);
 

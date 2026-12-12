@@ -7,10 +7,10 @@
 //            composite applies the environment BRDF), denoised by ReLAX specular. Water (WaterSurfaceAt,
 //            AlphaTest.hlsli): fully smooth, whatever the G-buffer says.
 //   MIRROR   Glass mirror reflections (the helmets' visors, the IVA windows: transparent, not in the G-buffer): Input and
-//            Guide are Unity's glass G-buffer (RaytracedShadows' glass pass: world positions, w = 1 on glass; normals
+//            Guide are Unity's glass G-buffer (RaytracingCamera' glass pass: world positions, w = 1 on glass; normals
 //            facing the camera), one exact mirror ray per pixel at the render resolution, every light summed (no
 //            noise), never denoised: rgb = the mirrored radiance, w = 1 on glass. The composite applies the Fresnel.
-//   DEBUG    (with DIFFUSE or SPECULAR) the diagnostic views (RaytracedShadows.GIDebugMode, Mode*) and the invalid values in
+//   DEBUG    (with DIFFUSE or SPECULAR) the diagnostic views (RaytracingCamera.GIDebugMode, Mode*) and the invalid values in
 //            magenta; without it the mode is ignored: always the result.
 // A hit is lit by the sun (ray traced shadow) plus its own emission, one of the point and spot lights (picked by its
 // unshadowed contribution, ray traced shadow) and the environment's prefiltered levels (diffuse and specular, no
@@ -44,11 +44,11 @@
 #include "NRD.hlsli"
 #include "Sampling.hlsli"
 
-Texture2D<float4> Input : register(t0);         // the shadow pass's ray origins (ShadowInputs pass 0), w = 0 on sky
+Texture2D<float4> Input : register(t0);         // the shadow pass's ray origins (RayInputs pass 0), w = 0 on sky
 RaytracingAccelerationStructure Scene : register(t1);
 #include "Lights.hlsli"
 #include "Ocean.hlsli"
-Texture2D<float4> Guide : register(t4);         // world normals (ShadowInputs pass 1), w = 1 + smoothness, 0 on sky
+Texture2D<float4> Guide : register(t4);         // world normals (RayInputs pass 1), w = 1 + smoothness, 0 on sky
 Texture2D<float2> BlueNoise : register(t5);     // 64x64 tile, two independent channels
 Texture2D<float4> Environment : register(t7);   // lat-long, u = atan2(x, z), v = asin(y) (bottom row first), with the
                                                 // hits' prefiltered tiles (GIDebug.shader pass 1's layout)
@@ -82,7 +82,7 @@ struct Constants
     uint width;
     uint height;
     uint frame;         // varies the random pattern
-    uint mode;          // RaytracedShadows.GIDebugMode (DEBUG)
+    uint mode;          // RaytracingCamera.GIDebugMode (DEBUG)
     uint flags;         // Flag*
     uint lightCount;
     uint scale;         // render pixels per traced pixel, per axis (1: full resolution)
@@ -109,14 +109,14 @@ static const uint FlagReblur = 16; // ReBLUR's packing instead of ReLAX's (with 
 static const uint SsEnabled = 1;   // ssFlags: screen space trace before the ray tracing (PASS_TRACE)
 static const uint SsEmission = 2;  // its hits' emission from a short ray at the hit (the G-buffer has none)
 
-// The split passes' diagnostic (RaytracedShadows.GIDebugMode.ScreenTrace, any permutation): what each pixel's ray hit
+// The split passes' diagnostic (RaytracingCamera.GIDebugMode.ScreenTrace, any permutation): what each pixel's ray hit
 static const uint ModeScreenTrace = 10;
 
 // ReBLUR's hit distance normalization: keep in sync with Denoiser.h's ReblurHitDist* (ReblurSettings::hitDistanceParameters)
 static const float3 ReblurHitDistParams = float3(3.0, 0.1, 20.0);
 
 #if DEBUG
-// Diagnostics (RaytracedShadows.GIDebugMode): what the result is made of
+// Diagnostics (RaytracingCamera.GIDebugMode): what the result is made of
 static const uint ModeResult = 0;
 static const uint ModeHits = 1;        // hit: green, darker with distance (1 km black); miss: blue
 static const uint ModeHitAlbedo = 2;   // albedo of the surface hit, black on miss
@@ -358,7 +358,7 @@ float3 ShadeHit(Surface surface, float3 origin, float3 direction, float t, float
 #endif
 }
 
-// The split pipeline (PASS_TRACE then PASS_SHADE, RaytracedShadows.SplitIndirect): the trace pass stores what it found
+// The split pipeline (PASS_TRACE then PASS_SHADE, RaytracingCamera.SplitIndirect): the trace pass stores what it found
 // per traced pixel in the hit record, the shade pass lights it. HitA: the ray's direction, w = the hit's distance
 // (HitMiss: missed, HitNone: nothing traced, the pixel already written). HitB, HitC: the hit's surface, halves.
 static const float HitMiss = -1.0;

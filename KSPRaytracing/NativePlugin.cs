@@ -73,11 +73,11 @@ namespace KSPRaytracing
         delegate void SetSkinnedRefitFn([MarshalAs(UnmanagedType.I1)] bool enabled);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate void SetShadowViewFn(int view, IntPtr inputTexture, IntPtr maskTexture, IntPtr guideTexture);
+        delegate void SetViewFn(int view, IntPtr inputTexture, IntPtr maskTexture, IntPtr guideTexture);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        delegate void SetShadowCameraFn(int view, [In] float[] projection, [In] float[] cameraPos, [In] float[] cameraToWorld, [In] float[] viewProj);
-        delegate void SetShadowOceanFn(int view, float centerX, float centerY, float centerZ, float radius, float r, float g, float b);
+        delegate void SetViewCameraFn(int view, [In] float[] projection, [In] float[] cameraPos, [In] float[] cameraToWorld, [In] float[] viewProj);
+        delegate void SetViewOceanFn(int view, float centerX, float centerY, float centerZ, float radius, float r, float g, float b);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetGuideDebugModeFn(int mode);
@@ -195,14 +195,14 @@ namespace KSPRaytracing
         static GetStatsFn getStats;
         static SetDebugLayerFn setDebugLayer;
         static SetSkinnedRefitFn setSkinnedRefit;
-        static SetShadowViewFn setShadowView;
+        static SetViewFn setView;
         static SetShadowParamsFn setShadowParams;
-        static SetShadowCameraFn setShadowCamera;
-        static SetShadowOceanFn setShadowOcean;
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowRayMaskFn(int view, int mask);
-        static SetShadowRayMaskFn setShadowRayMask;
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CommitShadowFrameFn(int view);
-        static CommitShadowFrameFn commitShadowFrame;
+        static SetViewCameraFn setViewCamera;
+        static SetViewOceanFn setViewOcean;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetViewRayMaskFn(int view, int mask);
+        static SetViewRayMaskFn setViewRayMask;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CommitViewFrameFn(int view);
+        static CommitViewFrameFn commitViewFrame;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowStabilizationFn(int view, int frames);
         static SetShadowStabilizationFn setShadowStabilization;
 
@@ -259,10 +259,10 @@ namespace KSPRaytracing
         public static IntPtr RenderEventAndDataFunc { get; private set; }
 
         // Keep in sync with RenderEvent in Plugin.cpp
-        public const int RenderEventShadows = 2; // with data: shadow view index
+        public const int RenderEventView = 2; // with data: view index
         public const int RenderEventShutdown = 3;
         public const int RenderEventReloadShaders = 4;
-        public const int RenderEventGlass = 5; // with data: shadow view index (after its shadow event)
+        public const int RenderEventGlass = 5; // with data: view index (after its shadow event)
         public const int RenderEventFsr = 6;   // the FSR upscale (FsrUpscaler), after the main camera
 
         // Reads the native shaders again (PluginData/Shaders/*.cso, embedded copies otherwise) on the render thread
@@ -279,9 +279,9 @@ namespace KSPRaytracing
         const int ShutdownFrames = 10;
         public static bool ShuttingDown => !Initialized && Time.frameCount - shutdownFrame < ShutdownFrames;
 
-        // Keep in sync with MaxShadowViews in Plugin.cpp
-        const int MaxShadowViews = 8;
-        static readonly bool[] shadowViewsUsed = new bool[MaxShadowViews];
+        // Keep in sync with MaxViews in Plugin.cpp
+        const int MaxViews = 8;
+        static readonly bool[] shadowViewsUsed = new bool[MaxViews];
 
         public static bool Load()
         {
@@ -310,12 +310,12 @@ namespace KSPRaytracing
             getStats = GetExport<GetStatsFn>(module, "KSPRT_GetStats");
             setDebugLayer = GetExport<SetDebugLayerFn>(module, "KSPRT_SetDebugLayer");
             setSkinnedRefit = GetExport<SetSkinnedRefitFn>(module, "KSPRT_SetSkinnedRefit");
-            setShadowView = GetExport<SetShadowViewFn>(module, "KSPRT_SetShadowView");
+            setView = GetExport<SetViewFn>(module, "KSPRT_SetView");
             setShadowParams = GetExport<SetShadowParamsFn>(module, "KSPRT_SetShadowParams");
-            setShadowCamera = GetExport<SetShadowCameraFn>(module, "KSPRT_SetShadowCamera");
-            setShadowOcean = GetExport<SetShadowOceanFn>(module, "KSPRT_SetShadowOcean");
-            setShadowRayMask = GetExport<SetShadowRayMaskFn>(module, "KSPRT_SetShadowRayMask");
-            commitShadowFrame = GetExport<CommitShadowFrameFn>(module, "KSPRT_CommitShadowFrame");
+            setViewCamera = GetExport<SetViewCameraFn>(module, "KSPRT_SetViewCamera");
+            setViewOcean = GetExport<SetViewOceanFn>(module, "KSPRT_SetViewOcean");
+            setViewRayMask = GetExport<SetViewRayMaskFn>(module, "KSPRT_SetViewRayMask");
+            commitViewFrame = GetExport<CommitViewFrameFn>(module, "KSPRT_CommitViewFrame");
             setShadowStabilization = GetExport<SetShadowStabilizationFn>(module, "KSPRT_SetShadowStabilization");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
             setSigma = GetExport<SetSigmaFn>(module, "KSPRT_SetSigma");
@@ -365,7 +365,7 @@ namespace KSPRaytracing
             var getRenderEventAndDataFunc = GetExport<GetRenderEventFuncFn>(module, "KSPRT_GetRenderEventAndDataFunc");
 
             Loaded = initialize != null && getStatus != null && shutdown != null && popLog != null &&
-                     setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setShadowView != null && setShadowParams != null && setShadowCamera != null && setGuideDebugMode != null && setSigma != null && setSigmaSettings != null &&
+                     setTime != null && getStats != null && setDebugLayer != null && setSkinnedRefit != null && setView != null && setShadowParams != null && setViewCamera != null && setGuideDebugMode != null && setSigma != null && setSigmaSettings != null &&
                      registerMesh != null && registerTexture != null && replaceMesh != null && registerMaterialSet != null && registerScatterGroup != null && setScatterMinSize != null && setCameraPosition != null && setClutterLimit != null && setClutterDistance != null && releaseMesh != null && setInstances != null && getTlasInput != null && setDebugView != null && setDebugParams != null && setGIView != null && setGIParams != null &&
                      registerSkinnedMesh != null && createSkinnedInstance != null && setSkinnedPose != null &&
                      getRenderEventFunc != null && getRenderEventAndDataFunc != null;
@@ -434,9 +434,9 @@ namespace KSPRaytracing
         }
 
         // Shadow views: one per camera, -1 when all are taken
-        public static int AllocateShadowView()
+        public static int AllocateView()
         {
-            for (int i = 0; i < MaxShadowViews; i++)
+            for (int i = 0; i < MaxViews; i++)
             {
                 if (!shadowViewsUsed[i])
                 {
@@ -447,10 +447,10 @@ namespace KSPRaytracing
             return -1;
         }
 
-        public static void FreeShadowView(int view)
+        public static void FreeView(int view)
         {
-            if (view < 0 || view >= MaxShadowViews) return;
-            SetShadowView(view, null, null, null);
+            if (view < 0 || view >= MaxViews) return;
+            SetView(view, null, null, null);
             SetDebugView(view, null);
             SetGIView(view, null, null);
             SetReflectionView(view, null, null);
@@ -460,10 +460,10 @@ namespace KSPRaytracing
 
         // Ray origins (ARGBFloat) and mask (R8) of a view, picked up at its next shadow event. Call again when they're
         // recreated.
-        public static void SetShadowView(int view, RenderTexture input, RenderTexture mask, RenderTexture guide)
+        public static void SetView(int view, RenderTexture input, RenderTexture mask, RenderTexture guide)
         {
             if (!Initialized) return;
-            setShadowView(view, input != null ? input.GetNativeTexturePtr() : IntPtr.Zero, mask != null ? mask.GetNativeTexturePtr() : IntPtr.Zero,
+            setView(view, input != null ? input.GetNativeTexturePtr() : IntPtr.Zero, mask != null ? mask.GetNativeTexturePtr() : IntPtr.Zero,
                           guide != null ? guide.GetNativeTexturePtr() : IntPtr.Zero);
         }
 
@@ -578,7 +578,7 @@ namespace KSPRaytracing
         }
 
         // Screen space trace before the ray tracing (the split trace pass) of the RTGI or the reflections
-        public static void SetScreenTrace(bool reflections, RaytracedShadows.IndirectRays rays)
+        public static void SetScreenTrace(bool reflections, RaytracingCamera.IndirectRays rays)
         {
             if (Initialized && setScreenTrace != null)
                 setScreenTrace(reflections ? 1 : 0, rays.ScreenTrace ? 1 : 0, rays.ScreenTraceSteps, rays.ScreenTraceMaxDistance,
@@ -654,33 +654,33 @@ namespace KSPRaytracing
 
         // Camera of a shadow view for the denoiser guides, every frame
         static readonly float[] cameraProjection = new float[4], cameraPosition = new float[4], cameraRotation = new float[9], cameraViewProj = new float[16];
-        public static void SetShadowCamera(int view, Camera camera) => SetShadowCamera(view, camera, Matrix4x4.identity);
+        public static void SetViewCamera(int view, Camera camera) => SetViewCamera(view, camera, Matrix4x4.identity);
 
-        // The data of this frame's RenderEventShadows: the view, with a snapshot of the parameters and camera set so far
+        // The data of this frame's RenderEventView: the view, with a snapshot of the parameters and camera set so far
         // (read on the render thread, possibly after the main thread set the next frame's)
-        public static System.IntPtr CommitShadowFrame(int view)
+        public static System.IntPtr CommitViewFrame(int view)
         {
-            int slot = Initialized && commitShadowFrame != null ? commitShadowFrame(view) : -1;
+            int slot = Initialized && commitViewFrame != null ? commitViewFrame(view) : -1;
             return (System.IntPtr)(view + (slot >= 0 ? (slot + 1) << 8 : 0));
         }
 
         // Scatterer's ocean hit by the view's rays (Ocean.hlsli): the body's center in the ray traced world, the sea level
         // radius (0: none), the water's albedo (gamma space)
         // The instances the view's rays see (RaytracingScene.Mask*), 0xFF everything
-        public static void SetShadowRayMask(int view, uint mask)
+        public static void SetViewRayMask(int view, uint mask)
         {
-            if (!Initialized || setShadowRayMask == null) return;
-            setShadowRayMask(view, (int)(mask & 0xFF));
+            if (!Initialized || setViewRayMask == null) return;
+            setViewRayMask(view, (int)(mask & 0xFF));
         }
 
-        public static void SetShadowOcean(int view, Vector3 center, float radius, Color albedo)
+        public static void SetViewOcean(int view, Vector3 center, float radius, Color albedo)
         {
-            if (!Initialized || setShadowOcean == null) return;
-            setShadowOcean(view, center.x, center.y, center.z, radius, albedo.r, albedo.g, albedo.b);
+            if (!Initialized || setViewOcean == null) return;
+            setViewOcean(view, center.x, center.y, center.z, radius, albedo.r, albedo.g, albedo.b);
         }
 
         // spaceToWorld: from the camera's space to the world (IVA: KSP's internal space), identity otherwise
-        public static void SetShadowCamera(int view, Camera camera, Matrix4x4 spaceToWorld)
+        public static void SetViewCamera(int view, Camera camera, Matrix4x4 spaceToWorld)
         {
             if (!Initialized) return;
 
@@ -697,7 +697,7 @@ namespace KSPRaytracing
                 for (int column = 0; column < 4; column++)
                     cameraViewProj[row * 4 + column] = vp[row, column];
 
-            setShadowCamera(view, cameraProjection, cameraPosition, cameraRotation, cameraViewProj);
+            setViewCamera(view, cameraProjection, cameraPosition, cameraRotation, cameraViewProj);
         }
 
         // Shadow rays in SIGMA mode: one ray per pixel, closest occluder, penumbra for the denoiser

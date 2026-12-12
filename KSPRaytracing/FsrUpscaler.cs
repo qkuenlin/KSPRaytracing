@@ -104,7 +104,7 @@ namespace KSPRaytracing
         // The frame's cameras and textures, after KSP's own camera work
         void LateUpdate()
         {
-            bool wanted = Mode == Upscaler.FSR && NativePlugin.FsrAvailable && !RaytracedShadows.Suspended &&
+            bool wanted = Mode == Upscaler.FSR && NativePlugin.FsrAvailable && !RaytracingCamera.Suspended &&
                           ShaderLoader.Find("KSPRaytracing/FsrInputs") != null;
             Camera main = wanted ? FindMainCamera() : null;
             RestoreCameras();

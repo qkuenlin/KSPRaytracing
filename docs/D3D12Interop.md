@@ -11,7 +11,7 @@ objects, driver crashes on mesh swaps). The Unity DXR backend (`-force-d3d12`, `
 Unity (D3D11), Camera 00                     Native plugin (own D3D12 device, same adapter)
 -----------------------------                -----------------------------------------------
 BeforeLighting (deferred) / AfterDepthTexture (forward):
-  Blit ray origins (ShadowInputs) -> RT
+  Blit ray origins (RayInputs) -> RT
   plugin event (view index):
     staging copies of new meshes, Map DO_NOT_WAIT on earlier ones
     CopyResource RT -> shared input

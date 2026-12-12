@@ -2,7 +2,7 @@
 // Standard (Specular setup) on the glass (the kerbals' visors) while "GGX lights" is on (GlassShading.cs swaps the
 // shader, keeping the material's properties): Standard's Transparent mode (premultiplied: the highlights and the
 // reflection aren't faded by the alpha). The reflection probe's specular is left out where the RT glass reflections
-// replace it (_RTGlassApplied, set per camera by RaytracedShadows: GlassComposite.shader adds them after this pass).
+// replace it (_RTGlassApplied, set per camera by RaytracingCamera: GlassComposite.shader adds them after this pass).
 Shader "KSPRaytracing/GlassGGX"
 {
     Properties

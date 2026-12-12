@@ -422,7 +422,7 @@ namespace KSPRaytracing
         static int users, lastUpdateFrame = -1, lastScanFrame = -1000, lastLogFrame = -1000, scanCount, nextMeshId = 1;
         static readonly System.Diagnostics.Stopwatch stopwatch = new System.Diagnostics.Stopwatch();
 
-        // Glass (transparent: not traced), drawn into RT glass reflections' own G-buffer (RaytracedShadows), from the
+        // Glass (transparent: not traced), drawn into RT glass reflections' own G-buffer (RaytracingCamera), from the
         // candidates of each finished scan: renderers with at least one material of a glass shader (GlassShaders)
         public static readonly List<Renderer> GlassRenderers = new List<Renderer>();
         // (Settings.glassShaders: KSP's translucent ones, Unity's Standard of the kerbals' visors, the legacy transparent ones of

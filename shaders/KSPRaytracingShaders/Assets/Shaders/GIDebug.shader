@@ -1,4 +1,4 @@
-// GI debug view (RaytracedShadows.GIDebugView, native mode).
+// GI debug view (RaytracingCamera.GIDebugView, native mode).
 // Pass 0: displays the output of IndirectRays.hlsl: rgb = the radiance of one cosine distributed ray from each pixel,
 //         w = 0 on sky (dark blue, or left as is with _RTGIOverlay: the IVA camera over the flight camera's view), times
 //         the exposure.
@@ -92,7 +92,7 @@ Shader "KSPRaytracing/GIDebug"
 
             #include "UnityCG.cginc"
 
-            // unity_SHAr..unity_SHC layout, from RaytracedShadows.SetAmbientSH
+            // unity_SHAr..unity_SHC layout, from RaytracingCamera.SetAmbientSH
             float4 _RTGISHAr, _RTGISHAg, _RTGISHAb, _RTGISHBr, _RTGISHBg, _RTGISHBb, _RTGISHC;
 
             float4 frag (v2f_img i) : SV_Target

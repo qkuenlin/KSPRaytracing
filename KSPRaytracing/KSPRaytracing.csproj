@@ -58,7 +58,7 @@
     <Compile Include="Utils.cs" />
     <Compile Include="RaytracingScene.cs" />
     <Compile Include="SceneSources.cs" />
-    <Compile Include="RaytracedShadows.cs" />
+    <Compile Include="RaytracingCamera.cs" />
     <Compile Include="ShadowMaskInjector.cs" />
     <Compile Include="RTWorldDebugOverlay.cs" />
     <Compile Include="NativePlugin.cs" />

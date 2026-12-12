@@ -57,7 +57,7 @@ sampler2D _RTReflectionTexture;
 #include "RTRange.cginc" // faded out towards the RT world's range
 int useRTReflectionsOnCurrentCamera;
 
-// Debug (RaytracedShadows.ReflectionsPassDebug): where this pass runs, red: the GI applied (its w > 0), green: the GI's
+// Debug (RaytracingCamera.ReflectionsPassDebug): where this pass runs, red: the GI applied (its w > 0), green: the GI's
 // range weight, blue: the G-buffer's albedo; added over the render
 float _RTReflectionsPassDebug;
 

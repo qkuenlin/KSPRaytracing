@@ -130,10 +130,10 @@ namespace KSPRaytracing
             if (frame == Time.frameCount) return;
             frame = Time.frameCount;
             reflections.Update(want);
-            bool ggx = GGXLights && RaytracedShadows.Active;
+            bool ggx = GGXLights && RaytracingCamera.Active;
             Shader.SetGlobalFloat(RTEonDiffuseProperty, EonDiffuse ? 1f : 0f);
             Shader.SetGlobalFloat(RTGGXLightsProperty, GGXLights ? 1f : 0f);
-            shading.Update(ggx || (EonDiffuse && RaytracedShadows.Active));
+            shading.Update(ggx || (EonDiffuse && RaytracingCamera.Active));
             UpdateGlass(ggx);
         }
     }

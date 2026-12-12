@@ -3,17 +3,17 @@
 // terminator of coarse curved meshes also lifted off the flat triangle (TerminatorLift below).
 // Pass 1, guides for the native passes (NRD, RTGI, RT reflections): world space normal, w = 1 + smoothness (0 on sky;
 // smoothness from the gbuffer in deferred rendering, 0 in forward).
-// Pass 2, the IVA camera's coverage (RaytracedShadows.MaskBehindIVA): 1 where the cockpit covers the pixel and every
+// Pass 2, the IVA camera's coverage (RaytracingCamera.MaskBehindIVA): 1 where the cockpit covers the pixel and every
 // pixel within _RTIVAMaskErode of it (a margin for the head moving: read by the flight cameras the next frame), else 0.
 // The flight cameras read it as sky (_RTIVAMaskOn): no shadow, GI or reflection rays, skipped by the denoisers.
-// Pass 3, pass 2's debug view (RaytracedShadows.ShowIVAMask), over the IVA camera's image: red where the outside isn't
+// Pass 3, pass 2's debug view (RaytracingCamera.ShowIVAMask), over the IVA camera's image: red where the outside isn't
 // traced, yellow on the cockpit's margin (the outside traced behind it), the windows untinted.
 // Pass 4, the ground mask (SmoothnessRemap.cginc's ground curve): 1 where the stencil holds Deferred's terrain shaders'
 // value (2, in its low bits), drawn into a cleared mask with the camera's depth-stencil bound (deferred only).
-// Pass 5, pass 4's debug view (RaytracedShadows.ShowGroundMask): the ground tinted green.
+// Pass 5, pass 4's debug view (RaytracingCamera.ShowGroundMask): the ground tinted green.
 // Normals come from the gbuffer in deferred rendering (rotated from the camera's space: internal space for the IVA
 // camera), and are reconstructed from neighbouring depths in forward.
-Shader "KSPRaytracing/ShadowInputs"
+Shader "KSPRaytracing/RayInputs"
 {
     CGINCLUDE
             #include "UnityCG.cginc"

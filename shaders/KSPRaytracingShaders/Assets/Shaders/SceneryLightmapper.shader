@@ -2,7 +2,7 @@
 // interiors, while the ray traced GI is applied there (SceneryLightmapper.cs swaps the shader, the materials keep their
 // properties). KSP's shader is forward only (Deferred has no replacement): those interiors wrote no G-buffer, so the
 // RT passes read a cleared normal and the GI and reflections couldn't be applied to them.
-// - Unity's baked lightmaps (non-directional) as KSP's, scaled by _RTSceneryLightmapKept (RaytracedShadows: the GI
+// - Unity's baked lightmaps (non-directional) as KSP's, scaled by _RTSceneryLightmapKept (RaytracingCamera: the GI
 //   lights them instead, the baked light isn't counted twice; 1 where the GI isn't applied), whole where it's brighter
 //   than _RTSceneryLightmapSources (the windows and the lamps baked in: light sources the RT world lacks).
 // - Specular as Deferred's replacements (LegacyToStandard): _SpecColor and _Shininess when the material has them, else

@@ -1,13 +1,13 @@
 // Displays the output of DebugRayGen (RaytracedShadows.raytrace): what the ray tracing world contains.
 // Normals are reconstructed from neighbouring hit distances (there are no closest-hit shaders, see the raytrace file).
-// Modes (RaytracedShadows.WorldDebugMode):
+// Modes (RaytracingCamera.WorldDebugMode):
 //   0-5 Lit, Albedo, SmoothNormals, Emissive, Specular, Smoothness: the color the native plugin packed in z (RGB8, r in
 //       the low byte), as is
 //   6 Distance     log scale grayscale with 10x bands
 //   7 SunShadow    ray traced sun visibility at the hit point
 //   8 Categories   instance mask category (RaytracingScene.Mask*), lightly shaded
 //   9 InstanceIds  8-bit instance hash, one color per id, lightly shaded
-// Sky / misses show the GI environment (the selected GI sky, RaytracedShadows.GISky) in native mode, dark blue otherwise:
+// Sky / misses show the GI environment (the selected GI sky, RaytracingCamera.GISky) in native mode, dark blue otherwise:
 // its cube at full resolution (the probe, the captured sky), else the GI's lat-long map (Unity's ambient).
 Shader "KSPRaytracing/WorldDebug"
 {

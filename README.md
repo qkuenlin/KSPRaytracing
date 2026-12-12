@@ -13,7 +13,7 @@ Requirements:
 - **Ray tracing world** (`RaytracingScene`): hidden proxy copies of parts, KSC, PQS terrain (within ray range),
   IVA interiors and optionally kerbals, rebuilt as the scene changes. Proxies keep Unity's acceleration structure
   safe from KSP destroying or rebuilding its meshes.
-- **Shadows** (`RaytracedShadows`): one hard shadow ray per pixel, from world positions reconstructed from depth.
+- **Shadows** (`RaytracingCamera`): one hard shadow ray per pixel, from world positions reconstructed from depth.
 - **Integration** (`ShadowMaskInjector`): the result replaces (or is combined with) the shadow cascades in the sun's
   screen-space shadow mask (`LightEvent.AfterScreenspaceMask`). The cascade shadow map itself is untouched, and mods
   that combine into the mask afterwards (EVE-Redux cloud shadows and eclipses, Scatterer caustics) stack on top.

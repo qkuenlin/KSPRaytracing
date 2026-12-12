@@ -127,7 +127,8 @@ namespace
 
 
     // ----------------------------------------------------------------------------------------------------------------
-    // Shadow pipeline: per camera view, Unity's ray origins (ARGBFloat) in, shadow mask (R8) out
+    // Camera views (one per Unity camera): Unity's ray origins (ARGBFloat) in, shadow mask (R8) out, the other passes
+    // (RTGI, reflections, glass, debug views) in the same render event
 
     // Keep in sync with ShadowRays.hlsl
     struct ShadowConstants
@@ -140,11 +141,11 @@ namespace
         uint32_t samples;
         uint32_t frame;
         uint32_t flags; // ShadowRays.hlsl Flag*
-        uint32_t rayMask; // the view's instance mask (KSPRT_SetShadowRayMask)
+        uint32_t rayMask; // the view's instance mask (KSPRT_SetViewRayMask)
         uint32_t padding;
     };
 
-    struct ShadowView
+    struct CameraView
     {
         SharedTexture input, mask;
         SharedTexture guide; // denoiser guides (normals), optional
@@ -170,7 +171,7 @@ namespace
     };
 
     // Textures and parameters set from C# (main thread), picked up on the render thread
-    struct ShadowViewRequest
+    struct CameraViewRequest
     {
         ID3D11Texture2D* input = nullptr; // referenced until adopted
         ID3D11Texture2D* mask = nullptr;
@@ -181,7 +182,7 @@ namespace
         float sunRadius = 0.0f; // apparent angular radius, radians
         int samples = 1;
         int stabilizedFrames = -1; // SIGMA's stabilized frames for this view (lower while shadows slide), -1: the setting
-        uint64_t instancesGeneration = 0; // the frame's instance list (KSPRT_CommitShadowFrame), 0: the latest
+        uint64_t instancesGeneration = 0; // the frame's instance list (KSPRT_CommitViewFrame), 0: the latest
 
         // Camera of the frame (main thread, every frame), for the denoiser guides
         bool hasCamera = false;
@@ -190,11 +191,11 @@ namespace
         float cameraToWorld[12] = {}; // 3x3 rotation, rows padded to float4
         float viewProj[16] = {};    // projection * world to camera (GL convention), row major
 
-        // Scatterer's ocean of the frame (Ocean.hlsli, KSPRT_SetShadowOcean): center xyz, radius w (0: none); color rgb
+        // Scatterer's ocean of the frame (Ocean.hlsli, KSPRT_SetViewOcean): center xyz, radius w (0: none); color rgb
         float ocean[4] = {};
         float oceanColor[4] = {};
 
-        // The instances its rays see (KSPRT_SetShadowRayMask)
+        // The instances its rays see (KSPRT_SetViewRayMask)
         uint32_t rayMask = 0xFF;
     };
 
@@ -258,7 +259,7 @@ namespace
         uint32_t width;
         uint32_t height;
         uint32_t frame;
-        uint32_t mode; // RaytracedShadows.GIDebugMode
+        uint32_t mode; // RaytracingCamera.GIDebugMode
         uint32_t flags; // IndirectRays.hlsl Flag*
         uint32_t lightCount; // point and spot lights in the light buffer (KSPRT_SetGILights)
         uint32_t scale;      // render pixels per traced pixel, per axis (KSPRT_SetGIScale)
@@ -329,7 +330,7 @@ namespace
         nvrhi::BindingSetHandle validationBindings;
         uint32_t relaxFrame = 0;
         int relaxMode = 0;         // of the history, 0: none
-        uint64_t lastShadowEvent = 0; // the view's shadow event it last ran in: a gap (turned off meanwhile) restarts the history
+        uint64_t lastViewEvent = 0; // the view's shadow event it last ran in: a gap (turned off meanwhile) restarts the history
         bool relaxFailed = false;
         bool checkerboard = false;      // this frame's rays (KSPRT_SetGICheckerboard), NRD's checkerboardMode
         bool relaxCheckerboard = false; // of the history
@@ -345,9 +346,9 @@ namespace
         GIConstants constants = {};
     };
 
-    constexpr int MaxShadowViews = 8;
-    ShadowView g_shadowViews[MaxShadowViews];
-    // Camera of the frame per shadow view (render thread copy of ShadowViewRequest's)
+    constexpr int MaxViews = 8;
+    CameraView g_cameraViews[MaxViews];
+    // Camera of the frame per shadow view (render thread copy of CameraViewRequest's)
     struct FrameCamera
     {
         bool valid = false;
@@ -356,21 +357,21 @@ namespace
         uint32_t rayMask = 0xFF;
         int stabilizedFrames = -1;
     };
-    FrameCamera g_frameCameras[MaxShadowViews];
-    DebugView g_debugViews[MaxShadowViews];
-    DebugViewRequest g_debugRequests[MaxShadowViews];
+    FrameCamera g_frameCameras[MaxViews];
+    DebugView g_debugViews[MaxViews];
+    DebugViewRequest g_debugRequests[MaxViews];
     // RTGI and RT reflections, the same rays (IndirectRays.hlsl) from the same pixels: the diffuse GI of shadow view i
-    // at i, its reflections at MaxShadowViews + i (GIViewSlot)
-    constexpr int GIViewSlots = 2 * MaxShadowViews;
+    // at i, its reflections at MaxViews + i (GIViewSlot)
+    constexpr int GIViewSlots = 2 * MaxViews;
     GIView g_giViews[GIViewSlots];
     GIViewRequest g_giRequests[GIViewSlots];
-    int GIViewSlot(int view, bool reflection) { return view + (reflection ? MaxShadowViews : 0); }
+    int GIViewSlot(int view, bool reflection) { return view + (reflection ? MaxViews : 0); }
     std::string GIViewName(int slot)
     {
-        return (slot >= MaxShadowViews ? "Reflection view " : "GI view ") + std::to_string(slot % MaxShadowViews);
+        return (slot >= MaxViews ? "Reflection view " : "GI view ") + std::to_string(slot % MaxViews);
     }
-    ShadowViewRequest g_shadowRequests[MaxShadowViews];
-    std::mutex g_shadowMutex;
+    CameraViewRequest g_viewRequests[MaxViews];
+    std::mutex g_viewMutex;
 
     // Glass mirror reflections of a shadow view (IndirectRays.hlsl, MIRROR): the glass isn't in the G-buffer (transparent),
     // Unity draws its own small G-buffer of it (positions: world, w = 1 on glass; normals facing the camera, w > 0), one
@@ -380,7 +381,7 @@ namespace
         SharedTexture output, environment, positions, normals;
         nvrhi::BindingSetHandle bindings;
         uint32_t boundVersion = 0;
-        uint32_t scale = 1; // G-buffer pixels per traced pixel, per axis (RaytracedShadows.GlassResolution)
+        uint32_t scale = 1; // G-buffer pixels per traced pixel, per axis (RaytracingCamera.GlassResolution)
     };
 
     struct GlassViewRequest
@@ -403,18 +404,18 @@ namespace
         }
     };
 
-    GlassView g_glassViews[MaxShadowViews];
-    GlassViewRequest g_glassRequests[MaxShadowViews];
-    float g_glassLightDir[MaxShadowViews][3] = {}; // render thread: the view's last shadow event's, for its glass event
+    GlassView g_glassViews[MaxViews];
+    GlassViewRequest g_glassRequests[MaxViews];
+    float g_glassLightDir[MaxViews][3] = {}; // render thread: the view's last shadow event's, for its glass event
 
-    // Parameters and camera of each frame, snapshot by KSPRT_CommitShadowFrame on the main thread: the render event
+    // Parameters and camera of each frame, snapshot by KSPRT_CommitViewFrame on the main thread: the render event
     // names its slot, so the render thread uses the frame it's drawing even when the main thread is already a frame
     // ahead (Unity's multithreaded rendering; the IVA camera, drawn last, got the next frame's camera: flickering motion)
-    constexpr int ShadowFrameSlots = 8;
+    constexpr int ViewFrameSlots = 8;
     uint64_t g_frameInstancesWanted = 0; // render thread: the instance generation of the shadow event being run
 
-    ShadowViewRequest g_shadowFrames[MaxShadowViews][ShadowFrameSlots];
-    int g_shadowFrameNext[MaxShadowViews] = {};
+    CameraViewRequest g_viewFrames[MaxViews][ViewFrameSlots];
+    int g_viewFrameNext[MaxViews] = {};
 
     nvrhi::ShaderHandle g_shadowShader;
     nvrhi::BindingLayoutHandle g_shadowLayout;
@@ -467,8 +468,8 @@ namespace
         ID3D11Texture2D* specular = nullptr;
         bool pending = false;
     };
-    ScreenMaterialView g_screenMaterials[MaxShadowViews];
-    ScreenMaterialRequest g_screenMaterialRequests[MaxShadowViews];
+    ScreenMaterialView g_screenMaterials[MaxViews];
+    ScreenMaterialRequest g_screenMaterialRequests[MaxViews];
     bool IsSplitVariant(int variant) { return variant >= GITraceDiffuse; }
     constexpr uint32_t GIModeScreenTrace = 10; // IndirectRays.hlsl ModeScreenTrace: the split passes' diagnostic
     nvrhi::ShaderHandle g_giShader[GIVariants];
@@ -821,7 +822,7 @@ namespace
     std::vector<int> g_meshReleases;
     std::vector<InstanceData> g_instances;
     uint64_t g_instancesGeneration = 0;
-    // The last instance lists by generation: a shadow event builds the list of its own frame (KSPRT_CommitShadowFrame),
+    // The last instance lists by generation: a shadow event builds the list of its own frame (KSPRT_CommitViewFrame),
     // not one the main thread already sent for the next frame (IVA camera, drawn last: a frame of motion off)
     constexpr size_t InstanceHistory = 6;
     std::deque<std::pair<uint64_t, std::vector<InstanceData>>> g_instanceHistory;
@@ -1165,10 +1166,10 @@ namespace
 
     enum RenderEvent
     {
-        RenderEvent_Shadows = 2, // IssuePluginEventAndData, data = shadow view index
+        RenderEvent_View = 2, // IssuePluginEventAndData, data = view index
         RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
         RenderEvent_ReloadShaders = 4, // shaders read again from PluginData/Shaders/*.cso
-        RenderEvent_Glass = 5, // IssuePluginEventAndData, data = shadow view index: its glass mirrors (after its shadows)
+        RenderEvent_Glass = 5, // IssuePluginEventAndData, data = view index: its glass mirrors (after its shadows)
         RenderEvent_Fsr = 6, // the FSR upscale (Fsr.h), after the 3D cameras
     };
 
@@ -1268,16 +1269,16 @@ namespace
         g_retiredCount = 0;
     }
 
-    void ReleaseShadowViews()
+    void ReleaseCameraViews()
     {
-        std::lock_guard<std::mutex> lock(g_shadowMutex);
-        for (int i = 0; i < MaxShadowViews; i++)
+        std::lock_guard<std::mutex> lock(g_viewMutex);
+        for (int i = 0; i < MaxViews; i++)
         {
-            g_shadowViews[i] = ShadowView();
-            if (g_shadowRequests[i].input) g_shadowRequests[i].input->Release();
-            if (g_shadowRequests[i].mask) g_shadowRequests[i].mask->Release();
-            if (g_shadowRequests[i].guide) g_shadowRequests[i].guide->Release();
-            g_shadowRequests[i] = ShadowViewRequest();
+            g_cameraViews[i] = CameraView();
+            if (g_viewRequests[i].input) g_viewRequests[i].input->Release();
+            if (g_viewRequests[i].mask) g_viewRequests[i].mask->Release();
+            if (g_viewRequests[i].guide) g_viewRequests[i].guide->Release();
+            g_viewRequests[i] = CameraViewRequest();
 
             g_debugViews[i] = DebugView();
             if (g_debugRequests[i].output) g_debugRequests[i].output->Release();
@@ -1308,7 +1309,7 @@ namespace
             g_device->waitForIdle();
 
         Fsr::Release();
-        ReleaseShadowViews();
+        ReleaseCameraViews();
         ReleaseScene();
         g_shadowPipeline = nullptr;
         for (TimerSet& set : g_timerSets) set = TimerSet();
@@ -1763,15 +1764,15 @@ namespace
     }
 
     // Render thread: picks up new textures and the parameters for a shadow view, returns false when it has no textures
-    bool UpdateShadowView(int index, int slot, ShadowConstants& constants)
+    bool UpdateCameraView(int index, int slot, ShadowConstants& constants)
     {
         ID3D11Texture2D* input = nullptr;
         ID3D11Texture2D* mask = nullptr;
         ID3D11Texture2D* guide = nullptr;
         bool pending;
         {
-            std::lock_guard<std::mutex> lock(g_shadowMutex);
-            ShadowViewRequest& request = g_shadowRequests[index];
+            std::lock_guard<std::mutex> lock(g_viewMutex);
+            CameraViewRequest& request = g_viewRequests[index];
             pending = request.pending;
             if (pending)
             {
@@ -1782,7 +1783,7 @@ namespace
                 request.pending = false;
             }
             // This frame's snapshot, or the latest parameters (events without a slot)
-            const ShadowViewRequest& params = slot >= 0 && slot < ShadowFrameSlots ? g_shadowFrames[index][slot] : request;
+            const CameraViewRequest& params = slot >= 0 && slot < ViewFrameSlots ? g_viewFrames[index][slot] : request;
             memcpy(constants.lightDir, params.lightDir, sizeof(constants.lightDir));
             constants.maxDistance = params.maxDistance;
 
@@ -1804,13 +1805,13 @@ namespace
             constants.frame = frame++;
         }
 
-        ShadowView& view = g_shadowViews[index];
+        CameraView& view = g_cameraViews[index];
 
         if (pending)
         {
             if (view.bindings)
                 g_device->waitForIdle(); // the previous shared textures may still be in use
-            view = ShadowView();
+            view = CameraView();
             Denoiser::Destroy(index);
 
             std::string name = "shadow view " + std::to_string(index);
@@ -1859,15 +1860,15 @@ namespace
                 else
                 {
                     Log(name + ": input and mask sizes differ");
-                    view = ShadowView();
+                    view = CameraView();
                 }
             }
             else
             {
-                view = ShadowView();
+                view = CameraView();
             }
 
-            if (input) input->Release(); // references taken in KSPRT_SetShadowView
+            if (input) input->Release(); // references taken in KSPRT_SetView
             if (mask) mask->Release();
             if (guide) guide->Release();
         }
@@ -3894,9 +3895,9 @@ namespace
         }
         stats.processCommitBytes = ProcessCommitBytes();
 
-        for (int i = 0; i < MaxShadowViews; i++)
+        for (int i = 0; i < MaxViews; i++)
         {
-            const ShadowView& view = g_shadowViews[i];
+            const CameraView& view = g_cameraViews[i];
             if (view.input) stats.textureBytes += static_cast<int64_t>(view.input.width) * view.input.height * 16;
             if (view.mask) stats.textureBytes += static_cast<int64_t>(view.mask.width) * view.mask.height;
             if (view.guide) stats.textureBytes += static_cast<int64_t>(view.guide.width) * view.guide.height * 8;
@@ -3969,7 +3970,7 @@ namespace
         ID3D11Texture2D* output = nullptr;
         bool pending, enabled;
         {
-            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            std::lock_guard<std::mutex> lock(g_viewMutex);
             DebugViewRequest& request = g_debugRequests[index];
             pending = request.pending;
             if (pending)
@@ -4014,7 +4015,7 @@ namespace
         ID3D11Texture2D* environment = nullptr;
         bool pending, enabled;
         {
-            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            std::lock_guard<std::mutex> lock(g_viewMutex);
             GIViewRequest& request = g_giRequests[index];
             pending = request.pending;
             if (pending)
@@ -4035,7 +4036,7 @@ namespace
             if (view.bindings)
                 g_device->waitForIdle(); // the previous shared textures may still be in use
             view = GIView();
-            view.reflection = index >= MaxShadowViews;
+            view.reflection = index >= MaxViews;
 
             std::string name = GIViewName(index);
             if (output && environment &&
@@ -4048,7 +4049,7 @@ namespace
             else
             {
                 view = GIView();
-                view.reflection = index >= MaxShadowViews;
+                view.reflection = index >= MaxViews;
             }
             if (output) output->Release();           // references taken in KSPRT_SetGIView
             if (environment) environment->Release();
@@ -4067,7 +4068,7 @@ namespace
     {
         ScreenMaterialRequest adopted;
         {
-            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            std::lock_guard<std::mutex> lock(g_viewMutex);
             ScreenMaterialRequest& request = g_screenMaterialRequests[index];
             if (request.pending)
             {
@@ -4110,7 +4111,7 @@ namespace
         GlassViewRequest adopted;
         bool pending, enabled;
         {
-            std::lock_guard<std::mutex> lock(g_shadowMutex);
+            std::lock_guard<std::mutex> lock(g_viewMutex);
             GlassViewRequest& request = g_glassRequests[index];
             pending = request.pending;
             if (pending)
@@ -4172,7 +4173,7 @@ namespace
         constants.scale = view.scale;
         constants.mode = 0;
         constants.flags = 0;
-        static uint32_t frames[MaxShadowViews] = {};
+        static uint32_t frames[MaxViews] = {};
         constants.frame = frames[index]++;
         return true;
     }
@@ -4332,7 +4333,7 @@ namespace
     }
 
     // Below the render resolution, not denoised: the low resolution GI (raw rays) into the GI output (GIUpsample.hlsl)
-    void UpsampleGI(GIView& giView, ShadowView& view)
+    void UpsampleGI(GIView& giView, CameraView& view)
     {
         if (!giView.upsampleBindings)
         {
@@ -4376,10 +4377,10 @@ namespace
         g_commandList->dispatch((constants[0] + 7) / 8, (constants[1] + 7) / 8);
     }
 
-    // Render thread, inside RenderShadows after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
+    // Render thread, inside RenderView after the GI rays (automatic barriers off): ReLAX on the rays' packed radiance,
     // then GIResolve.hlsl into the GI output. On failure the raw rays come back from the next frame. index: GIViewSlot,
     // settings.mode: Denoiser::GIRelaxSpecular or GIRelaxSpecularSh for the reflections.
-    void DenoiseGI(int index, GIView& giView, ShadowView& view, const FrameCamera& camera, const GIDenoiserSettings& settings)
+    void DenoiseGI(int index, GIView& giView, CameraView& view, const FrameCamera& camera, const GIDenoiserSettings& settings)
     {
         const uint32_t width = giView.traceWidth, height = giView.traceHeight;
         const GpuSection section = giView.reflection ? GpuReflectionsDenoise : GpuGIDenoise;
@@ -4451,7 +4452,7 @@ namespace
             g_commandList->getNativeObject(nvrhi::ObjectTypes::D3D12_GraphicsCommandList)));
 
         std::string error;
-        bool denoised = Denoiser::DenoiseGI(index % MaxShadowViews, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
+        bool denoised = Denoiser::DenoiseGI(index % MaxViews, g_d3d12Device, KSPD3D12_GetQueue(), native, frame, error);
         g_commandList->clearState(); // NRD bound its own descriptor heaps and pipelines
 
         if (denoised)
@@ -4506,25 +4507,25 @@ namespace
 
     // Render thread, after Unity rendered the ray origins: D3D11 copies them to the shared input, D3D12 computes the
     // mask, D3D11 copies it back into Unity's mask texture. The shared fence orders both directions on the GPU.
-    // data: the view index, + (frame slot + 1) << 8 (KSPRT_CommitShadowFrame)
-    void RenderShadows(intptr_t data)
+    // data: the view index, + (frame slot + 1) << 8 (KSPRT_CommitViewFrame)
+    void RenderView(intptr_t data)
     {
         const int index = static_cast<int>(data & 0xFF);
         const int slot = static_cast<int>((data >> 8) & 0xFF) - 1;
-        if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
+        if (CheckDeviceLost() || index < 0 || index >= MaxViews)
             return;
 
         BeginStatsFrame();
         CollectRetired();
 
         ShadowConstants constants = {};
-        if (!UpdateShadowView(index, slot, constants))
+        if (!UpdateCameraView(index, slot, constants))
             return;
 
-        ShadowView& view = g_shadowViews[index];
+        CameraView& view = g_cameraViews[index];
         memcpy(g_glassLightDir[index], constants.lightDir, sizeof(g_glassLightDir[index]));
-        static uint64_t shadowEvents[MaxShadowViews] = {};
-        const uint64_t shadowEvent = ++shadowEvents[index];
+        static uint64_t viewEvents[MaxViews] = {};
+        const uint64_t viewEvent = ++viewEvents[index];
 
         // Not run for a few frames (nothing traced meanwhile): the denoisers' histories hold what was in view back then.
         // A margin of frames, the render thread can run a frame behind the main thread's count.
@@ -4566,9 +4567,9 @@ namespace
             giOf[kind] = gi;
             // Off for a while (the reflections or the GI turned off and on again): the history holds what was in view
             // back then, ghosts of it
-            if (gi && (resumed || giView.lastShadowEvent + 1 != shadowEvent))
+            if (gi && (resumed || giView.lastViewEvent + 1 != viewEvent))
                 giView.relaxMode = 0;
-            if (gi) giView.lastShadowEvent = shadowEvent;
+            if (gi) giView.lastViewEvent = viewEvent;
         }
         std::vector<MeshGeometry> ready;
         std::vector<TextureData> readyTextures;
@@ -5082,7 +5083,7 @@ namespace
     void RenderGlass(intptr_t data)
     {
         const int index = static_cast<int>(data & 0xFF);
-        if (CheckDeviceLost() || index < 0 || index >= MaxShadowViews)
+        if (CheckDeviceLost() || index < 0 || index >= MaxViews)
             return;
 
         GIConstants glassConstants = {};
@@ -5139,7 +5140,7 @@ namespace
             }
             glassConstants.lightCount = g_giLightCount;
 
-            // What the rays read, as in RenderShadows (automatic barriers off for the shared textures)
+            // What the rays read, as in RenderView (automatic barriers off for the shared textures)
             g_commandList->setAccelStructState(g_tlas, nvrhi::ResourceStates::AccelStructRead);
             g_commandList->setTextureState(g_blueNoise, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
             g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
@@ -5259,7 +5260,7 @@ namespace
 
         switch (eventId)
         {
-        case RenderEvent_Shadows: RenderShadows(reinterpret_cast<intptr_t>(data)); break;
+        case RenderEvent_View: RenderView(reinterpret_cast<intptr_t>(data)); break;
         case RenderEvent_Glass: RenderGlass(reinterpret_cast<intptr_t>(data)); break;
         default: break;
         }
@@ -5348,9 +5349,9 @@ KSPRT_EXPORT int KSPRT_PopLog(char* buffer, int size)
 // shadow mask (R8 RenderTexture, same size) and optional denoiser guides (ARGBHalf, same size: world normal), all
 // GetNativeTexturePtr. Adopted on the render thread at the view's next shadow
 // event. nullptr releases the view.
-KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTexture, void* guideTexture)
+KSPRT_EXPORT void KSPRT_SetView(int view, void* inputTexture, void* maskTexture, void* guideTexture)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
 
     auto* input = static_cast<ID3D11Texture2D*>(inputTexture);
     auto* mask = static_cast<ID3D11Texture2D*>(maskTexture);
@@ -5359,8 +5360,8 @@ KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTe
     if (mask) mask->AddRef();
     if (guide) guide->AddRef();
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    ShadowViewRequest& request = g_shadowRequests[view];
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    CameraViewRequest& request = g_viewRequests[view];
     if (request.input) request.input->Release();
     if (request.mask) request.mask->Release();
     if (request.guide) request.guide->Release();
@@ -5373,12 +5374,12 @@ KSPRT_EXPORT void KSPRT_SetShadowView(int view, void* inputTexture, void* maskTe
 // Camera of a shadow view for the denoiser guides (main thread, every frame): projection P[0][0], P[1][1], P[0][2],
 // P[1][2]; position xyz + near plane; camera to world 3x3 rotation, row major; projection * world to camera (GL
 // convention, non jittered), 4x4 row major
-KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const float* cameraPos, const float* cameraToWorld, const float* viewProj)
+KSPRT_EXPORT void KSPRT_SetViewCamera(int view, const float* projection, const float* cameraPos, const float* cameraToWorld, const float* viewProj)
 {
-    if (view < 0 || view >= MaxShadowViews || !projection || !cameraPos || !cameraToWorld || !viewProj) return;
+    if (view < 0 || view >= MaxViews || !projection || !cameraPos || !cameraToWorld || !viewProj) return;
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    ShadowViewRequest& request = g_shadowRequests[view];
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    CameraViewRequest& request = g_viewRequests[view];
     request.hasCamera = true;
     memcpy(request.projection, projection, sizeof(request.projection));
     memcpy(request.cameraPos, cameraPos, sizeof(request.cameraPos));
@@ -5391,33 +5392,33 @@ KSPRT_EXPORT void KSPRT_SetShadowCamera(int view, const float* projection, const
     memcpy(request.viewProj, viewProj, sizeof(request.viewProj));
 }
 
-// Scatterer's ocean for the view's next frames (main thread, every frame, before KSPRT_CommitShadowFrame): the body's
+// Scatterer's ocean for the view's next frames (main thread, every frame, before KSPRT_CommitViewFrame): the body's
 // center in the ray traced world, the sea level radius (0: no ocean, the rays go through to the seabed), the water's
 // albedo (gamma space). Hit by the GI, reflection, glass and world debug rays (Ocean.hlsli).
-KSPRT_EXPORT void KSPRT_SetShadowOcean(int view, float centerX, float centerY, float centerZ, float radius, float r, float g, float b)
+KSPRT_EXPORT void KSPRT_SetViewOcean(int view, float centerX, float centerY, float centerZ, float radius, float r, float g, float b)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    ShadowViewRequest& request = g_shadowRequests[view];
+    if (view < 0 || view >= MaxViews) return;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    CameraViewRequest& request = g_viewRequests[view];
     const float ocean[4] = { centerX, centerY, centerZ, radius > 0.0f ? radius : 0.0f };
     const float color[4] = { r, g, b, 0.0f };
     memcpy(request.ocean, ocean, sizeof(request.ocean));
     memcpy(request.oceanColor, color, sizeof(request.oceanColor));
 }
 
-// The instances the view's rays see (main thread, before KSPRT_CommitShadowFrame): an instance mask (NativeScene's
+// The instances the view's rays see (main thread, before KSPRT_CommitViewFrame): an instance mask (NativeScene's
 // categories), 0xFF everything. The flight cameras leave the interiors out (they poke through their parts' hulls).
-KSPRT_EXPORT void KSPRT_SetShadowRayMask(int view, int mask)
+KSPRT_EXPORT void KSPRT_SetViewRayMask(int view, int mask)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    g_shadowRequests[view].rayMask = static_cast<uint32_t>(mask) & 0xFF;
+    if (view < 0 || view >= MaxViews) return;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    g_viewRequests[view].rayMask = static_cast<uint32_t>(mask) & 0xFF;
 }
 
 // Snapshots the view's current parameters and camera for this frame's render event, returns the slot to pass with it
-KSPRT_EXPORT int KSPRT_CommitShadowFrame(int view)
+KSPRT_EXPORT int KSPRT_CommitViewFrame(int view)
 {
-    if (view < 0 || view >= MaxShadowViews) return -1;
+    if (view < 0 || view >= MaxViews) return -1;
 
     uint64_t instancesGeneration;
     {
@@ -5425,12 +5426,12 @@ KSPRT_EXPORT int KSPRT_CommitShadowFrame(int view)
         instancesGeneration = g_instancesGeneration;
     }
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    const int slot = g_shadowFrameNext[view];
-    g_shadowFrameNext[view] = (slot + 1) % ShadowFrameSlots;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    const int slot = g_viewFrameNext[view];
+    g_viewFrameNext[view] = (slot + 1) % ViewFrameSlots;
 
-    ShadowViewRequest& frame = g_shadowFrames[view][slot];
-    frame = g_shadowRequests[view];
+    CameraViewRequest& frame = g_viewFrames[view][slot];
+    frame = g_viewRequests[view];
     frame.input = frame.mask = frame.guide = nullptr; // textures stay with the request
     frame.pending = false;
     frame.instancesGeneration = instancesGeneration;
@@ -5465,10 +5466,10 @@ KSPRT_EXPORT void KSPRT_SetGuideDebugMode(int mode)
 // apparent angular radius (radians, 0 = hard shadows) and the rays per pixel spread over its disc
 KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, float lightZ, float maxDistance, float sunRadius, int samples)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    ShadowViewRequest& request = g_shadowRequests[view];
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    CameraViewRequest& request = g_viewRequests[view];
     request.lightDir[0] = lightX;
     request.lightDir[1] = lightY;
     request.lightDir[2] = lightZ;
@@ -5481,22 +5482,22 @@ KSPRT_EXPORT void KSPRT_SetShadowParams(int view, float lightX, float lightY, fl
 // relative to the vessel: its shadows slide over surfaces the motion vectors follow, the history would lag behind
 KSPRT_EXPORT void KSPRT_SetShadowStabilization(int view, int frames)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
-    g_shadowRequests[view].stabilizedFrames = frames;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    g_viewRequests[view].stabilizedFrames = frames;
 }
 
 // World debug view of a shadow view: Unity's output texture (ARGBFloat RenderTexture, GetNativeTexturePtr), adopted
 // at the view's next shadow event. nullptr releases it.
 KSPRT_EXPORT void KSPRT_SetDebugView(int view, void* outputTexture)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
 
     auto* output = static_cast<ID3D11Texture2D*>(outputTexture);
     if (output) output->AddRef();
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    std::lock_guard<std::mutex> lock(g_viewMutex);
     DebugViewRequest& request = g_debugRequests[view];
     if (request.output) request.output->Release();
     request.output = output;
@@ -5508,9 +5509,9 @@ KSPRT_EXPORT void KSPRT_SetDebugView(int view, void* outputTexture)
 KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const float* projection, const float* cameraPos, const float* cameraToWorld,
                                        float lightX, float lightY, float lightZ, float maxDistance, float shadowMaxDistance)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    std::lock_guard<std::mutex> lock(g_viewMutex);
     DebugViewRequest& request = g_debugRequests[view];
     request.enabled = enabled != 0;
     if (!request.enabled || !projection || !cameraPos || !cameraToWorld) return;
@@ -5544,7 +5545,7 @@ namespace
     if (output) output->AddRef();
     if (environment) environment->AddRef();
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    std::lock_guard<std::mutex> lock(g_viewMutex);
     GIViewRequest& request = g_giRequests[slot];
     if (request.output) request.output->Release();
     if (request.environment) request.environment->Release();
@@ -5555,7 +5556,7 @@ namespace
 
     void SetGIParams(int slot, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
     {
-        std::lock_guard<std::mutex> lock(g_shadowMutex);
+        std::lock_guard<std::mutex> lock(g_viewMutex);
         GIViewRequest& request = g_giRequests[slot];
         request.enabled = enabled != 0;
         GIConstants& c = request.constants;
@@ -5570,7 +5571,7 @@ namespace
 
 KSPRT_EXPORT void KSPRT_SetGIView(int view, void* outputTexture, void* environmentTexture)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
     SetGIView(GIViewSlot(view, false), outputTexture, environmentTexture);
 }
 
@@ -5578,7 +5579,7 @@ KSPRT_EXPORT void KSPRT_SetGIView(int view, void* outputTexture, void* environme
 // averaged over the GGX lobe, w = 1, 0 on sky) and the environment the rays miss into
 KSPRT_EXPORT void KSPRT_SetReflectionView(int view, void* outputTexture, void* environmentTexture)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
     SetGIView(GIViewSlot(view, true), outputTexture, environmentTexture);
 }
 
@@ -5586,14 +5587,14 @@ KSPRT_EXPORT void KSPRT_SetReflectionView(int view, void* outputTexture, void* e
 // intensity (the direction is the shadow view's).
 KSPRT_EXPORT void KSPRT_SetGIParams(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
     SetGIParams(GIViewSlot(view, false), enabled, mode, sunR, sunG, sunB, maxDistance, shadowMaxDistance);
 }
 
 // Per frame reflection parameters (main thread), as KSPRT_SetGIParams
 KSPRT_EXPORT void KSPRT_SetReflectionParams(int view, int enabled, int mode, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
     SetGIParams(GIViewSlot(view, true), enabled, mode, sunR, sunG, sunB, maxDistance, shadowMaxDistance);
 }
 
@@ -5603,13 +5604,13 @@ KSPRT_EXPORT void KSPRT_SetReflectionParams(int view, int enabled, int mode, flo
 // Adopted at the view's next shadow event; nullptr releases them.
 KSPRT_EXPORT void KSPRT_SetGlassView(int view, void* outputTexture, void* environmentTexture, void* positionsTexture, void* normalsTexture)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
     ID3D11Texture2D* textures[4] = { static_cast<ID3D11Texture2D*>(outputTexture), static_cast<ID3D11Texture2D*>(environmentTexture),
                                      static_cast<ID3D11Texture2D*>(positionsTexture), static_cast<ID3D11Texture2D*>(normalsTexture) };
     for (ID3D11Texture2D* texture : textures)
         if (texture) texture->AddRef();
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    std::lock_guard<std::mutex> lock(g_viewMutex);
     GlassViewRequest& request = g_glassRequests[view];
     request.Release();
     request.output = textures[0];
@@ -5622,8 +5623,8 @@ KSPRT_EXPORT void KSPRT_SetGlassView(int view, void* outputTexture, void* enviro
 // Per frame glass parameters (main thread), as KSPRT_SetGIParams (no debug modes)
 KSPRT_EXPORT void KSPRT_SetGlassParams(int view, int enabled, float sunR, float sunG, float sunB, float maxDistance, float shadowMaxDistance)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    if (view < 0 || view >= MaxViews) return;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
     GlassViewRequest& request = g_glassRequests[view];
     request.enabled = enabled != 0;
     GIConstants& c = request.constants;
@@ -5738,13 +5739,13 @@ KSPRT_EXPORT void KSPRT_SetScreenTrace(int kind, int enabled, int steps, float m
 // none (the screen trace is off for the view)
 KSPRT_EXPORT void KSPRT_SetScreenMaterial(int view, void* albedoTexture, void* specularTexture)
 {
-    if (view < 0 || view >= MaxShadowViews) return;
+    if (view < 0 || view >= MaxViews) return;
     auto* albedo = static_cast<ID3D11Texture2D*>(albedoTexture);
     auto* specular = static_cast<ID3D11Texture2D*>(specularTexture);
     if (albedo) albedo->AddRef();
     if (specular) specular->AddRef();
 
-    std::lock_guard<std::mutex> lock(g_shadowMutex);
+    std::lock_guard<std::mutex> lock(g_viewMutex);
     ScreenMaterialRequest& request = g_screenMaterialRequests[view];
     if (request.albedo) request.albedo->Release();
     if (request.specular) request.specular->Release();

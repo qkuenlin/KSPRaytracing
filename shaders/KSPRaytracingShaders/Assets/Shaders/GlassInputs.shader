@@ -1,9 +1,9 @@
-// RT glass reflections' G-buffer (RaytracedShadows.RecordGlass): the glass renderers drawn with their own mesh, MRT
+// RT glass reflections' G-buffer (RaytracingCamera.RecordGlass): the glass renderers drawn with their own mesh, MRT
 //   SV_Target0  ray tracing world position (_RTGlassSpaceToWorld * world: internal space to world for the IVA camera),
 //               w = linear view depth (> 0 on glass, 0 cleared)
 //   SV_Target1  ray tracing world normal, flipped to face the camera, w = 1 (0 cleared)
 // Its own depth buffer keeps the nearest glass; glass behind the opaque scene (the camera's depth texture) is clipped.
-// Pass 1, Scatterer's ocean (RaytracedShadows.OceanReflections, drawn first, a full screen triangle): from Scatterer's
+// Pass 1, Scatterer's ocean (RaytracingCamera.OceanReflections, drawn first, a full screen triangle): from Scatterer's
 // ocean G-buffer (made for Deferred's SSR, the camera's size: oceanGbufferDepth, the device depth, cleared to the far
 // plane; oceanGbufferNormalsAndSigma, its waves' world normal x, y in rg, the slope variance in b (times _VarianceMax.x),
 // the sign of z in a), with its own depth; the normal w = 2 + the slope variance marks the water (GlassComposite.shader's

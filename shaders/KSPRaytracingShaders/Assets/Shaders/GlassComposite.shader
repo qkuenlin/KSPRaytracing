@@ -1,5 +1,5 @@
-// RT glass reflections over the image (RaytracedShadows.RecordGlass, after the transparent pass): the mirrored radiance
-// (IndirectRays.hlsl MIRROR, w = 1 on glass; traced at RaytracedShadows.GlassResolution, upsampled here) times Schlick's Fresnel from the glass G-buffer's normal and view, added.
+// RT glass reflections over the image (RaytracingCamera.RecordGlass, after the transparent pass): the mirrored radiance
+// (IndirectRays.hlsl MIRROR, w = 1 on glass; traced at RaytracingCamera.GlassResolution, upsampled here) times Schlick's Fresnel from the glass G-buffer's normal and view, added.
 // The water (Scatterer's ocean, normal w = 2 + its slope variance) replaces that share of Scatterer's ocean instead (its
 // shading already holds a reflected sky): Bruneton's mean Fresnel over the waves' slopes (as Scatterer's ocean, from
 // the view's angle to the sea level's up), the output's alpha (Blend One OneMinusSrcAlpha); the glass is added (alpha 0).
@@ -35,7 +35,7 @@ Shader "KSPRaytracing/GlassComposite"
 
             float4 frag(v2f_img i) : SV_Target
             {
-                // Bilinear (traced at a lower resolution: RaytracedShadows.GlassResolution), weighted by the glass'
+                // Bilinear (traced at a lower resolution: RaytracingCamera.GlassResolution), weighted by the glass'
                 // coverage (w = 1 traced on glass, 0 elsewhere): the edges keep the glass' own radiance
                 float4 reflection = tex2D(_RTGlassOutput, i.uv);
                 float4 normal = tex2D(_RTGlassNormals, i.uv);

@@ -4,7 +4,7 @@ using UnityEngine.Rendering;
 namespace KSPRaytracing
 {
     // Displays the ray tracing world debug view on cameras rendering after the flight cameras, e.g. the IVA InternalCamera,
-    // which would otherwise draw the cockpit over it. The view itself is traced by RaytracedShadows on the flight camera,
+    // which would otherwise draw the cockpit over it. The view itself is traced by RaytracingCamera on the flight camera,
     // which KSP keeps at the kerbal's eye position in the world while in IVA.
     public class RTWorldDebugOverlay : MonoBehaviour
     {
@@ -27,10 +27,10 @@ namespace KSPRaytracing
             commandBuffer.Clear();
 
             // Only when a flight camera traced the view this frame
-            if (RaytracedShadows.Active && RaytracedShadows.WorldDebugView &&
-                RaytracedShadows.LatestDebugMaterial != null && RaytracedShadows.LatestDebugFrame == Time.frameCount)
+            if (RaytracingCamera.Active && RaytracingCamera.WorldDebugView &&
+                RaytracingCamera.LatestDebugMaterial != null && RaytracingCamera.LatestDebugFrame == Time.frameCount)
             {
-                commandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, RaytracedShadows.LatestDebugMaterial, 0);
+                commandBuffer.Blit(null, BuiltinRenderTextureType.CameraTarget, RaytracingCamera.LatestDebugMaterial, 0);
             }
         }
 

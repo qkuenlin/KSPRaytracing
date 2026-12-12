@@ -65,7 +65,7 @@ namespace KSPRaytracing
                 if (name.Trim().Length > 0) NativeScene.GlassShaders.Add(name.Trim());
             // Scatterer (and the volumetric clouds' mods) render into KSP's reflection probes, not into our sky capture
             if (AssemblyLoader.loadedAssemblies.Any(a => a.name == "Scatterer"))
-                RaytracedShadows.GISky = RaytracedShadows.GISkySource.ReflectionProbe;
+                RaytracingCamera.GISky = RaytracingCamera.GISkySource.ReflectionProbe;
 
             if (!settings.useRaytracedShadows)
             {
@@ -82,8 +82,8 @@ namespace KSPRaytracing
                 if (NativePlugin.Initialize(settings.nativeDebugLayer))
                 {
                     NativePlugin.SkinnedRefit = settings.nativeSkinnedRefit;
-                    RaytracedShadows.SunSizeScale = settings.sunSizeScale;
-                    RaytracedShadows.ShadowSamples = settings.shadowSamples;
+                    RaytracingCamera.SunSizeScale = settings.sunSizeScale;
+                    RaytracingCamera.ShadowSamples = settings.shadowSamples;
                     NativePlugin.Sigma = settings.shadowDenoiser;
                     NativePlugin.SigmaPlaneDistanceSensitivity = settings.sigmaPlaneDistanceSensitivity;
                     NativePlugin.SigmaMaxStabilizedFrames = settings.sigmaMaxStabilizedFrames;
@@ -103,7 +103,7 @@ namespace KSPRaytracing
                 return;
             }
 
-            if (!RaytracedShadows.IsSupported())
+            if (!RaytracingCamera.IsSupported())
             {
                 Debug.Log($"[KSPRaytracing] Ray tracing not supported on this device ({SystemInfo.graphicsDeviceVersion}), start KSP with -force-d3d12 on a DXR capable GPU");
                 return;
@@ -163,16 +163,16 @@ namespace KSPRaytracing
 
             // Our deferred reflections pass (the ray traced GI and reflections in the render) while they're applied, and
             // Deferred's SSR off while the flight camera's reflections are traced
-            DeferredLighting.Update(RaytracedShadows.Active && RaytracedShadows.NativeMode &&
-                                    (RaytracedShadows.ApplyGI || RaytracedShadows.ApplyReflections));
-            DeferredSSR.Update(DeferredLighting.Installed && RaytracedShadows.ReflectionsAppliedFrame[0] >= Time.frameCount - 2);
-            bool rtWater = RaytracedShadows.Active && RaytracedShadows.SurfaceModesAvailable &&
-                           RaytracedShadows.OceanReflections;
+            DeferredLighting.Update(RaytracingCamera.Active && RaytracingCamera.NativeMode &&
+                                    (RaytracingCamera.ApplyGI || RaytracingCamera.ApplyReflections));
+            DeferredSSR.Update(DeferredLighting.Installed && RaytracingCamera.ReflectionsAppliedFrame[0] >= Time.frameCount - 2);
+            bool rtWater = RaytracingCamera.Active && RaytracingCamera.SurfaceModesAvailable &&
+                           RaytracingCamera.OceanReflections;
             ScattererOcean.Update(rtWater || DeferredSSR.Off, rtWater);
             IVALightmap.Update();
             // The VAB's and SPH's interiors in the G-buffer while the GI is applied (our reflections pass installed)
-            Shader.SetGlobalFloat("_RTReflectionsPassDebug", RaytracedShadows.ReflectionsPassDebug ? 1f : 0f);
-            SceneryLightmapper.Update(RaytracedShadows.Active && RaytracedShadows.NativeMode && RaytracedShadows.ApplyGI && DeferredLighting.Installed);
+            Shader.SetGlobalFloat("_RTReflectionsPassDebug", RaytracingCamera.ReflectionsPassDebug ? 1f : 0f);
+            SceneryLightmapper.Update(RaytracingCamera.Active && RaytracingCamera.NativeMode && RaytracingCamera.ApplyGI && DeferredLighting.Installed);
         }
 
         void UpdateStats()
@@ -243,7 +243,7 @@ namespace KSPRaytracing
         static StatRow Stat(string label, string value, string note = "", int indent = 0) => new StatRow { label = label, value = value, note = note, indent = indent };
         static string Ms(double ms) => $"{ms:F2} ms";
 
-        // The split pipeline's two passes under the rays (RaytracedShadows.GIRays and ReflectionsRays .Split), when they ran. The RTGI's and
+        // The split pipeline's two passes under the rays (RaytracingCamera.GIRays and ReflectionsRays .Split), when they ran. The RTGI's and
         // reflections' traces run side by side (so do their lighting passes): each one's time can include some of the other's
         static void AddSplitRows(List<StatRow> rows, float screen, float trace, float shade, double pixels)
         {
@@ -279,7 +279,7 @@ namespace KSPRaytracing
                 rows.Add(Stat("RTGI", Ms(giTotal)));
                 rows.Add(Stat("rays", Ms(giRays), giPixels > 0 ? $"{giRays * 1e6 / giPixels:F2} ns per pixel" : "", 1));
                 AddSplitRows(rows, s.gpuGIScreenMs / n, s.gpuGITraceMs / n, s.gpuGIShadeMs / n, giPixels);
-                rows.Add(Stat("denoiser", Ms(giDenoise), RaytracedShadows.GIDenoiser.ToString(), 1));
+                rows.Add(Stat("denoiser", Ms(giDenoise), RaytracingCamera.GIDenoiser.ToString(), 1));
                 if (giUpsample > 0f) rows.Add(Stat("upsample", Ms(giUpsample), "", 1));
             }
             else
@@ -291,7 +291,7 @@ namespace KSPRaytracing
                 rows.Add(Stat("RT reflections", Ms(reflTotal)));
                 rows.Add(Stat("rays", Ms(reflRays), reflPixels > 0 ? $"{reflRays * 1e6 / reflPixels:F2} ns per pixel" : "", 1));
                 AddSplitRows(rows, s.gpuReflectionsScreenMs / n, s.gpuReflectionsTraceMs / n, s.gpuReflectionsShadeMs / n, reflPixels);
-                rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracedShadows.ReflectionsDenoiser.ToString(), 1));
+                rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracingCamera.ReflectionsDenoiser.ToString(), 1));
                 if (reflUpsample > 0f) rows.Add(Stat("upsample", Ms(reflUpsample), "", 1));
             }
             if (s.gpuGlassMs > 0f) rows.Add(Stat("RT glass reflections", Ms(s.gpuGlassMs / n), $"{NativeScene.GlassRenderers.Count} glass renderers"));
@@ -304,14 +304,14 @@ namespace KSPRaytracing
             if (gi)
             {
                 rows.Add(StatSection("RTGI"));
-                rows.Add(Stat("Resolution", RaytracedShadows.GIResolution.ToString(), $"{statsGIViews / (float)statsGIFrames:F1} views"));
+                rows.Add(Stat("Resolution", RaytracingCamera.GIResolution.ToString(), $"{statsGIViews / (float)statsGIFrames:F1} views"));
                 rows.Add(Stat("Traced pixels", $"{giPixels / 1e6:F2} M", "per frame"));
                 rows.Add(Stat("Bounce rays", $"{statsGIPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s"));
                 if (statsReflectionPixels > 0)
                     rows.Add(Stat("Reflection rays", $"{statsReflectionPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s",
-                                  RaytracedShadows.ReflectionsResolution + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
+                                  RaytracingCamera.ReflectionsResolution + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
                 rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
-                rows.Add(Stat("Sky", RaytracedShadows.EffectiveGISky.ToString()));
+                rows.Add(Stat("Sky", RaytracingCamera.EffectiveGISky.ToString()));
             }
 
             // The tabs' costs: the RT world's is what keeps it up to date (TLAS, skinning, BLAS builds; the scene update
@@ -368,21 +368,21 @@ namespace KSPRaytracing
             }
 
             GUILayout.BeginHorizontal();
-            bool clicked = GUILayout.Button(RaytracedShadows.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)");
+            bool clicked = GUILayout.Button(RaytracingCamera.Suspended ? "Ray tracing: OFF (click to enable)" : "Ray tracing: ON (click to disable)");
             // Instant A/B: every effect out of the render, the device and the scene kept
-            if (!RaytracedShadows.Suspended &&
-                GUILayout.Button(RaytracedShadows.Bypassed ? "Effects: BYPASSED" : "Effects: ON", GUILayout.Width(140f)))
+            if (!RaytracingCamera.Suspended &&
+                GUILayout.Button(RaytracingCamera.Bypassed ? "Effects: BYPASSED" : "Effects: ON", GUILayout.Width(140f)))
             {
-                RaytracedShadows.Bypassed = !RaytracedShadows.Bypassed;
-                Debug.Log($"[KSPRaytracing] Effects {(RaytracedShadows.Bypassed ? "bypassed" : "back on")}");
+                RaytracingCamera.Bypassed = !RaytracingCamera.Bypassed;
+                Debug.Log($"[KSPRaytracing] Effects {(RaytracingCamera.Bypassed ? "bypassed" : "back on")}");
             }
             GUILayout.EndHorizontal();
             if (!clicked)
                 return;
 
-            if (!RaytracedShadows.Suspended)
+            if (!RaytracingCamera.Suspended)
             {
-                RaytracedShadows.Suspended = true;
+                RaytracingCamera.Suspended = true;
                 ShadowMaskInjector.Release(); // off the sun light entirely, attached again when back on
                 if (NativePlugin.Loaded)
                 {
@@ -403,7 +403,7 @@ namespace KSPRaytracing
                     NativeScene.ParallaxMaxClutterInstances = NativeScene.ParallaxMaxClutterInstances;
                     NativeScene.ParallaxClutterDistance = NativeScene.ParallaxClutterDistance;
                 }
-                RaytracedShadows.Suspended = false;
+                RaytracingCamera.Suspended = false;
 
                 // A scene loaded while off has no ray traced cameras yet (they need the device)
                 if (NativePlugin.Initialized)
@@ -463,25 +463,25 @@ namespace KSPRaytracing
                 return;
 
             foreach (string name in new[] { "Camera 00", "Main Camera" })
-                AddRaytracedShadows(Utils.FindCamera(name));
+                AddRaytracingCamera(Utils.FindCamera(name));
         }
 
         void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
             // KSP merges the near and far local cameras into "Camera 00" on D3D11, but keeps them split on other APIs
             // (D3D12 included): then "Camera 01" is the far camera.
-            AddRaytracedShadows(Utils.FindCamera("Camera 00"));
-            AddRaytracedShadows(Utils.FindCamera("Camera 01"));
+            AddRaytracingCamera(Utils.FindCamera("Camera 00"));
+            AddRaytracingCamera(Utils.FindCamera("Camera 01"));
 
             // Editors
-            AddRaytracedShadows(Utils.FindCamera("Main Camera"));
+            AddRaytracingCamera(Utils.FindCamera("Main Camera"));
         }
 
-        void AddRaytracedShadows(Camera camera)
+        void AddRaytracingCamera(Camera camera)
         {
-            if (camera != null && camera.GetComponent<RaytracedShadows>() == null)
+            if (camera != null && camera.GetComponent<RaytracingCamera>() == null)
             {
-                camera.gameObject.AddComponent<RaytracedShadows>().Init(settings.layerMask, settings.maxDistance);
+                camera.gameObject.AddComponent<RaytracingCamera>().Init(settings.layerMask, settings.maxDistance);
             }
         }
 
@@ -494,9 +494,9 @@ namespace KSPRaytracing
             if (internalCamera != null && internalCamera.GetComponent<RTWorldDebugOverlay>() == null)
                 internalCamera.gameObject.AddComponent<RTWorldDebugOverlay>();
 
-            // Its own shadow view, traced in the world (RaytracedShadows.internalSpace)
-            if (settings.ivaShadows && settings.includeIVA && RaytracedShadows.NativeMode)
-                AddRaytracedShadows(internalCamera);
+            // Its own shadow view, traced in the world (RaytracingCamera.internalSpace)
+            if (settings.ivaShadows && settings.includeIVA && RaytracingCamera.NativeMode)
+                AddRaytracingCamera(internalCamera);
         }
 
         void OnGUI()
@@ -512,7 +512,7 @@ namespace KSPRaytracing
                 windowRect = GUILayout.Window(windowId, windowRect, DrawWindow, $"KSPRaytracing {Assembly.GetExecutingAssembly().GetName().Version}");
 
             // Pick tool crosshair
-            if (showWindow && RaytracedShadows.WorldDebugView && RaytracedShadows.NativeMode)
+            if (showWindow && RaytracingCamera.WorldDebugView && RaytracingCamera.NativeMode)
                 GUI.Label(new Rect(Screen.width / 2 - 10, Screen.height / 2 - 12, 20, 24), "+", crosshairStyle ?? (crosshairStyle = new GUIStyle(GUI.skin.label) { fontSize = 20 }));
         }
 
@@ -527,7 +527,7 @@ namespace KSPRaytracing
         {
             GUILayout.BeginVertical(GUILayout.Width(WindowWidth));
             DrawMasterSwitch();
-            if (RaytracedShadows.Suspended || NativePlugin.ShuttingDown)
+            if (RaytracingCamera.Suspended || NativePlugin.ShuttingDown)
             {
                 DrawFooter(false);
                 GUILayout.EndVertical();
@@ -538,7 +538,7 @@ namespace KSPRaytracing
             string native = NativePlugin.Loaded ? (NativePlugin.Initialized ? "native D3D12 ready" : "native D3D12 failed, see KSP.log") : "Unity DXR";
             GUILayout.Label($"{statsText}   ({native})");
 
-            bool supported = RaytracedShadows.IsSupported();
+            bool supported = RaytracingCamera.IsSupported();
             if (!supported)
             {
                 if (!settings.useRaytracedShadows)
@@ -593,7 +593,7 @@ namespace KSPRaytracing
             GUILayout.BeginHorizontal();
             if (reloads && GUILayout.Button("Reload shaders"))
                 ShaderLoader.Load();
-            if (reloads && RaytracedShadows.NativeMode && GUILayout.Button("Reload native shaders"))
+            if (reloads && RaytracingCamera.NativeMode && GUILayout.Button("Reload native shaders"))
                 NativePlugin.ReloadShaders();
             if (GUILayout.Button("Close"))
                 showWindow = false;
@@ -667,11 +667,11 @@ namespace KSPRaytracing
         enum ShadowDenoiserMode { Off, SIGMA }
 
         // NRD's validation overlay for one of the denoised features
-        static void NrdValidationToggle(RaytracedShadows.NrdValidationMode mode)
+        static void NrdValidationToggle(RaytracingCamera.NrdValidationMode mode)
         {
-            bool validation = Toggle("NRD validation overlay", RaytracedShadows.NrdValidation == mode);
-            if (validation) RaytracedShadows.NrdValidation = mode;
-            else if (RaytracedShadows.NrdValidation == mode) RaytracedShadows.NrdValidation = RaytracedShadows.NrdValidationMode.Off;
+            bool validation = Toggle("NRD validation overlay", RaytracingCamera.NrdValidation == mode);
+            if (validation) RaytracingCamera.NrdValidation = mode;
+            else if (RaytracingCamera.NrdValidation == mode) RaytracingCamera.NrdValidation = RaytracingCamera.NrdValidationMode.Off;
         }
 
         // A feature's GPU time (the Timings tab's average), under its switch
@@ -683,13 +683,13 @@ namespace KSPRaytracing
 
         bool NeedsNative(string what)
         {
-            if (RaytracedShadows.NativeMode) return false;
+            if (RaytracingCamera.NativeMode) return false;
             GUILayout.Label(what + " needs the native D3D12 mode");
             return true;
         }
 
         // The RTGI's or the reflections' rays (their own settings)
-        void DrawIndirectRays(RaytracedShadows.IndirectRays rays)
+        void DrawIndirectRays(RaytracingCamera.IndirectRays rays)
         {
             Section("Rays");
             rays.MaxDistance = Stepper("Ray length (beyond: the environment)", rays.MaxDistance, 50f, 50f, 10000f, "{0:F0} m");
@@ -708,17 +708,17 @@ namespace KSPRaytracing
 
         void DrawShadowsTab()
         {
-            RaytracedShadows.Enabled = Switch("Ray traced shadows", RaytracedShadows.Enabled);
+            RaytracingCamera.Enabled = Switch("Ray traced shadows", RaytracingCamera.Enabled);
             Cost("shadow rays and SIGMA", costShadows);
 
             Section("Shadows");
             ShadowMaskInjector.Replace = Cycle("Shadow cascades", ShadowMaskInjector.Replace ? CascadesMode.Replaced : CascadesMode.Combined) == CascadesMode.Replaced;
-            RaytracedShadows.TerminatorLift = Stepper("Terminator fix: lift off coarse facets (0: off)", RaytracedShadows.TerminatorLift, 0.01f, 0f, 0.5f, "{0:F2} m");
-            if (RaytracedShadows.NativeMode)
+            RaytracingCamera.TerminatorLift = Stepper("Terminator fix: lift off coarse facets (0: off)", RaytracingCamera.TerminatorLift, 0.01f, 0f, 0.5f, "{0:F2} m");
+            if (RaytracingCamera.NativeMode)
             {
-                RaytracedShadows.SunSizeScale = Stepper($"Sun size (radius {RaytracedShadows.SunAngularRadius * Mathf.Rad2Deg:F2}°)", RaytracedShadows.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
+                RaytracingCamera.SunSizeScale = Stepper($"Sun size (radius {RaytracingCamera.SunAngularRadius * Mathf.Rad2Deg:F2}°)", RaytracingCamera.SunSizeScale, 0.25f, 0f, 8f, "x{0:F2}");
                 if (!NativePlugin.Sigma) // the denoiser traces one ray per pixel
-                    RaytracedShadows.ShadowSamples = (int)Stepper("Samples", RaytracedShadows.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
+                    RaytracingCamera.ShadowSamples = (int)Stepper("Samples", RaytracingCamera.ShadowSamples, 1f, 1f, 32f, "{0:F0}");
 
                 Section("Denoiser");
                 ShadowDenoiserMode denoiser = Cycle("Denoiser", NativePlugin.Sigma ? ShadowDenoiserMode.SIGMA : ShadowDenoiserMode.Off);
@@ -729,8 +729,8 @@ namespace KSPRaytracing
             }
 
             Section("Debug");
-            RaytracedShadows.ShowRawMask = Toggle("Raw RT shadow mask", RaytracedShadows.ShowRawMask);
-            if (RaytracedShadows.NativeMode)
+            RaytracingCamera.ShowRawMask = Toggle("Raw RT shadow mask", RaytracingCamera.ShowRawMask);
+            if (RaytracingCamera.NativeMode)
             {
                 string[] guideViews = { "off", "motion", "normals", "depth", "primary ray hit", "penumbra" };
                 int guides = CycleIndex("Denoiser guides", guideViews, NativePlugin.GuideDebugMode);
@@ -741,128 +741,128 @@ namespace KSPRaytracing
         void DrawRTGITab()
         {
             if (NeedsNative("RTGI")) return;
-            RaytracedShadows.ApplyGI = Switch("RTGI", RaytracedShadows.ApplyGI);
+            RaytracingCamera.ApplyGI = Switch("RTGI", RaytracingCamera.ApplyGI);
             Cost("rays and denoiser", costGI);
-            if (!RaytracedShadows.SurfaceModesAvailable)
+            if (!RaytracingCamera.SurfaceModesAvailable)
                 GUILayout.Label("Needs rtgi (vertex data and materials)");
-            if (RaytracedShadows.ApplyGI && !DeferredLighting.Installed)
+            if (RaytracingCamera.ApplyGI && !DeferredLighting.Installed)
                 GUILayout.Label("Needs Deferred (its reflections pass)");
 
             Section("RTGI");
-            RaytracedShadows.GIResolution = Cycle("Resolution (traced, denoised)", RaytracedShadows.GIResolution);
-            RaytracedShadows.GICheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracedShadows.GICheckerboard);
-            RaytracedShadows.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracedShadows.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
-            RaytracedShadows.GISceneryLightmap = Stepper($"VAB/SPH baked lightmap kept ({SceneryLightmapper.Count} materials)", RaytracedShadows.GISceneryLightmap, 0.05f, 0f, 1f, "{0:P0}");
-            RaytracedShadows.GISceneryLightmapSources = Stepper("VAB/SPH lightmap kept whole above (windows, lamps)", RaytracedShadows.GISceneryLightmapSources, 0.1f, 0f, 8f, "{0:F1}");
+            RaytracingCamera.GIResolution = Cycle("Resolution (traced, denoised)", RaytracingCamera.GIResolution);
+            RaytracingCamera.GICheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracingCamera.GICheckerboard);
+            RaytracingCamera.GIIVALightmap = Stepper("IVA baked lightmap kept", RaytracingCamera.GIIVALightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracingCamera.GISceneryLightmap = Stepper($"VAB/SPH baked lightmap kept ({SceneryLightmapper.Count} materials)", RaytracingCamera.GISceneryLightmap, 0.05f, 0f, 1f, "{0:P0}");
+            RaytracingCamera.GISceneryLightmapSources = Stepper("VAB/SPH lightmap kept whole above (windows, lamps)", RaytracingCamera.GISceneryLightmapSources, 0.1f, 0f, 8f, "{0:F1}");
 
-            DrawIndirectRays(RaytracedShadows.GIRays);
+            DrawIndirectRays(RaytracingCamera.GIRays);
             GUILayout.Label("Sky and lights: the RT world tab; shading at the hits: the Shading tab");
 
             Section("Denoiser");
-            RaytracedShadows.GIDenoiser = Cycle("Denoiser", RaytracedShadows.GIDenoiser);
-            if (RaytracedShadows.GIDenoiser != RaytracedShadows.GIDenoiserMode.Off)
+            RaytracingCamera.GIDenoiser = Cycle("Denoiser", RaytracingCamera.GIDenoiser);
+            if (RaytracingCamera.GIDenoiser != RaytracingCamera.GIDenoiserMode.Off)
             {
-                RaytracedShadows.GIAccumulatedFrames = (int)Doubler("History", RaytracedShadows.GIAccumulatedFrames, 2f, 240f, "{0:F0} frames");
-                RaytracedShadows.GIPrepassBlur = Stepper("Pre-blur", RaytracedShadows.GIPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
-                if (RaytracedShadows.GIDenoiser == RaytracedShadows.GIDenoiserMode.ReLAX || RaytracedShadows.GIDenoiser == RaytracedShadows.GIDenoiserMode.ReLAXSH)
-                    RaytracedShadows.GIAntilag = Toggle("ReLAX antilag", RaytracedShadows.GIAntilag);
+                RaytracingCamera.GIAccumulatedFrames = (int)Doubler("History", RaytracingCamera.GIAccumulatedFrames, 2f, 240f, "{0:F0} frames");
+                RaytracingCamera.GIPrepassBlur = Stepper("Pre-blur", RaytracingCamera.GIPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
+                if (RaytracingCamera.GIDenoiser == RaytracingCamera.GIDenoiserMode.ReLAX || RaytracingCamera.GIDenoiser == RaytracingCamera.GIDenoiserMode.ReLAXSH)
+                    RaytracingCamera.GIAntilag = Toggle("ReLAX antilag", RaytracingCamera.GIAntilag);
             }
 
             Section("Debug");
-            bool giDebug = Toggle("Show the GI alone", RaytracedShadows.GIDebugView);
-            if (giDebug && !RaytracedShadows.GIDebugView) RaytracedShadows.ReflectionsDebugView = RaytracedShadows.GlassDebugView = false; // one at a time
-            RaytracedShadows.GIDebugView = giDebug;
-            if (RaytracedShadows.GIDebugView)
+            bool giDebug = Toggle("Show the GI alone", RaytracingCamera.GIDebugView);
+            if (giDebug && !RaytracingCamera.GIDebugView) RaytracingCamera.ReflectionsDebugView = RaytracingCamera.GlassDebugView = false; // one at a time
+            RaytracingCamera.GIDebugView = giDebug;
+            if (RaytracingCamera.GIDebugView)
             {
-                RaytracedShadows.GIMode = Cycle("Shows", RaytracedShadows.GIMode);
-                RaytracedShadows.GIExposure = Doubler("Exposure", RaytracedShadows.GIExposure, 1f / 64f, 64f, "{0:F2}");
-                if (RaytracedShadows.GIRays.ScreenTraced)
+                RaytracingCamera.GIMode = Cycle("Shows", RaytracingCamera.GIMode);
+                RaytracingCamera.GIExposure = Doubler("Exposure", RaytracingCamera.GIExposure, 1f / 64f, 64f, "{0:F2}");
+                if (RaytracingCamera.GIRays.ScreenTraced)
                     GUILayout.Label("\"ScreenTrace\": green screen hit, orange ray traced after it, red ray traced alone, blue missed");
             }
-            if (RaytracedShadows.GIDenoiser != RaytracedShadows.GIDenoiserMode.Off)
-                NrdValidationToggle(RaytracedShadows.NrdValidationMode.RTGI);
-            RaytracedShadows.ReflectionsPassDebug = Toggle("Reflections pass coverage (red: GI, green: range, blue: albedo)", RaytracedShadows.ReflectionsPassDebug);
+            if (RaytracingCamera.GIDenoiser != RaytracingCamera.GIDenoiserMode.Off)
+                NrdValidationToggle(RaytracingCamera.NrdValidationMode.RTGI);
+            RaytracingCamera.ReflectionsPassDebug = Toggle("Reflections pass coverage (red: GI, green: range, blue: albedo)", RaytracingCamera.ReflectionsPassDebug);
         }
 
         void DrawReflectionsTab()
         {
             if (NeedsNative("RT reflections")) return;
-            RaytracedShadows.ApplyReflections = Switch("RT reflections", RaytracedShadows.ApplyReflections);
+            RaytracingCamera.ApplyReflections = Switch("RT reflections", RaytracingCamera.ApplyReflections);
             Cost("rays and denoiser", costReflections);
-            if (!RaytracedShadows.SurfaceModesAvailable)
+            if (!RaytracingCamera.SurfaceModesAvailable)
                 GUILayout.Label("Needs rtgi (vertex data and materials)");
-            if (RaytracedShadows.ApplyReflections && !DeferredLighting.Installed)
+            if (RaytracingCamera.ApplyReflections && !DeferredLighting.Installed)
                 GUILayout.Label("Needs Deferred (its reflections pass)");
             if (DeferredSSR.Off)
                 GUILayout.Label("Deferred's SSR is off meanwhile");
 
             Section("Reflections");
-            RaytracedShadows.ReflectionsResolution = Cycle("Resolution (traced, denoised)", RaytracedShadows.ReflectionsResolution);
-            RaytracedShadows.ReflectionsCheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracedShadows.ReflectionsCheckerboard);
-            DrawIndirectRays(RaytracedShadows.ReflectionsRays);
+            RaytracingCamera.ReflectionsResolution = Cycle("Resolution (traced, denoised)", RaytracingCamera.ReflectionsResolution);
+            RaytracingCamera.ReflectionsCheckerboard = Toggle("Checkerboard (half the rays, needs the denoiser)", RaytracingCamera.ReflectionsCheckerboard);
+            DrawIndirectRays(RaytracingCamera.ReflectionsRays);
             GUILayout.Label("Sky and lights: the RT world tab; surfaces: the Shading tab");
 
             Section("Denoiser");
-            RaytracedShadows.ReflectionsDenoiser = Cycle("Denoiser", RaytracedShadows.ReflectionsDenoiser);
-            if (RaytracedShadows.ReflectionsDenoiser != RaytracedShadows.ReflectionsDenoiserMode.Off)
+            RaytracingCamera.ReflectionsDenoiser = Cycle("Denoiser", RaytracingCamera.ReflectionsDenoiser);
+            if (RaytracingCamera.ReflectionsDenoiser != RaytracingCamera.ReflectionsDenoiserMode.Off)
             {
-                RaytracedShadows.ReflectionsAccumulatedFrames = (int)Doubler("History", RaytracedShadows.ReflectionsAccumulatedFrames, 2f, 240f, "{0:F0} frames");
-                RaytracedShadows.ReflectionsPrepassBlur = Stepper("Pre-blur", RaytracedShadows.ReflectionsPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
-                if (RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAX || RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH)
-                    RaytracedShadows.ReflectionsAntilag = Toggle("ReLAX antilag", RaytracedShadows.ReflectionsAntilag);
-                if (RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReLAXSH || RaytracedShadows.ReflectionsDenoiser == RaytracedShadows.ReflectionsDenoiserMode.ReBLURSH)
+                RaytracingCamera.ReflectionsAccumulatedFrames = (int)Doubler("History", RaytracingCamera.ReflectionsAccumulatedFrames, 2f, 240f, "{0:F0} frames");
+                RaytracingCamera.ReflectionsPrepassBlur = Stepper("Pre-blur", RaytracingCamera.ReflectionsPrepassBlur, 10f, 0f, 100f, "{0:F0} px");
+                if (RaytracingCamera.ReflectionsDenoiser == RaytracingCamera.ReflectionsDenoiserMode.ReLAX || RaytracingCamera.ReflectionsDenoiser == RaytracingCamera.ReflectionsDenoiserMode.ReLAXSH)
+                    RaytracingCamera.ReflectionsAntilag = Toggle("ReLAX antilag", RaytracingCamera.ReflectionsAntilag);
+                if (RaytracingCamera.ReflectionsDenoiser == RaytracingCamera.ReflectionsDenoiserMode.ReLAXSH || RaytracingCamera.ReflectionsDenoiser == RaytracingCamera.ReflectionsDenoiserMode.ReBLURSH)
                 {
-                    RaytracedShadows.SpecularResolve = Cycle("SH resolve", RaytracedShadows.SpecularResolve);
-                    if (RaytracedShadows.SpecularResolve != RaytracedShadows.SpecularResolveMode.NRD)
-                        RaytracedShadows.SpecularResolveStrength = Stepper("SG resolve strength", RaytracedShadows.SpecularResolveStrength, 0.05f, 0f, 1f, "{0:P0}");
+                    RaytracingCamera.SpecularResolve = Cycle("SH resolve", RaytracingCamera.SpecularResolve);
+                    if (RaytracingCamera.SpecularResolve != RaytracingCamera.SpecularResolveMode.NRD)
+                        RaytracingCamera.SpecularResolveStrength = Stepper("SG resolve strength", RaytracingCamera.SpecularResolveStrength, 0.05f, 0f, 1f, "{0:P0}");
                 }
             }
 
             Section("Debug");
-            bool reflectionsDebug = Toggle("Show the reflections alone", RaytracedShadows.ReflectionsDebugView);
-            if (reflectionsDebug && !RaytracedShadows.ReflectionsDebugView) RaytracedShadows.GIDebugView = RaytracedShadows.GlassDebugView = false; // one at a time
-            RaytracedShadows.ReflectionsDebugView = reflectionsDebug;
-            if (RaytracedShadows.ReflectionsDebugView)
+            bool reflectionsDebug = Toggle("Show the reflections alone", RaytracingCamera.ReflectionsDebugView);
+            if (reflectionsDebug && !RaytracingCamera.ReflectionsDebugView) RaytracingCamera.GIDebugView = RaytracingCamera.GlassDebugView = false; // one at a time
+            RaytracingCamera.ReflectionsDebugView = reflectionsDebug;
+            if (RaytracingCamera.ReflectionsDebugView)
             {
-                RaytracedShadows.ReflectionsMode = Cycle("Shows", RaytracedShadows.ReflectionsMode);
-                RaytracedShadows.GIExposure = Doubler("Exposure", RaytracedShadows.GIExposure, 1f / 64f, 64f, "{0:F2}");
-                if (RaytracedShadows.ReflectionsRays.ScreenTraced)
+                RaytracingCamera.ReflectionsMode = Cycle("Shows", RaytracingCamera.ReflectionsMode);
+                RaytracingCamera.GIExposure = Doubler("Exposure", RaytracingCamera.GIExposure, 1f / 64f, 64f, "{0:F2}");
+                if (RaytracingCamera.ReflectionsRays.ScreenTraced)
                     GUILayout.Label("\"ScreenTrace\": green screen hit, orange ray traced after it, red ray traced alone, blue missed");
             }
-            if (RaytracedShadows.ReflectionsDenoiser != RaytracedShadows.ReflectionsDenoiserMode.Off)
-                NrdValidationToggle(RaytracedShadows.NrdValidationMode.Reflections);
+            if (RaytracingCamera.ReflectionsDenoiser != RaytracingCamera.ReflectionsDenoiserMode.Off)
+                NrdValidationToggle(RaytracingCamera.NrdValidationMode.Reflections);
         }
 
         void DrawGlassWaterTab()
         {
             if (NeedsNative("Glass and water reflections")) return;
-            RaytracedShadows.GlassReflections = Switch("Glass reflections (visors, windows)", RaytracedShadows.GlassReflections);
-            RaytracedShadows.OceanReflections = Switch("Water reflections (Scatterer's ocean)", RaytracedShadows.OceanReflections);
+            RaytracingCamera.GlassReflections = Switch("Glass reflections (visors, windows)", RaytracingCamera.GlassReflections);
+            RaytracingCamera.OceanReflections = Switch("Water reflections (Scatterer's ocean)", RaytracingCamera.OceanReflections);
             Cost("mirror rays", costGlass);
 
             Section("Glass and water");
-            if (RaytracedShadows.GlassReflections || RaytracedShadows.OceanReflections)
-                RaytracedShadows.GlassResolution = Cycle("Resolution (traced, mirror rays, not denoised)", RaytracedShadows.GlassResolution);
-            if (RaytracedShadows.GlassReflections)
+            if (RaytracingCamera.GlassReflections || RaytracingCamera.OceanReflections)
+                RaytracingCamera.GlassResolution = Cycle("Resolution (traced, mirror rays, not denoised)", RaytracingCamera.GlassResolution);
+            if (RaytracingCamera.GlassReflections)
             {
-                RaytracedShadows.GlassReflectance = Stepper("Glass reflectance at normal incidence", RaytracedShadows.GlassReflectance, 0.01f, 0f, 1f, "{0:F2}");
+                RaytracingCamera.GlassReflectance = Stepper("Glass reflectance at normal incidence", RaytracingCamera.GlassReflectance, 0.01f, 0f, 1f, "{0:F2}");
                 GUILayout.Label($"{NativeScene.GlassRenderers.Count} glass renderers");
             }
-            if (RaytracedShadows.OceanReflections)
+            if (RaytracingCamera.OceanReflections)
             {
-                RaytracedShadows.WaterReflectance = Stepper("Water reflectance at normal incidence", RaytracedShadows.WaterReflectance, 0.005f, 0f, 1f, "{0:F3}");
-                GUILayout.Label(RaytracedShadows.OceanInView ? "Ocean in view (its waves' normals from Scatterer)" : "No Scatterer ocean in view");
+                RaytracingCamera.WaterReflectance = Stepper("Water reflectance at normal incidence", RaytracingCamera.WaterReflectance, 0.005f, 0f, 1f, "{0:F3}");
+                GUILayout.Label(RaytracingCamera.OceanInView ? "Ocean in view (its waves' normals from Scatterer)" : "No Scatterer ocean in view");
                 GUILayout.Label("Scatterer's own ocean SSR and sky reflections are off meanwhile");
             }
             GUILayout.Label("The ocean in the RT world: the RT world tab");
 
             Section("Debug");
-            if (RaytracedShadows.GlassReflections || RaytracedShadows.OceanReflections)
+            if (RaytracingCamera.GlassReflections || RaytracingCamera.OceanReflections)
             {
-                bool glassDebug = Toggle("Show the glass and water reflections alone", RaytracedShadows.GlassDebugView);
-                if (glassDebug && !RaytracedShadows.GlassDebugView) RaytracedShadows.GIDebugView = RaytracedShadows.ReflectionsDebugView = false; // one at a time
-                RaytracedShadows.GlassDebugView = glassDebug;
-                if (glassDebug) RaytracedShadows.GIExposure = Doubler("Exposure", RaytracedShadows.GIExposure, 1f / 64f, 64f, "{0:F2}");
+                bool glassDebug = Toggle("Show the glass and water reflections alone", RaytracingCamera.GlassDebugView);
+                if (glassDebug && !RaytracingCamera.GlassDebugView) RaytracingCamera.GIDebugView = RaytracingCamera.ReflectionsDebugView = false; // one at a time
+                RaytracingCamera.GlassDebugView = glassDebug;
+                if (glassDebug) RaytracingCamera.GIExposure = Doubler("Exposure", RaytracingCamera.GIExposure, 1f / 64f, 64f, "{0:F2}");
             }
         }
 
@@ -875,31 +875,31 @@ namespace KSPRaytracing
                 GUILayout.Label("Needs Deferred (its lighting pass)");
 
             Section("Roughness");
-            RaytracedShadows.RoughnessCurve = Stepper("Roughness curve (roughness ^ x, above 1 smoother)", RaytracedShadows.RoughnessCurve, 0.1f, 0.5f, 4f, "{0:F1}");
-            RaytracedShadows.GroundRoughnessCurve = Stepper("Ground's roughness curve (terrain)", RaytracedShadows.GroundRoughnessCurve, 0.1f, 0.5f, 4f, "{0:F1}");
+            RaytracingCamera.RoughnessCurve = Stepper("Roughness curve (roughness ^ x, above 1 smoother)", RaytracingCamera.RoughnessCurve, 0.1f, 0.5f, 4f, "{0:F1}");
+            RaytracingCamera.GroundRoughnessCurve = Stepper("Ground's roughness curve (terrain)", RaytracingCamera.GroundRoughnessCurve, 0.1f, 0.5f, 4f, "{0:F1}");
 
             Section("Hull windows");
-            RaytracedShadows.WindowMirrors = Toggle("Dark glossy areas as mirrors (windows)", RaytracedShadows.WindowMirrors);
-            if (RaytracedShadows.WindowMirrors)
+            RaytracingCamera.WindowMirrors = Toggle("Dark glossy areas as mirrors (windows)", RaytracingCamera.WindowMirrors);
+            if (RaytracingCamera.WindowMirrors)
             {
-                RaytracedShadows.WindowSmoothnessThreshold = Stepper("Smoothness above", RaytracedShadows.WindowSmoothnessThreshold, 0.05f, 0f, 1f, "{0:F2}");
-                RaytracedShadows.WindowAlbedoThreshold = Stepper("Albedo below", RaytracedShadows.WindowAlbedoThreshold, 0.025f, 0f, 1f, "{0:F3}");
+                RaytracingCamera.WindowSmoothnessThreshold = Stepper("Smoothness above", RaytracingCamera.WindowSmoothnessThreshold, 0.05f, 0f, 1f, "{0:F2}");
+                RaytracingCamera.WindowAlbedoThreshold = Stepper("Albedo below", RaytracingCamera.WindowAlbedoThreshold, 0.025f, 0f, 1f, "{0:F3}");
                 GUILayout.Label("Check with the reflections debug view's Smoothness or Roughness");
             }
 
-            if (RaytracedShadows.NativeMode)
+            if (RaytracingCamera.NativeMode)
             {
                 Section("At the rays' hits");
-                RaytracedShadows.GISpecular = Toggle("Specular highlights (sun and lights)", RaytracedShadows.GISpecular);
+                RaytracingCamera.GISpecular = Toggle("Specular highlights (sun and lights)", RaytracingCamera.GISpecular);
             }
 
             Section("Debug");
-            RaytracedShadows.ShowGroundMask = Toggle("Show the ground mask (green)", RaytracedShadows.ShowGroundMask);
+            RaytracingCamera.ShowGroundMask = Toggle("Show the ground mask (green)", RaytracingCamera.ShowGroundMask);
         }
 
         void DrawRTWorldTab()
         {
-            if (!RaytracedShadows.NativeMode)
+            if (!RaytracingCamera.NativeMode)
             {
                 Section("Skinned meshes");
                 RaytracingScene.IncludeSkinned = Toggle("Skinned meshes", RaytracingScene.IncludeSkinned);
@@ -923,17 +923,17 @@ namespace KSPRaytracing
             if (costWorldGpu >= 0f)
                 GUILayout.Label($"Cost: {costWorldGpu:F2} ms GPU (TLAS, skinning, BLAS builds), {costWorldCpu:F2} ms CPU (scene update, sky capture, lights)");
             Section("Sky (the rays that miss)");
-            RaytracedShadows.GISky = Cycle("Sky", RaytracedShadows.GISky);
-            RaytracedShadows.GIMissAmbient = Stepper("Ambient added to misses", RaytracedShadows.GIMissAmbient, 0.01f, 0f, 0.5f, "{0:F2}");
-            RaytracedShadows.GIMissAmbientBoostScale = Stepper("Plus KSP's ambient light boost times", RaytracedShadows.GIMissAmbientBoostScale, 0.05f, 0f, 1f, "{0:F2}");
-            GUILayout.Label($"Misses' ambient now: {RaytracedShadows.MissAmbient:F3} (ambient light boost {GameSettings.AMBIENTLIGHT_BOOSTFACTOR:P0})");
-            RaytracedShadows.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracedShadows.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
+            RaytracingCamera.GISky = Cycle("Sky", RaytracingCamera.GISky);
+            RaytracingCamera.GIMissAmbient = Stepper("Ambient added to misses", RaytracingCamera.GIMissAmbient, 0.01f, 0f, 0.5f, "{0:F2}");
+            RaytracingCamera.GIMissAmbientBoostScale = Stepper("Plus KSP's ambient light boost times", RaytracingCamera.GIMissAmbientBoostScale, 0.05f, 0f, 1f, "{0:F2}");
+            GUILayout.Label($"Misses' ambient now: {RaytracingCamera.MissAmbient:F3} (ambient light boost {GameSettings.AMBIENTLIGHT_BOOSTFACTOR:P0})");
+            RaytracingCamera.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracingCamera.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
 
             Section("Lights");
             GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
 
             Section("Range");
-            RaytracedShadows.RangeFadeStart = Stepper("RT effects fade out from (of the RT world's range, 0: never)", RaytracedShadows.RangeFadeStart, 0.05f, 0f, 0.95f, "{0:P0}");
+            RaytracingCamera.RangeFadeStart = Stepper("RT effects fade out from (of the RT world's range, 0: never)", RaytracingCamera.RangeFadeStart, 0.05f, 0f, 0.95f, "{0:P0}");
 
             Section("Skinned meshes");
             NativeScene.IncludeSkinned = Toggle("Skinned meshes (kerbals, flags)", NativeScene.IncludeSkinned);
@@ -947,14 +947,14 @@ namespace KSPRaytracing
 
             Section("Water");
             NativeScene.IncludeWater = Toggle("Oceans (the planets' ocean quads)", NativeScene.IncludeWater);
-            RaytracedShadows.OceanInWorld = Toggle("Scatterer's ocean (sea level sphere)", RaytracedShadows.OceanInWorld);
+            RaytracingCamera.OceanInWorld = Toggle("Scatterer's ocean (sea level sphere)", RaytracingCamera.OceanInWorld);
 
             if (NativeScene.ParallaxActive)
                 DrawParallaxSettings();
 
             Section("IVA");
-            RaytracedShadows.MaskBehindIVA = Toggle("Skip the outside behind the cockpit (all RT passes)", RaytracedShadows.MaskBehindIVA);
-            if (RaytracedShadows.MaskBehindIVA && RaytracedShadows.IVAMaskActive)
+            RaytracingCamera.MaskBehindIVA = Toggle("Skip the outside behind the cockpit (all RT passes)", RaytracingCamera.MaskBehindIVA);
+            if (RaytracingCamera.MaskBehindIVA && RaytracingCamera.IVAMaskActive)
                 GUILayout.Label("Masked this frame");
 
             Section("Checks");
@@ -999,40 +999,40 @@ namespace KSPRaytracing
         void DrawWorldDebug()
         {
             Section("Debug");
-            RaytracedShadows.WorldDebugView = Toggle("RT world view", RaytracedShadows.WorldDebugView);
-            if (RaytracedShadows.WorldDebugView)
+            RaytracingCamera.WorldDebugView = Toggle("RT world view", RaytracingCamera.WorldDebugView);
+            if (RaytracingCamera.WorldDebugView)
             {
-                RaytracedShadows.WorldDebugMode mode = Cycle("Mode", RaytracedShadows.DebugMode);
-                if (mode != RaytracedShadows.DebugMode) RaytracedShadows.DebugMode = mode;
-                RaytracedShadows.DebugGlassSeeThrough = Toggle("Glass panes as the shadow rays see them (through), else as the GI's (solid)", RaytracedShadows.DebugGlassSeeThrough);
+                RaytracingCamera.WorldDebugMode mode = Cycle("Mode", RaytracingCamera.DebugMode);
+                if (mode != RaytracingCamera.DebugMode) RaytracingCamera.DebugMode = mode;
+                RaytracingCamera.DebugGlassSeeThrough = Toggle("Glass panes as the shadow rays see them (through), else as the GI's (solid)", RaytracingCamera.DebugGlassSeeThrough);
                 GUILayout.BeginHorizontal();
-                GUILayout.Label($"Ray length: {RaytracedShadows.DebugMaxDistance:F0} m");
-                if (GUILayout.Button("/2", GUILayout.Width(30))) RaytracedShadows.DebugMaxDistance = Mathf.Max(50f, RaytracedShadows.DebugMaxDistance * 0.5f);
-                if (GUILayout.Button("x2", GUILayout.Width(30))) RaytracedShadows.DebugMaxDistance = Mathf.Min(100000f, RaytracedShadows.DebugMaxDistance * 2f);
-                if (GUILayout.Button("RTGI's")) RaytracedShadows.DebugMaxDistance = RaytracedShadows.GIRays.MaxDistance;
-                if (GUILayout.Button("Reflections'")) RaytracedShadows.DebugMaxDistance = RaytracedShadows.ReflectionsRays.MaxDistance;
-                if (GUILayout.Button("100 km")) RaytracedShadows.DebugMaxDistance = 100000f;
+                GUILayout.Label($"Ray length: {RaytracingCamera.DebugMaxDistance:F0} m");
+                if (GUILayout.Button("/2", GUILayout.Width(30))) RaytracingCamera.DebugMaxDistance = Mathf.Max(50f, RaytracingCamera.DebugMaxDistance * 0.5f);
+                if (GUILayout.Button("x2", GUILayout.Width(30))) RaytracingCamera.DebugMaxDistance = Mathf.Min(100000f, RaytracingCamera.DebugMaxDistance * 2f);
+                if (GUILayout.Button("RTGI's")) RaytracingCamera.DebugMaxDistance = RaytracingCamera.GIRays.MaxDistance;
+                if (GUILayout.Button("Reflections'")) RaytracingCamera.DebugMaxDistance = RaytracingCamera.ReflectionsRays.MaxDistance;
+                if (GUILayout.Button("100 km")) RaytracingCamera.DebugMaxDistance = 100000f;
                 GUILayout.EndHorizontal();
-                if (RaytracedShadows.DebugMode <= RaytracedShadows.WorldDebugMode.Smoothness && !RaytracedShadows.SurfaceModesAvailable)
+                if (RaytracingCamera.DebugMode <= RaytracingCamera.WorldDebugMode.Smoothness && !RaytracingCamera.SurfaceModesAvailable)
                     GUILayout.Label("Needs native mode with rtgi: showing SunShadow");
-                if (RaytracedShadows.DebugMode == RaytracedShadows.WorldDebugMode.Categories)
+                if (RaytracingCamera.DebugMode == RaytracingCamera.WorldDebugMode.Categories)
                     GUILayout.Label("Terrain: green, Parts: grey, Kerbals: orange,\nIVA: magenta, Scenery: blue, Other: yellow,\nSkinned: cyan, Water: navy");
 
                 // Object at the crosshair (screen center), also logged
-                if (RaytracedShadows.NativeMode)
+                if (RaytracingCamera.NativeMode)
                 {
                     GUILayout.BeginHorizontal();
                     if (GUILayout.Button("Pick center"))
-                        RaytracedShadows.PickRequested = true;
+                        RaytracingCamera.PickRequested = true;
                     if (GUILayout.Button("Pick shadow caster at center"))
-                        RaytracedShadows.PickShadowRequested = true;
+                        RaytracingCamera.PickShadowRequested = true;
                     GUILayout.EndHorizontal();
-                    if (RaytracedShadows.LastPick.Length > 0)
-                        GUILayout.Label(RaytracedShadows.LastPick, GUILayout.MaxWidth(WindowWidth));
+                    if (RaytracingCamera.LastPick.Length > 0)
+                        GUILayout.Label(RaytracingCamera.LastPick, GUILayout.MaxWidth(WindowWidth));
                 }
             }
-            if (RaytracedShadows.NativeMode && RaytracedShadows.MaskBehindIVA)
-                RaytracedShadows.ShowIVAMask = Toggle("Show the IVA mask (red: outside skipped, yellow: margin)", RaytracedShadows.ShowIVAMask);
+            if (RaytracingCamera.NativeMode && RaytracingCamera.MaskBehindIVA)
+                RaytracingCamera.ShowIVAMask = Toggle("Show the IVA mask (red: outside skipped, yellow: margin)", RaytracingCamera.ShowIVAMask);
         }
 
         // statRows from start to end (exclusive)
