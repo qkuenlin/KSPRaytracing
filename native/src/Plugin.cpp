@@ -15,6 +15,7 @@
 #include <psapi.h>
 
 #include "Bridge/Bridge.h"
+#include "Fsr/Fsr.h"
 #include "Denoiser/Denoiser.h"
 #include "BlueNoise.h"
 
@@ -1188,6 +1189,7 @@ namespace
         RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
         RenderEvent_ReloadShaders = 4, // shaders read again from PluginData/Shaders/*.cso
         RenderEvent_Glass = 5, // IssuePluginEventAndData, data = shadow view index: its glass mirrors (after its shadows)
+        RenderEvent_Fsr = 6, // the FSR upscale (Fsr.h), after the 3D cameras
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1330,6 +1332,7 @@ namespace
         if (g_device)
             g_device->waitForIdle();
 
+        Fsr::Release();
         ReleaseTestTarget();
         ReleaseShadowViews();
         ReleaseScene();
@@ -1348,6 +1351,9 @@ namespace
         g_giUpsamplePipeline = nullptr;
         g_giUpsampleLayout = nullptr;
         g_giUpsampleShader = nullptr;
+        g_validationPipeline = nullptr; // NRD's validation overlay: kept, the next device's creation freed it with the old device gone
+        g_validationLayout = nullptr;
+        g_validationShader = nullptr;
         g_giResolveLayout = nullptr;
         for (auto& shader : g_giResolveShader) shader = nullptr;
         g_giLightBuffer = nullptr;
@@ -4246,8 +4252,9 @@ namespace
                 CreateSharedTexture(adopted.positions, false, name + " positions", view.positions) &&
                 CreateSharedTexture(adopted.normals, false, name + " normals", view.normals))
             {
-                // The output at the G-buffer's size divided by an integer scale (rounded up): the trace's resolution
-                const uint32_t scale = std::max<uint32_t>(1, view.output.width ? view.positions.width / view.output.width : 1);
+                // The output at the G-buffer's size divided by an integer scale (rounded up): the trace's resolution;
+                // the scale rounded up from the sizes too (odd widths: 2293 / 1147 is 1 rounded down)
+                const uint32_t scale = std::max<uint32_t>(1, view.output.width ? (view.positions.width + view.output.width - 1) / view.output.width : 1);
                 if (view.normals.width != view.positions.width || view.normals.height != view.positions.height ||
                     (view.positions.width + scale - 1) / scale != view.output.width ||
                     (view.positions.height + scale - 1) / scale != view.output.height)
@@ -5355,6 +5362,7 @@ namespace
             break;
         case RenderEvent_TestPattern: RenderTestPattern(); break;
         case RenderEvent_ReloadShaders: ReloadShaders(); break;
+        case RenderEvent_Fsr: Fsr::Render(); break;
         default: break;
         }
     }
@@ -5381,6 +5389,7 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
         return true;
 
     KSPD3D12_SetLogCallback([](const char* message) { Log(message); });
+    Fsr::SetLog([](const std::string& message) { Log(message); });
     if (!KSPD3D12_Initialize(d3d11Resource))
     {
         char status[512];

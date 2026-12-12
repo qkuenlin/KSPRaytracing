@@ -45,6 +45,7 @@
   <ItemGroup>
     <Compile Include="DeferredLighting.cs" />
     <Compile Include="DeferredSSR.cs" />
+    <Compile Include="FsrUpscaler.cs" />
     <Compile Include="GILights.cs" />
     <Compile Include="ScattererOcean.cs" />
     <Compile Include="SceneryLightmapper.cs" />

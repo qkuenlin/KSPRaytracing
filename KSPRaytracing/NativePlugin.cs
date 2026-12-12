@@ -168,6 +168,11 @@ namespace KSPRaytracing
         delegate void SetGICheckerboardFn(int mask);
         delegate void SetScreenTraceFn(int kind, int enabled, int steps, float maxDistance, float thickness, int emission);
         delegate void SetScreenMaterialFn(int view, IntPtr albedoTexture, IntPtr specularTexture);
+        delegate void SetFsrTexturesFn(IntPtr color, IntPtr depth, IntPtr motion, IntPtr output);
+        delegate void SetFsrFrameFn(float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,
+                                    float cameraFar, float fovY, float frameTimeMs, float sharpness, int reset, int debugView);
+        delegate float GetFsrGpuMsFn();
+        delegate int GetFsrInfoFn(System.Text.StringBuilder buffer, int size);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetRelaxAntilagFn(int gi, int reflections);
@@ -244,6 +249,10 @@ namespace KSPRaytracing
         static SetSplitIndirectFn setSplitIndirect;
         static SetGICheckerboardFn setGICheckerboard;
         static SetScreenTraceFn setScreenTrace;
+        static SetFsrTexturesFn setFsrTextures;
+        static SetFsrFrameFn setFsrFrame;
+        static GetFsrGpuMsFn getFsrGpuMs;
+        static GetFsrInfoFn getFsrInfo;
         static SetScreenMaterialFn setScreenMaterial;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
@@ -259,6 +268,7 @@ namespace KSPRaytracing
         public const int RenderEventShutdown = 3;
         public const int RenderEventReloadShaders = 4;
         public const int RenderEventGlass = 5; // with data: shadow view index (after its shadow event)
+        public const int RenderEventFsr = 6;   // the FSR upscale (FsrUpscaler), after the main camera
 
         // Reads the native shaders again (PluginData/Shaders/*.cso, embedded copies otherwise) on the render thread
         public static void ReloadShaders()
@@ -350,6 +360,10 @@ namespace KSPRaytracing
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
             setGICheckerboard = GetExport<SetGICheckerboardFn>(module, "KSPRT_SetGICheckerboard");
             setScreenTrace = GetExport<SetScreenTraceFn>(module, "KSPRT_SetScreenTrace");
+            setFsrTextures = GetExport<SetFsrTexturesFn>(module, "KSPRT_SetFsrTextures");
+            setFsrFrame = GetExport<SetFsrFrameFn>(module, "KSPRT_SetFsrFrame");
+            getFsrGpuMs = GetExport<GetFsrGpuMsFn>(module, "KSPRT_GetFsrGpuMs");
+            getFsrInfo = GetExport<GetFsrInfoFn>(module, "KSPRT_GetFsrInfo");
             setScreenMaterial = GetExport<SetScreenMaterialFn>(module, "KSPRT_SetScreenMaterial");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
@@ -581,6 +595,35 @@ namespace KSPRaytracing
             if (Initialized && setScreenTrace != null)
                 setScreenTrace(reflections ? 1 : 0, rays.ScreenTrace ? 1 : 0, rays.ScreenTraceSteps, rays.ScreenTraceMaxDistance,
                                rays.ScreenTraceThickness, rays.ScreenTraceEmission ? 1 : 0);
+        }
+
+        // FSR (FsrUpscaler): Unity's color, depth, motion vectors (render resolution) and output (display resolution);
+        // all zero releases them
+        public static void SetFsrTextures(IntPtr color, IntPtr depth, IntPtr motion, IntPtr output)
+        {
+            if (Initialized && setFsrTextures != null) setFsrTextures(color, depth, motion, output);
+        }
+
+        public static bool FsrAvailable => Initialized && setFsrTextures != null && setFsrFrame != null;
+
+        public static void SetFsrFrame(float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,
+                                       float cameraFar, float fovY, float frameTimeMs, float sharpness, bool reset, bool debugView)
+        {
+            if (Initialized && setFsrFrame != null)
+                setFsrFrame(jitterX, jitterY, motionScaleX, motionScaleY, cameraNear, cameraFar, fovY, frameTimeMs, sharpness, reset ? 1 : 0, debugView ? 1 : 0);
+        }
+
+        // The last upscale's GPU time (ms)
+        public static float FsrGpuMs => Initialized && getFsrGpuMs != null ? getFsrGpuMs() : 0f;
+
+        // The active upscaler ("FSR 4.1.2"...), the versions offered, the upscales dispatched and the last result
+        public static string[] FsrInfo()
+        {
+            if (!Initialized || getFsrInfo == null) return new[] { "plugin without FSR", "", "0", "-1" };
+            var buffer = new System.Text.StringBuilder(1024);
+            getFsrInfo(buffer, buffer.Capacity);
+            string[] parts = buffer.ToString().Split('|');
+            return parts.Length == 4 ? parts : new[] { buffer.ToString(), "", "0", "-1" };
         }
 
         // A shadow view's G-buffer albedo and specular copies for the screen trace's hits (null: none, a forward camera)

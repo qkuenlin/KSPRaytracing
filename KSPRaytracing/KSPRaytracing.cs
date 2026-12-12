@@ -97,6 +97,7 @@ namespace KSPRaytracing
                     SceneManager.sceneLoaded += OnSceneLoadedNative;
                     GameEvents.OnCameraChange.Add(OnCameraChange);
                     OnSceneLoadedNative(new Scene(), LoadSceneMode.Single);
+                    gameObject.AddComponent<FsrUpscaler>();
                 }
                 return;
             }
@@ -572,11 +573,11 @@ namespace KSPRaytracing
         }
 
         // Debug window: a header (master switch, frame rate), one tab at a time, the shader reloads and Close at the bottom
-        enum Tab { Shadows, RTGI, Reflections, GlassWater, Shading, RTWorld, Timings, Memory }
-        static readonly string[] TabNames = { "Shadows", "RTGI", "Reflections", "Glass, water", "Shading", "RT world", "Timings", "Memory" };
+        enum Tab { Shadows, RTGI, Reflections, GlassWater, Shading, RTWorld, Upscaling, Timings, Memory }
+        static readonly string[] TabNames = { "Shadows", "RTGI", "Reflections", "Glass, water", "Shading", "RT world", "Upscaling", "Timings", "Memory" };
         Tab tab = Tab.Shadows;
         GUIStyle sectionStyle;
-        const float WindowWidth = 560f;
+        const float WindowWidth = 600f;
 
         void DrawWindow(int id)
         {
@@ -619,6 +620,7 @@ namespace KSPRaytracing
                     case Tab.GlassWater: DrawGlassWaterTab(); break;
                     case Tab.Shading: DrawShadingTab(); break;
                     case Tab.RTWorld: DrawRTWorldTab(); break;
+                    case Tab.Upscaling: DrawUpscalingTab(); break;
                     case Tab.Timings: DrawStatsTab(0, statMemoryStart); break;
                     case Tab.Memory: DrawStatsTab(statMemoryStart, statRows.Count); break;
                 }
@@ -1006,6 +1008,45 @@ namespace KSPRaytracing
                 SceneRenderers.RequestCheck();
 
             DrawWorldDebug();
+        }
+
+        void DrawUpscalingTab()
+        {
+            if (NeedsNative("Upscaling")) return;
+            FsrUpscaler.Mode = Cycle("Upscaler", FsrUpscaler.Mode);
+            if (FsrUpscaler.Mode == FsrUpscaler.Upscaler.None)
+            {
+                GUILayout.Label("Upscales the 3D view (galaxy, scaled space, local, IVA); the UI stays at the display resolution");
+                return;
+            }
+            FsrUpscaler.ScalingMode = Cycle($"Scaling (x{FsrUpscaler.Ratio(FsrUpscaler.ScalingMode):0.0#} per axis)", FsrUpscaler.ScalingMode);
+            GUILayout.Label(FsrUpscaler.Active
+                ? $"Cost: {NativePlugin.FsrGpuMs:F2} ms GPU (upscale)   {FsrUpscaler.RenderSize.x}x{FsrUpscaler.RenderSize.y} -> {FsrUpscaler.DisplaySize.x}x{FsrUpscaler.DisplaySize.y}"
+                : "Not upscaling now (no main 3D camera in this scene)");
+
+            string[] info = NativePlugin.FsrInfo();
+            Section("FSR");
+            GUILayout.Label($"Version: {info[0]}" + (info[1].Length > 0 ? $" (offered: {info[1]})" : ""));
+            FsrUpscaler.Sharpness = Stepper("Sharpening (0: off)", FsrUpscaler.Sharpness, 0.05f, 0f, 1f, "{0:F2}");
+            FsrUpscaler.MipBias = Toggle("Texture mip bias (sharper textures, as AMD recommends)", FsrUpscaler.MipBias);
+            if (FsrUpscaler.MipBias)
+            {
+                FsrUpscaler.MipBiasOffset = Stepper("Mip bias offset (AMD: -1)", FsrUpscaler.MipBiasOffset, 0.25f, -2f, 1f, "{0:F2}");
+                GUILayout.Label($"Mip bias: {FsrUpscaler.AppliedMipBias:F2} on {FsrUpscaler.BiasedTextures} textures");
+            }
+
+            Section("Debug");
+            GUILayout.Label($"Upscales dispatched: {info[2]}, last result {info[3]} (0: OK), frames presented: {FsrUpscaler.PresentedFrames}");
+            FsrUpscaler.DebugView = Toggle("FSR's debug view", FsrUpscaler.DebugView);
+            FsrUpscaler.Present = Cycle("Present shows", FsrUpscaler.Present);
+            if (GUILayout.Button("Log one frame's cameras (KSP.log)"))
+                FsrUpscaler.LogNextFrame = true;
+            FsrUpscaler.FlipJitterX = Toggle("Flip the jitter's x (check: steady and sharp is right)", FsrUpscaler.FlipJitterX);
+            FsrUpscaler.FlipJitterY = Toggle("Flip the jitter's y (check: steady and sharp is right)", FsrUpscaler.FlipJitterY);
+            FsrUpscaler.JitterOff = Toggle("No jitter (check: spatial only, blurrier)", FsrUpscaler.JitterOff);
+            FsrUpscaler.FlipInput = Toggle("Flip the input vertically (check: upright is right)", FsrUpscaler.FlipInput);
+            FsrUpscaler.OceanMotion = Toggle("Ocean surface's depth and motion (else Unity's, under it)", FsrUpscaler.OceanMotion);
+            FsrUpscaler.SkyMotion = Toggle("Sky's motion from the camera's rotation (else Unity's)", FsrUpscaler.SkyMotion);
         }
 
         // The RT world tab's bottom

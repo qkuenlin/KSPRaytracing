@@ -53,6 +53,10 @@ namespace KSPRaytracing
             }
 
             camera.CopyFrom(source);
+            // Square 90 degree faces: not the source's own projection (FSR jitters it at the render's aspect)
+            camera.ResetProjectionMatrix();
+            camera.ResetWorldToCameraMatrix();
+            camera.rect = new Rect(0f, 0f, 1f, 1f); // copied inside the source's rendering: FSR's scaled viewport
             camera.transform.position = source.transform.position;
             camera.cullingMask = CullingMask;
             camera.clearFlags = CameraClearFlags.SolidColor;
