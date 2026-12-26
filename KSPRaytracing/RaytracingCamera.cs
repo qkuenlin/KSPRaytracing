@@ -232,6 +232,16 @@ namespace KSPRaytracing
 
         public static bool SurfaceModesAvailable => NativeMode && NativeScene.VertexDataForAll;
 
+        // A camera's view in the native plugin when it can be DLSS Ray Reconstruction's (Upscaling): ray traced with its
+        // guides, in deferred rendering (the G-buffer's albedo and specular), else -1
+        public static int RayReconstructionView(Camera camera)
+        {
+            if (camera == null || !NativeMode) return -1;
+            var raytracing = camera.GetComponent<RaytracingCamera>();
+            return raytracing != null && raytracing.isActiveAndEnabled && camera.actualRenderingPath == RenderingPath.DeferredShading &&
+                   raytracing.inputsMaterial != null && raytracing.inputsMaterial.passCount > 1 ? raytracing.nativeView : -1;
+        }
+
         // The mode traced and displayed
         static WorldDebugMode EffectiveDebugMode =>
             worldDebugMode <= WorldDebugMode.Smoothness && !SurfaceModesAvailable ? WorldDebugMode.SunShadow : worldDebugMode;
@@ -790,8 +800,9 @@ namespace KSPRaytracing
             rayCommandBuffer.Blit(null, inputTexture, inputsMaterial, 0);
             if (NativeMode && guideTexture != null && inputsMaterial.passCount > 1)
                 rayCommandBuffer.Blit(null, guideTexture, inputsMaterial, 1);
-            // The screen trace's hits: the G-buffer's albedo and specular as they are
-            bool screenMaterial = NativeMode && deferred && (GIRays.ScreenTraced || ReflectionsRays.ScreenTraced) && albedoTexture != null && specularTexture != null;
+            // The screen trace's hits, DLSS Ray Reconstruction's guides: the G-buffer's albedo and specular as they are
+            bool screenMaterial = NativeMode && deferred && (GIRays.ScreenTraced || ReflectionsRays.ScreenTraced || Upscaling.RayReconstructs(targetCamera)) &&
+                                  albedoTexture != null && specularTexture != null;
             if (screenMaterial)
             {
                 rayCommandBuffer.Blit(BuiltinRenderTextureType.GBuffer0, albedoTexture);
@@ -925,9 +936,11 @@ namespace KSPRaytracing
             UpdateEnvironment(traceReflections || glassWanted);
             int scale = Mathf.Max((int)GIResolution, 1);
             int reflectionScale = Mathf.Max((int)ReflectionsResolution, 1);
-            if (enabled) GIStats.Pixels += (long)((giTexture.width + scale - 1) / scale) * ((giTexture.height + scale - 1) / scale);
+            bool fullResolution = Upscaling.RayReconstructs(targetCamera); // whatever the settings (native, RenderView)
+            int tracedScale = fullResolution ? 1 : scale, tracedReflectionScale = fullResolution ? 1 : reflectionScale;
+            if (enabled) GIStats.Pixels += (long)((giTexture.width + tracedScale - 1) / tracedScale) * ((giTexture.height + tracedScale - 1) / tracedScale);
             if (traceReflections)
-                GIStats.ReflectionPixels += (long)((giTexture.width + reflectionScale - 1) / reflectionScale) * ((giTexture.height + reflectionScale - 1) / reflectionScale);
+                GIStats.ReflectionPixels += (long)((giTexture.width + tracedReflectionScale - 1) / tracedReflectionScale) * ((giTexture.height + tracedReflectionScale - 1) / tracedReflectionScale);
             GIStats.Views++;
             if (nativeGI != giTexture)
             {

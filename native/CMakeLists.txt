@@ -56,6 +56,8 @@ set(SHADERS
     "ShadowRays:ShadowRays:-" "WorldDebugRays:WorldDebugRays:-" "Skinning:Skinning:-"
     "Guides:Guides:-" "SigmaResolve:SigmaResolve:-" "GIDownsample:GIDownsample:-" "GIUpsample:GIUpsample:-"
     "NrdValidation:NrdValidation:-"
+    "RayReconstructionInputs:RayReconstructionInputs:-" "RayReconstructionOutput:RayReconstructionOutput:-"
+    "UpscaleInputsView:UpscaleInputsView:-" "HighlightGlow:HighlightGlow:-"
     # The RTGI (DIFFUSE) and the RT reflections (SPECULAR), with their GI debug views (DEBUG)
     "IndirectRaysDiffuse:IndirectRays:DIFFUSE" "IndirectRaysDiffuseDebug:IndirectRays:DIFFUSE,DEBUG=1"
     "IndirectRaysSpecular:IndirectRays:SPECULAR" "IndirectRaysSpecularDebug:IndirectRays:SPECULAR,DEBUG=1"
@@ -102,6 +104,11 @@ add_library(KSPRaytracingNative SHARED
     src/Upscale/Upscaling.h
     src/Upscale/Upscaler.cpp
     src/Upscale/Upscaler.h
+    src/Upscale/RayReconstruction.cpp
+    src/Upscale/RayReconstruction.h
+    src/Upscale/InputsView.cpp
+    src/Upscale/InputsView.h
+    src/Upscale/ComputePass.h
     src/Upscale/FsrUpscaler.cpp
     src/Upscale/DlssUpscaler.cpp
     ${SHADER_HEADERS}
@@ -135,13 +142,13 @@ set(FFX_DLLS
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll")
 
 # NVIDIA's signed Streamline and DLSS DLLs (not in the repository, see the README), loaded the same way
-# (DlssUpscaler.cpp). Optional: without them the build has no DLSS
+# (DlssUpscaler.cpp). Optional: without them the build has no DLSS, without the last two no Ray Reconstruction
 set(SL_DLLS)
-foreach(DLL sl.interposer sl.common sl.dlss nvngx_dlss)
+foreach(DLL sl.interposer sl.common sl.dlss nvngx_dlss sl.dlss_d nvngx_dlssd)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/Streamline/bin/${DLL}.dll")
         list(APPEND SL_DLLS "${CMAKE_CURRENT_SOURCE_DIR}/external/Streamline/bin/${DLL}.dll")
     else()
-        message(STATUS "${DLL}.dll not in external/Streamline/bin: no DLSS")
+        message(STATUS "${DLL}.dll not in external/Streamline/bin: no DLSS or Ray Reconstruction")
     endif()
 endforeach()
 

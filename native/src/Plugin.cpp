@@ -164,6 +164,8 @@ namespace
         bool sigmaHistory = false, sigmaFailed = false;
         int historyResetLogs = 0;
         uint64_t lastFrame = 0; // g_frameCount when it last ran: a gap (the debug window's bypass) restarts the histories
+        uint64_t rayReconstructionFrame = 0; // when it last ran for a ray reconstruction (undenoised, its guides ready)
+        bool rayReconstructionRays = false;  // with reflection rays
         float sigmaPrevViewToClip[16] = {}, sigmaPrevWorldToView[16] = {};
         float prevViewProj[16] = {};
         bool hasPrev = false;
@@ -4229,9 +4231,9 @@ namespace
 
     // The GI view's targets at the trace resolution (g_giScale, g_reflectionScale), made again when the scale or the output changes (the
     // denoiser's history restarts), and the trace resolution in the constants. False if they can't be made.
-    bool EnsureGITargets(int index, GIView& view, GIConstants& constants)
+    bool EnsureGITargets(int index, GIView& view, GIConstants& constants, bool fullResolution)
     {
-        const uint32_t scale = static_cast<uint32_t>(std::clamp((view.reflection ? g_reflectionScale : g_giScale).load(), 1, MaxGIScale));
+        const uint32_t scale = fullResolution ? 1u : static_cast<uint32_t>(std::clamp((view.reflection ? g_reflectionScale : g_giScale).load(), 1, MaxGIScale));
         const uint32_t width = (view.output.width + scale - 1) / scale, height = (view.output.height + scale - 1) / scale;
         if (view.scale != scale || view.traceWidth != width || view.traceHeight != height)
         {
@@ -4535,8 +4537,17 @@ namespace
         view.lastFrame = frameCount;
         if (resumed) view.sigmaHistory = false;
 
+        // Left to the upscaler's ray reconstruction (Upscaling.h, DLSS RR): the noise as it is, from one ray per pixel of each
+        // kind (shadows, GI, reflections) at the render resolution, whatever the settings: no SIGMA, ReLAX, ReBLUR, scaled
+        // or checkerboard rays. Only with its guides: the G-buffer's material, the same size (not in forward rendering)
+        ScreenMaterialView& screenMaterial = g_screenMaterials[index];
+        const bool screenMaterialReady = UpdateScreenMaterial(index) &&
+                                         screenMaterial.albedo.width == view.input.width && screenMaterial.albedo.height == view.input.height;
+        const bool rayReconstruction = Upscaling::RayReconstructs(index) && view.guide && screenMaterialReady;
+        if (rayReconstruction) constants.samples = std::min(constants.samples, 1u); // 0: no ray traced shadows
+
         if (view.guide) constants.flags |= 8u; // FlagGuide
-        if (g_sigma.load())
+        if (g_sigma.load() && !rayReconstruction)
         {
             constants.flags |= 1u; // FlagSigma
             if (g_guideDebugMode.load() == GuideDebugPenumbra) constants.flags |= 2u; // FlagShowPenumbra
@@ -4563,7 +4574,7 @@ namespace
                 giView.loggedNoGuide = true;
                 gi = false;
             }
-            if (gi && !EnsureGITargets(giSlot, giView, giConstantsOf[kind]))
+            if (gi && !EnsureGITargets(giSlot, giView, giConstantsOf[kind], rayReconstruction))
                 gi = false;
             giOf[kind] = gi;
             // Off for a while (the reflections or the GI turned off and on again): the history holds what was in view
@@ -4583,9 +4594,6 @@ namespace
             screenTraceOf[0] = g_screenTrace[0];
             screenTraceOf[1] = g_screenTrace[1];
         }
-        ScreenMaterialView& screenMaterial = g_screenMaterials[index];
-        const bool screenMaterialReady = UpdateScreenMaterial(index) &&
-                                         screenMaterial.albedo.width == view.input.width && screenMaterial.albedo.height == view.input.height;
         bool screenTracedOf[2] = {};
         for (int kind = 0; kind < 2; kind++)
             screenTracedOf[kind] = screenMaterialReady && screenTraceOf[kind].enabled && giOf[kind] && giViewOf[kind]->hitA;
@@ -4595,7 +4603,7 @@ namespace
         if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
         for (int kind = 0; kind < 2; kind++)
             if (giOf[kind]) KSPD3D12_CopyToShared(giViewOf[kind]->environment.shared.get());
-        if (screenTraced)
+        if (screenTraced || rayReconstruction)
         {
             KSPD3D12_CopyToShared(screenMaterial.albedo.shared.get());
             KSPD3D12_CopyToShared(screenMaterial.specular.shared.get());
@@ -4822,6 +4830,7 @@ namespace
             std::lock_guard<std::mutex> lock(g_giDenoiserMutex);
             reflectionDenoiser = g_reflectionDenoiser;
         }
+        if (rayReconstruction) giDenoiser.mode = reflectionDenoiser.mode = 0;
         // (KSPRT_SetReflectionDenoiser stores the specular modes already)
         const GIDenoiserSettings* denoiserOf[2] = { &giDenoiser, &reflectionDenoiser };
         bool giDenoiseOf[2] = {};
@@ -4839,6 +4848,7 @@ namespace
                 giConstants.flags = 1u | (Denoiser::IsSh(mode) ? 2u : 0u) | (Denoiser::IsReblur(mode) ? 16u : 0u); // FlagDenoise, FlagSh, FlagReblur
             if (g_giSpecular.load()) giConstants.flags |= 4u; // FlagSpecular
             if (g_eonDiffuse.load()) giConstants.flags |= 8u; // FlagEon
+            if (rayReconstruction && kind == 1) giConstants.flags |= 32u; // FlagHitDistance
             giConstants.missAmbient = g_missAmbient.load();
             // Checkerboard: NRD's valid pixels (BLACK: the diffuse instance's where (x ^ y ^ frameIndex) is even, the
             // specular's where odd), frameIndex the one DenoiseGI passes (relaxFrame before it counts this frame)
@@ -5064,6 +5074,9 @@ namespace
         g_commandList->close();
         g_device->executeCommandList(g_commandList);
 
+        view.rayReconstructionFrame = rayReconstruction ? frameCount : 0;
+        view.rayReconstructionRays = rayReconstruction && giOf[1];
+
         KSPD3D12_D3D12ToD3D11();
         KSPD3D12_CopyFromShared(view.mask.shared.get());
         if (debug)
@@ -5075,6 +5088,33 @@ namespace
             return;
 
         g_device->runGarbageCollection();
+    }
+
+    // Render thread, at the upscale event: a view's textures for the ray reconstruction's guides (Upscaling.h), false if it
+    // didn't run for it this frame (g_frameCount is the main thread's, which can be a frame ahead)
+    bool RayReconstructionGuides(int index, Upscaling::GuideView& result)
+    {
+        if (index < 0 || index >= MaxViews) return false;
+        const CameraView& view = g_cameraViews[index];
+        const ScreenMaterialView& material = g_screenMaterials[index];
+        const GIView& reflections = g_giViews[GIViewSlot(index, true)];
+        if (view.rayReconstructionFrame == 0 || g_frameCount.load() > view.rayReconstructionFrame + 1 ||
+            !view.input || !view.guide || !material.albedo || !material.specular)
+            return false;
+        result.input = NativeResource(view.input.texture);
+        result.guide = NativeResource(view.guide.texture);
+        result.albedo = NativeResource(material.albedo.texture);
+        result.specular = NativeResource(material.specular.texture);
+        result.reflectionRays = view.rayReconstructionRays && reflections.relaxIn0 ? NativeResource(reflections.relaxIn0) : nullptr;
+        result.width = view.input.width;
+        result.height = view.input.height;
+
+        // Without the projection's jitter: KSP's cameras have no other offset
+        FrameCamera camera = g_frameCameras[index];
+        camera.projection[2] = camera.projection[3] = 0.0f;
+        memcpy(result.cameraPos, camera.cameraPos, sizeof(result.cameraPos));
+        NrdMatrices(camera, result.viewToClip, result.worldToView); // column vectors stored by columns: row vectors by rows
+        return true;
     }
 
     // The glass mirrors of a shadow view (RenderEvent_Glass, after the view's shadow event in the same camera: its TLAS
@@ -5279,6 +5319,7 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
 
     KSPD3D12_SetLogCallback([](const char* message) { Log(message); });
     Upscaling::SetLog([](const std::string& message) { Log(message); });
+    Upscaling::SetGuideSource(&RayReconstructionGuides);
     if (!KSPD3D12_Initialize(d3d11Resource))
     {
         char status[512];

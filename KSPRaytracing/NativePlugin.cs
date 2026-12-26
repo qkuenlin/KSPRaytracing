@@ -173,6 +173,11 @@ namespace KSPRaytracing
         delegate int GetUpscaleErrorFn(int type, System.Text.StringBuilder buffer, int size);
         delegate void PrepareUpscalerFn(int type);
         delegate int GetUpscalerStateFn(int type);
+        delegate void SetRayReconstructionFn(int enabled, int model, int mainView, int ivaView);
+        delegate void SetUpscaleInputsViewFn(int view);
+        delegate void SetHighlightGlowFn(float falloff);
+        delegate int GetRayReconstructionErrorFn(int type, System.Text.StringBuilder buffer, int size);
+        delegate int GetRayReconstructedFn();
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetRelaxAntilagFn(int gi, int reflections);
@@ -255,6 +260,11 @@ namespace KSPRaytracing
         static GetUpscaleErrorFn getUpscaleError;
         static PrepareUpscalerFn prepareUpscaler;
         static GetUpscalerStateFn getUpscalerState;
+        static SetRayReconstructionFn setRayReconstruction;
+        static SetUpscaleInputsViewFn setUpscaleInputsView;
+        static SetHighlightGlowFn setHighlightGlow;
+        static GetRayReconstructionErrorFn getRayReconstructionError;
+        static GetRayReconstructedFn getRayReconstructed;
         static SetScreenMaterialFn setScreenMaterial;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
@@ -368,6 +378,11 @@ namespace KSPRaytracing
             getUpscaleError = GetExport<GetUpscaleErrorFn>(module, "KSPRT_GetUpscaleError");
             prepareUpscaler = GetExport<PrepareUpscalerFn>(module, "KSPRT_PrepareUpscaler");
             getUpscalerState = GetExport<GetUpscalerStateFn>(module, "KSPRT_GetUpscalerState");
+            setRayReconstruction = GetExport<SetRayReconstructionFn>(module, "KSPRT_SetRayReconstruction");
+            setUpscaleInputsView = GetExport<SetUpscaleInputsViewFn>(module, "KSPRT_SetUpscaleInputsView");
+            setHighlightGlow = GetExport<SetHighlightGlowFn>(module, "KSPRT_SetHighlightGlow");
+            getRayReconstructionError = GetExport<GetRayReconstructionErrorFn>(module, "KSPRT_GetRayReconstructionError");
+            getRayReconstructed = GetExport<GetRayReconstructedFn>(module, "KSPRT_GetRayReconstructed");
             setScreenMaterial = GetExport<SetScreenMaterialFn>(module, "KSPRT_SetScreenMaterial");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
@@ -640,6 +655,39 @@ namespace KSPRaytracing
             getUpscaleError((int)type, buffer, buffer.Capacity);
             return buffer.ToString();
         }
+
+        // Ray reconstruction (DLSS RR) in the upscaler's place, from the ray traced views of the main and IVA cameras (-1:
+        // none; without the main one the frame is upscaled): their denoisers off and one ray per pixel meanwhile. model:
+        // the upscaler's number for it, 0 its choice
+        public static void SetRayReconstruction(bool enabled, int model, int mainView, int ivaView)
+        {
+            if (Initialized && setRayReconstruction != null) setRayReconstruction(enabled ? 1 : 0, model, mainView, ivaView);
+        }
+
+        // KSP's glow on the highlighted parts, over Ray Reconstruction's output (PartGlow): its falloff, 0: none this frame
+        public static void SetHighlightGlow(float falloff)
+        {
+            if (Initialized && setHighlightGlow != null) setHighlightGlow(falloff);
+        }
+
+        // The upscale's inputs on the screen in place of its output (Upscaling.InputView)
+        public static void SetUpscaleInputsView(int view)
+        {
+            if (Initialized && setUpscaleInputsView != null) setUpscaleInputsView(view);
+        }
+
+        // Why an upscaler, once loaded, can't ray reconstruct, empty when it can
+        public static string RayReconstructionError(UpscalerType type)
+        {
+            if (!Initialized || setRayReconstruction == null || getRayReconstructionError == null) return "plugin without it";
+            if (getRayReconstructionError((int)type, null, 0) == 0) return "";
+            var buffer = new System.Text.StringBuilder(1024);
+            getRayReconstructionError((int)type, buffer, buffer.Capacity);
+            return buffer.ToString();
+        }
+
+        // Whether the last upscale was one
+        public static bool RayReconstructed => Initialized && getRayReconstructed != null && getRayReconstructed() != 0;
 
         // The active upscaler ("FSR 4.1.2"...), the versions offered, the upscales dispatched and the last result
         public static string[] UpscaleInfo()

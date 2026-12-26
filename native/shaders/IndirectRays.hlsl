@@ -105,6 +105,9 @@ static const uint FlagSh = 2;      // ReLAX SH inputs (with FlagDenoise; diffuse
 static const uint FlagSpecular = 4; // specular highlights at the hits (HitBrdf)
 static const uint FlagEon = 8;      // EON diffuse at the hits (HitBrdf, s_eonDiffuse)
 static const uint FlagReblur = 16; // ReBLUR's packing instead of ReLAX's (with FlagDenoise)
+static const uint FlagHitDistance = 32; // without FlagDenoise, full resolution: RelaxIn0 gets the ray's direction and w = its
+                                        // hit distance (DLSS Ray Reconstruction's guide, RayReconstructionInputs.hlsl)
+static const float MissDistance = 10000.0; // the sky's, there: its reflection moves as something far away
 
 static const uint SsEnabled = 1;   // ssFlags: screen space trace before the ray tracing (PASS_TRACE)
 static const uint SsEmission = 2;  // its hits' emission from a short ray at the hit (the G-buffer has none)
@@ -229,6 +232,8 @@ void Write(uint2 pixel, float3 radiance, float hitDist, float3 direction, bool v
             radiance = float3(1.0, 0.0, 1.0);
 #endif
         Output[pixel] = valid ? float4(radiance, 1.0) : 0.0;
+        if (g_Constants.flags & FlagHitDistance)
+            RelaxIn0[pixel] = valid ? float4(direction, hitDist >= g_Constants.maxDistance ? max(hitDist, MissDistance) : hitDist) : 0.0;
         return;
     }
 

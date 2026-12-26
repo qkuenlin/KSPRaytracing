@@ -30,6 +30,25 @@ namespace KSPRaytracing
         public static float AppliedMipBias { get; private set; }
         public static int BiasedTextures { get; private set; }
         public static bool DebugView = false;   // the upscaler's own debug view (FSR's)
+
+        // DLSS Ray Reconstruction (Upscaler.HasRayReconstruction): denoises the ray tracing and upscales in one, in place of
+        // the shadows', GI's and reflections' denoisers, off meanwhile and tracing one ray per pixel each at the render
+        // resolution (native, RenderView; their settings are kept for when it's off)
+        public static bool RayReconstruction = false;
+        // NVIDIA's guide: at least 32 jitter positions for it
+        const int RayReconstructionJitterPhases = 32;
+
+        // Debug: what the upscaler reads, on the screen in place of the upscaled image (native, InputsView.cpp). The same
+        // values and order as UpscaleInputsView.hlsl: the grid of All has the ones after it, 3 x 3 (2 x 2 without Ray
+        // Reconstruction: the first three)
+        public enum InputView { Off, All, Color, Depth, Motion, DiffuseAlbedo, SpecularAlbedo, Normals, Roughness, HitDistance }
+        public static InputView ShownInput = InputView.Off;
+
+        // This frame's: wanted, possible, and the main camera ray traced (not in map view, nor in forward rendering)
+        public static bool RayReconstructing { get; private set; }
+        static Camera rayReconstructedMain, rayReconstructedIva;
+        public static bool RayReconstructs(Camera camera) =>
+            RayReconstructing && camera != null && (camera == rayReconstructedMain || camera == rayReconstructedIva);
         public static int PresentedFrames { get; private set; }
         public static bool Active { get; private set; }
         public static Vector2Int RenderSize { get; private set; }
@@ -38,7 +57,7 @@ namespace KSPRaytracing
         static readonly string[] MainCameraNames = { "Camera 00", "Main Camera" };
 
         // The native plugin's textures, in its order (Upscaler.h, Slot)
-        enum TextureSlot { Color, Depth, Motion, Output, Count }
+        enum TextureSlot { Color, Depth, Motion, Output, Glow, GlowDepth, Count }
 
         Upscaler upscaler;              // this frame's, null when off
         Camera mainCamera;
@@ -153,7 +172,6 @@ namespace KSPRaytracing
             SetDepthModes(mainCamera, DepthTextureMode.Depth | DepthTextureMode.MotionVectors);
             if (ivaCamera != null) SetDepthModes(ivaCamera, DepthTextureMode.Depth);
             AttachInputBuffers();
-            AttachPresentBuffer(ui);
             uiDepth = ui.depth;
             // The UI camera through an intermediate texture (HDR), never straight into the back buffer, which the copy's
             // shader can't sample (white in installs where nothing else gives it one, e.g. MSAA turned off by a mod)
@@ -172,6 +190,73 @@ namespace KSPRaytracing
             ScaleViewports();
             UpdateMipBias();
             ReinitEveCloudsOnSizeChange();
+            UpdateRayReconstruction();
+            // KSP's outline of the selected parts after Ray Reconstruction. Not in IVA: the cockpit is drawn over it
+            if (RayReconstructing && ivaCamera == null) outline.Update(mainCamera, displayWidth, displayHeight);
+            else outline.Stop();
+            // And its glow on them
+            float glowFalloff = 0f;
+            if (RayReconstructing && ivaCamera == null)
+            {
+                glowFalloff = partGlow.Take();
+                if (glowFalloff > 0f && partGlow.EnsureTextures(renderWidth, renderHeight)) SendTextures();
+            }
+            NativePlugin.SetHighlightGlow(glowFalloff);
+            AttachPresentBuffer(ui);
+        }
+
+        readonly SelectionOutline outline = new SelectionOutline();
+        readonly PartGlow partGlow = new PartGlow();
+        Material presentBufferOutline; // the one recorded, null: without
+
+        // Before the cameras' OnPreRender, where RaytracingCamera records what it reads (the G-buffer's material). Kept on
+        // natively without a ray traced main camera (the map view: upscaled), its instance made again only when turned on
+        void UpdateRayReconstruction()
+        {
+            bool on = RayReconstruction && upscaler.HasRayReconstruction && upscaler.RayReconstructionError.Length == 0;
+            int mainView = on ? RaytracingCamera.RayReconstructionView(mainCamera) : -1;
+            int ivaView = mainView >= 0 ? RaytracingCamera.RayReconstructionView(ivaCamera) : -1;
+            bool reconstructing = mainView >= 0;
+            if (reconstructing != RayReconstructing)
+                Debug.Log("[KSPRaytracing] Upscaling: Ray Reconstruction " + (reconstructing ? "on, the ray tracing's denoisers off" : "off"));
+            RayReconstructing = reconstructing;
+            rayReconstructedMain = reconstructing ? mainCamera : null;
+            rayReconstructedIva = ivaView >= 0 ? ivaCamera : null;
+            NativePlugin.SetRayReconstruction(on, upscaler.RayReconstructionModel, mainView, ivaView);
+            NativePlugin.SetUpscaleInputsView((int)ShownInput);
+        }
+
+        static readonly string[] InputNames =
+        {
+            "", "", "Color (noisy with Ray Reconstruction)", "Depth (black near, blue, pink, white far)", "Motion vectors (grey: still, red: x, green: y)",
+            "Diffuse albedo", "Specular albedo", "Normals (world, black: none)", "Roughness (black: smooth)", "Reflections' hit distance (black: none or near, white: far)"
+        };
+
+        // The shown inputs' names, over them
+        void OnGUI()
+        {
+            if (!Active || ShownInput == InputView.Off || Event.current.type != EventType.Repaint) return;
+            const float height = 22f;
+            if (ShownInput != InputView.All)
+            {
+                bool missing = !RayReconstructing && ShownInput > InputView.Motion;
+                GUI.Box(new Rect(4f, Screen.height - height - 4f, 460f, height), InputNames[(int)ShownInput] + (missing ? ": only with Ray Reconstruction" : ""));
+                return;
+            }
+            int cells = RayReconstructing ? 3 : 2, last = (int)(RayReconstructing ? InputView.HitDistance : InputView.Motion);
+            float cellWidth = Screen.width / (float)cells, cellHeight = Screen.height / (float)cells;
+            for (int input = (int)InputView.Color; input <= last; input++)
+            {
+                int cell = input - (int)InputView.Color;
+                GUI.Box(new Rect(cell % cells * cellWidth + 4f, (cell / cells + 1) * cellHeight - height - 4f, Mathf.Min(400f, cellWidth - 8f), height), InputNames[input]);
+            }
+        }
+
+        static void StopRayReconstruction()
+        {
+            RayReconstructing = false;
+            rayReconstructedMain = rayReconstructedIva = null;
+            NativePlugin.SetRayReconstruction(false, 0, -1, -1);
         }
 
         // The 3D cameras' viewports into the screen's corner, for this frame's rendering (given back at the UI camera)
@@ -263,6 +348,11 @@ namespace KSPRaytracing
             textures[(int)TextureSlot.Depth] = depthTexture.GetNativeTexturePtr();
             textures[(int)TextureSlot.Motion] = motionTexture.GetNativeTexturePtr();
             textures[(int)TextureSlot.Output] = output.GetNativeTexturePtr();
+            if (partGlow.Color != null)
+            {
+                textures[(int)TextureSlot.Glow] = partGlow.Color.GetNativeTexturePtr();
+                textures[(int)TextureSlot.GlowDepth] = partGlow.Depth.GetNativeTexturePtr();
+            }
             NativePlugin.SetUpscaleTextures(textures);
             texturesSent = true;
         }
@@ -278,6 +368,7 @@ namespace KSPRaytracing
                     Destroy(texture);
                 }
             colorTexture = depthTexture = motionTexture = output = oceanDepthTexture = null;
+            partGlow.ReleaseTextures();
         }
 
         // After the main camera (its image effects included): its depth and motion vectors (its own textures, at its
@@ -343,6 +434,7 @@ namespace KSPRaytracing
             if (Active || colorTexture != null)
                 Debug.Log("[KSPRaytracing] Upscaling off");
             Active = false;
+            StopRayReconstruction();
             RestoreCameras();
             ReinitEveCloudsOnSizeChange();
             RestoreUiHdr();
@@ -355,6 +447,7 @@ namespace KSPRaytracing
             hooks.Clear();
             RemoveInputsBuffer();
             DetachPresentBuffer();
+            outline.Stop();
             ReleaseTextures();
             RestoreDepthModes();
             RestoreMipBias();
@@ -438,6 +531,7 @@ namespace KSPRaytracing
             jitterFrame = Time.frameCount;
             float ratio = DisplaySize.x / (float)Mathf.Max(1, RenderSize.x);
             int phases = upscaler.JitterPhases(ratio);
+            if (RayReconstructing) phases = Mathf.Max(phases, RayReconstructionJitterPhases);
             jitterIndex = (jitterIndex + 1) % phases;
             jitter = new Vector2(Halton(jitterIndex + 1, 2) - 0.5f, Halton(jitterIndex + 1, 3) - 0.5f);
 
@@ -460,6 +554,7 @@ namespace KSPRaytracing
 
         void RestoreCameras()
         {
+            partGlow.Restore();
             foreach (var pair in scaled)
                 if (pair.Key != null)
                 {
@@ -511,7 +606,9 @@ namespace KSPRaytracing
 
         internal void AfterPreRender(Camera camera)
         {
+            if (Active && camera == outline.Camera) outline.Record(new Vector2(jitter.x / RenderSize.x, jitter.y / RenderSize.y));
             // Scatterer's ocean drawn by the main camera this frame (set in its culling, before the OnPreRenders)
+            if (camera == mainCamera && Active) partGlow.Record(camera);
             if (camera == mainCamera)
                 Shader.SetGlobalFloat(FsrOceanOnProperty, Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1 ? 1f : 0f);
             if (!eveCleanProjections.TryGetValue(camera, out Matrix4x4 clean)) return;
@@ -573,7 +670,9 @@ namespace KSPRaytracing
 
         void OnCameraPreCull(Camera camera)
         {
-            if (Active && camera == uiCamera) RestoreCameras();
+            if (!Active || camera != uiCamera) return;
+            partGlow.Draw();
+            RestoreCameras();
         }
 
         // The jitter, from the camera's own OnPreCull (UpscalingJitterHook): Unity's post-processing stack (TUFX) resets the
@@ -655,7 +754,8 @@ namespace KSPRaytracing
         // over the whole screen
         void AttachPresentBuffer(Camera ui)
         {
-            if (ui == uiCamera && presentBufferOutput == output) return;
+            Material outlineMaterial = ShownInput == InputView.Off ? outline.Material : null; // not over the inputs' view
+            if (ui == uiCamera && presentBufferOutput == output && ReferenceEquals(presentBufferOutline, outlineMaterial)) return;
             DetachPresentBuffer();
             if (presentBuffer == null) presentBuffer = new CommandBuffer { name = "KSPRaytracing upscale" };
             presentBuffer.Clear();
@@ -663,7 +763,9 @@ namespace KSPRaytracing
             material.SetVector(FsrCornerProperty, new Vector4(corner.x, corner.y, 0f, 0f));
             presentBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture, material, 2);
             presentBuffer.IssuePluginEvent(NativePlugin.RenderEventFunc, NativePlugin.RenderEventUpscale);
-            presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget);
+            if (outlineMaterial != null) presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget, outlineMaterial, 0);
+            else presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget);
+            presentBufferOutline = outlineMaterial;
             ui.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, presentBuffer);
             uiCamera = ui;
             presentBufferOutput = output;

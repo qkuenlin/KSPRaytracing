@@ -106,12 +106,18 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
 - Works in flight, IVA, map view, the tracking station and the editors.
 - NVIDIA DLSS Super Resolution (through Streamline) on RTX GPUs, over the same 3D view: DLAA (NativeAA), Quality,
   Balanced, Performance, Ultra Performance. Its model can be chosen (J, K, L, M, or NVIDIA's choice for the scaling).
+- NVIDIA DLSS Ray Reconstruction (Upscaling tab, with DLSS selected; off by default): one network denoises the ray
+  tracing and upscales. While it's on, the shadows', GI's and reflections' own denoisers are off, and each of the three
+  traces one ray per pixel at the render resolution, whatever their settings. It needs Deferred; the map view and the
+  tracking station are only upscaled. It has its own models (D, E, F, or NVIDIA's choice). KSP's outline and
+  glow on the selected parts are drawn after it (not in IVA).
 
 ### Debug and diagnostics
 - Per-pass GPU timings and memory (Timings and Memory tabs).
 - Debug views: the ray tracing world (lit, albedo, normals, emissive, distance, sun shadow, object categories, instance
   ids, with a pick tool), the GI alone, the reflections alone, glass and water alone, the raw shadow mask, NRD's
-  validation overlay, FSR's debug view.
+  validation overlay, FSR's debug view, the upscaler's inputs (color, depth, motion vectors, and Ray Reconstruction's
+  albedos, normals, roughness and hit distance), one by one or all in a grid.
 - An on/off switch and an A/B bypass to compare with the game's own rendering.
 
 ## Mods
@@ -180,8 +186,8 @@ both into `GameData/KSPRaytracing/PluginData`. Without it, everything else works
 
 ## DLSS DLLs
 
-Four DLLs of NVIDIA's, **not in this repository**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and
-`nvngx_dlss.dll`. To build with DLSS, get them from the [Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases)
+DLLs of NVIDIA's, **not in this repository**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll`,
+and for Ray Reconstruction `sl.dlss_d.dll` and `nvngx_dlssd.dll`. To build with DLSS, get them from the [Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases)
 2.14.16 (`bin/x64/`, not `bin/x64/development/`) and put them in `native/external/Streamline/bin/`. The native build
 copies them into `GameData/KSPRaytracing/PluginData`. Without them, everything else works and selecting DLSS says what
 is missing.
@@ -201,7 +207,7 @@ flowchart LR
         subgraph Native["KSPRaytracingNative.dll (PluginData)"]
             Plugin["Plugin.cpp<br/>scene, BLAS/TLAS, passes"]
             NRD["NRD<br/>SIGMA, ReBLUR, ReLAX"]
-            FSR["Upscaling.cpp<br/>FsrUpscaler.cpp (FidelityFX SDK),<br/>DlssUpscaler.cpp (Streamline)"]
+            FSR["Upscaling.cpp<br/>FsrUpscaler.cpp (FidelityFX SDK),<br/>DlssUpscaler.cpp (Streamline),<br/>RayReconstruction.cpp (its guides)"]
             Bridge["Bridge<br/>D3D12 device on the same adapter,<br/>shared textures, shared fence"]
         end
         D3D12["D3D12 device<br/>NVRHI, inline RayQuery (SM 6.5)"]
@@ -269,6 +275,9 @@ sequenceDiagram
   (`Camera.rect`) with a jittered projection, so other mods' effects run at that size with no changes on their side.
   The UI camera copies that corner, the upscaler (FSR or DLSS) upscales it on the D3D12 device, and the output is
   drawn before the UI.
+- **Ray Reconstruction**: the same place and image, noisy, turned back to linear, with guides made from the ray traced
+  views' textures (`RayReconstructionInputs.hlsl`): albedo, specular albedo, normals and roughness, view depth and the
+  reflection rays' hit distance, the IVA camera's over the flight camera's.
 
 More detail on the interop: [docs/D3D12Interop.md](docs/D3D12Interop.md).
 

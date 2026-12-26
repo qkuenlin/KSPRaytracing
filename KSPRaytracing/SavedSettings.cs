@@ -139,6 +139,8 @@ namespace KSPRaytracing
             Add("upscaler", () => Upscaling.Mode, v => Upscaling.Mode = v);
             Add("upscalerScaling", () => Upscaling.ScalingMode, v => Upscaling.ScalingMode = v);
             Add("dlssModel", () => DlssUpscaler.SelectedModel, v => DlssUpscaler.SelectedModel = v);
+            Add("dlssRayReconstruction", () => Upscaling.RayReconstruction, v => Upscaling.RayReconstruction = v);
+            Add("dlssRayReconstructionModel", () => DlssUpscaler.SelectedRayReconstructionModel, v => DlssUpscaler.SelectedRayReconstructionModel = v);
             Add("upscalerSharpness", () => Upscaling.Sharpness, v => Upscaling.Sharpness = v);
             Add("upscalerMipBias", () => Upscaling.MipBias, v => Upscaling.MipBias = v);
             Add("upscalerMipBiasOffset", () => Upscaling.MipBiasOffset, v => Upscaling.MipBiasOffset = v);

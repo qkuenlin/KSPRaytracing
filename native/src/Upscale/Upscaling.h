@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "RayReconstruction.h"
+
 #include <functional>
 #include <string>
 
@@ -15,6 +17,12 @@ namespace Upscaling
 {
     // Log sink (Plugin.cpp's log), set once
     void SetLog(std::function<void(const std::string&)> log);
+
+    // Where the ray traced views' textures come from (Plugin.cpp), set once
+    void SetGuideSource(GuideSource source);
+
+    // Whether this ray traced view's noise is left to the upscaler's ray reconstruction (KSPRT_SetRayReconstruction)
+    bool RayReconstructs(int view);
 
     // Render thread: starts loading the upscaler of KSPRT_PrepareUpscaler, on a thread of its own; Render does nothing with
     // an upscaler until it's loaded

@@ -2,6 +2,7 @@
 // same translation unit.
 
 #include "Upscaling.h"
+#include "InputsView.h"
 #include "Upscaler.h"
 
 #include "../Bridge/Bridge.h"
@@ -25,7 +26,7 @@ namespace
 
     std::function<void(const std::string&)> g_log;
 
-    const char* const SlotNames[SlotCount] = { "upscale color", "upscale depth", "upscale motion vectors", "upscale output" };
+    const char* const SlotNames[SlotCount] = { "upscale color", "upscale depth", "upscale motion vectors", "upscale output", "upscale glow", "upscale glow depth" };
 
     // Unity's textures (ID3D11Texture2D, AddRef'd), handed over by KSPRT_SetUpscaleTextures, adopted at the next event
     struct TextureRequest
@@ -50,6 +51,14 @@ namespace
     std::string g_version;     // the active context's
     std::string g_versions;    // every version the upscaler offers on this device
     std::string g_errors[TypeCount]; // why an upscaler can't run (empty: it can, or wasn't tried), until the next device
+    // Ray reconstruction (KSPRT_SetRayReconstruction): the ray traced views it's for as a mask (0: off)
+    std::atomic<uint32_t> g_rayReconstructedViews { 0 };
+    GuideSource g_guideSource;
+    RayReconstructionPasses g_rayReconstruction;
+    std::atomic<int> g_inputsViewMode { 0 }; // KSPRT_SetUpscaleInputsView
+    InputsView g_inputsView;
+    std::string g_rayReconstructionErrors[TypeCount]; // g_versionMutex: why it can't, once loaded
+    std::atomic<bool> g_rayReconstructed { false };   // the last upscale
     std::atomic<uint32_t> g_dispatches { 0 };
     std::atomic<int> g_lastResult { -1 };
 
@@ -245,6 +254,16 @@ namespace Upscaling
         for (auto& pending : g_timerPending) pending = false;
         g_timers.Reset();
         g_timerReadback.Reset();
+        g_rayReconstruction.Release();
+        g_inputsView.Release();
+        g_rayReconstructed.store(false);
+    }
+
+    void SetGuideSource(GuideSource source) { g_guideSource = std::move(source); }
+
+    bool RayReconstructs(int view)
+    {
+        return view >= 0 && view < 32 && (g_rayReconstructedViews.load() >> view & 1u) != 0;
     }
 
     void Release()
@@ -274,9 +293,12 @@ namespace Upscaling
         for (auto& allocator : g_allocators) allocator.Reset();
         g_timers.Reset();
         g_timerReadback.Reset();
+        g_rayReconstruction.Release();
+        g_inputsView.Release();
         g_deviceGeneration = generation;
         std::lock_guard<std::mutex> lock(g_versionMutex);
         for (std::string& error : g_errors) error.clear();
+        for (std::string& error : g_rayReconstructionErrors) error.clear();
     }
 
     void Prepare()
@@ -296,6 +318,11 @@ namespace Upscaling
             Upscaler& upscaler = *g_upscalers[type];
             const bool loaded = upscaler.Load(device.Get());
             if (!loaded) SetError(static_cast<Type>(type), upscaler.Error());
+            else
+            {
+                std::lock_guard<std::mutex> lock(g_versionMutex);
+                g_rayReconstructionErrors[type] = upscaler.RayReconstructionError();
+            }
             g_states[type].store(loaded ? State::Ready : State::Failed);
         });
     }
@@ -364,8 +391,11 @@ namespace Upscaling
             g_timerPending[index] = false;
         }
 
+        // The glow only in the frames that have one
+        auto isGlow = [](int slot) { return slot == static_cast<int>(Slot::Glow) || slot == static_cast<int>(Slot::GlowDepth); };
+        auto isRead = [&](int slot) { return !IsOutput(slot) && g_textures[slot].own && (!isGlow(slot) || frame.glowFalloff > 0.0f); };
         for (int i = 0; i < SlotCount; i++)
-            if (!IsOutput(i) && g_textures[i].own) KSPD3D12_CopyToShared(g_textures[i].shared);
+            if (isRead(i)) KSPD3D12_CopyToShared(g_textures[i].shared);
         KSPD3D12_D3D11ToD3D12();
 
         g_allocators[index]->Reset();
@@ -378,20 +408,52 @@ namespace Upscaling
         {
             Texture& texture = g_textures[i];
             resources.textures[i] = texture.own.Get();
-            if (IsOutput(i) || !texture.own) continue;
+            if (!isRead(i)) continue;
             Barrier(texture.own.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             g_list->CopyResource(texture.own.Get(), KSPD3D12_GetResource(texture.shared));
             Barrier(texture.own.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
+        // Ray reconstruction in the upscaler's place, with this frame's guides (none in the map view, ...: just upscaled)
+        auto* device = reinterpret_cast<ID3D12Device*>(KSPD3D12_GetDevice());
+        const Size size = { Get(Slot::Color).width, Get(Slot::Color).height, Get(Slot::Output).width, Get(Slot::Output).height };
+        bool rayReconstruct = false;
+        GuideView mainGuides, ivaGuides;
+        if (frame.rayReconstruction && g_guideSource)
+        {
+            auto usable = [&](int view, GuideView& guides)
+            {
+                return view >= 0 && g_guideSource(view, guides) && guides.width == size.renderW && guides.height == size.renderH;
+            };
+            if (usable(frame.mainView, mainGuides))
+                rayReconstruct = g_rayReconstruction.Prepare(device, g_list.Get(), index, size, frame, mainGuides,
+                                                             usable(frame.ivaView, ivaGuides) ? &ivaGuides : nullptr, resources);
+        }
+
         const int result = g_upscaler->Dispatch(g_list.Get(), resources, frame);
+        if (rayReconstruct) g_rayReconstruction.Resolve(device, g_list.Get(), index, size, Get(Slot::Output).own.Get());
+        const Texture& glow = Get(Slot::Glow);
+        const Texture& glowDepth = Get(Slot::GlowDepth);
+        if (rayReconstruct && frame.glowFalloff > 0.0f && glow.own && glowDepth.own && glow.width == size.renderW && glow.height == size.renderH)
+            g_rayReconstruction.Glow(device, g_list.Get(), index, size, frame, mainGuides, glow.own.Get(), glowDepth.own.Get(),
+                                     Get(Slot::Depth).own.Get(), Get(Slot::Output).own.Get());
+        if (const int view = g_inputsViewMode.load())
+            g_inputsView.Draw(device, g_list.Get(), index, size, frame, view, resources, Get(Slot::Output).own.Get());
+        g_rayReconstructed.store(rayReconstruct && result == 0);
         g_lastResult.store(result);
         g_dispatches.fetch_add(1);
         // A failure repeated leaves the screen without an image: given up on, as when it can't load
         static int failures = 0;
         failures = result != 0 ? failures + 1 : 0;
         if (failures == 1) Log(std::string(g_upscaler->Name()) + ": upscale failed (" + std::to_string(result) + ")");
-        if (failures == 5) SetError(frame.type, "the upscale fails (" + std::to_string(result) + ")");
+        if (failures == 5 && rayReconstruct)
+        {
+            // Only that given up on: the C# side goes back to the upscaler and the denoisers
+            std::lock_guard<std::mutex> lock(g_versionMutex);
+            g_rayReconstructionErrors[static_cast<int>(frame.type)] = "it fails (" + std::to_string(result) + ")";
+            failures = 0;
+        }
+        else if (failures == 5) SetError(frame.type, "the upscale fails (" + std::to_string(result) + ")");
 
         // The output -> the shared one (COMMON, promoted to COPY_DEST)
         Texture& output = Get(Slot::Output);
@@ -416,7 +478,7 @@ namespace Upscaling
 
 // Unity's textures for the upscale (GetNativeTexturePtr), one per Upscaler.h's Slot (null: none): color (render
 // resolution, ARGBHalf or ARGB32), depth (RFloat), motion vectors (RGHalf, UV space), output (display resolution, the
-// color's format). Adopted at the next upscale event; none at all (count 0, or all null) releases everything.
+// color's format), glow (render resolution, ARGB32) and its depth (RFloat). Adopted at the next upscale event; none at all (count 0, or all null) releases everything.
 KSPRT_EXPORT void KSPRT_SetUpscaleTextures(void* const* textures, int count)
 {
     bool any = false;
@@ -458,6 +520,56 @@ KSPRT_EXPORT void KSPRT_SetUpscaleFrame(int type, int scaling, int model, float 
     g_frame.sharpness = sharpness;
     g_frame.reset = g_frame.reset || reset != 0; // kept until an upscale used it
     g_frame.debugView = debugView;
+}
+
+// Ray reconstruction (DLSS RR) in the upscaler's place, from the ray traced views of the main camera and the IVA camera (-1:
+// none), whose denoisers are off and rays one per pixel meanwhile (Plugin.cpp). enabled 0: off; model: its own number, 0:
+// its choice
+KSPRT_EXPORT void KSPRT_SetRayReconstruction(int enabled, int model, int mainView, int ivaView)
+{
+    auto bit = [](int view) { return view >= 0 && view < 32 ? 1u << view : 0u; };
+    g_rayReconstructedViews.store(enabled && mainView >= 0 ? bit(mainView) | bit(ivaView) : 0u);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_frame.rayReconstruction = enabled != 0;
+    g_frame.rayReconstructionModel = model;
+    g_frame.mainView = enabled ? mainView : -1;
+    g_frame.ivaView = enabled ? ivaView : -1;
+}
+
+// KSP's glow on the highlighted parts, over the ray reconstruction's output (HighlightGlow.hlsl): its falloff, the parts'
+// colors in the glow texture; 0: none this frame
+KSPRT_EXPORT void KSPRT_SetHighlightGlow(float falloff)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_frame.glowFalloff = falloff;
+}
+
+// The upscale's inputs on the screen in place of its output (InputsView.h; the C# side's Upscaling.InputView), 0: off
+KSPRT_EXPORT void KSPRT_SetUpscaleInputsView(int view)
+{
+    g_inputsViewMode.store(view);
+}
+
+// Why an upscaler (Upscaler.h's Type, loaded) can't ray reconstruct, empty when it can: into buffer, its length
+KSPRT_EXPORT int KSPRT_GetRayReconstructionError(int type, char* buffer, int size)
+{
+    std::string text;
+    if (type > 0 && type < TypeCount)
+    {
+        std::lock_guard<std::mutex> lock(g_versionMutex);
+        text = g_rayReconstructionErrors[type];
+    }
+    if (!buffer || size <= 0) return static_cast<int>(text.size());
+    const int length = std::min(static_cast<int>(text.size()), size - 1);
+    memcpy(buffer, text.data(), static_cast<size_t>(length));
+    buffer[length] = '\0';
+    return length;
+}
+
+// Whether the last upscale was a ray reconstruction
+KSPRT_EXPORT int KSPRT_GetRayReconstructed()
+{
+    return g_rayReconstructed.load() ? 1 : 0;
 }
 
 // The last upscale's GPU time (ms), 0 before the first

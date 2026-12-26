@@ -59,24 +59,45 @@ namespace Upscaling
         float sharpness = 0.0f;                          // 0: none
         bool reset = false;
         int debugView = 0;
+        bool rayReconstruction = false;                  // wanted (the C# side's), in the upscaler's place when there are guides
+        int rayReconstructionModel = 0;                  // as model, the ray reconstruction's
+        int mainView = -1, ivaView = -1;                 // the ray traced views (Plugin.cpp's) its guides come from, -1: none
+        float glowFalloff = 0.0f;                        // KSP's glow over its output (Slot::Glow), 0: none this frame
     };
 
     // The textures an upscale reads and writes, in the C# side's order (Upscaling.TextureSlot). The first four are always
-    // there; more inputs (a ray reconstruction's guides...) go before Count: optional ones, null when not given
+    // there; more inputs go before Count: optional ones, null when not given
     enum class Slot : int
     {
         Color = 0, // render resolution, display referred, gamma space, 0..1
         Depth,     // render resolution, Unity's depth: reversed (1 near, 0 far)
         Motion,    // render resolution, UV space, current minus previous
         Output,    // display resolution
+        Glow,      // optional, render resolution: the highlighted parts' rim color, over a ray reconstruction (HighlightGlow.hlsl)
+        GlowDepth, // with it: those parts' own depth, as Depth
         Count,
     };
     constexpr int SlotCount = static_cast<int>(Slot::Count);
 
-    // On the D3D12 device: the inputs in NON_PIXEL_SHADER_RESOURCE, the output in UNORDERED_ACCESS, and left so
+    // What a ray reconstruction (DLSS RR) reads besides (RayReconstruction.cpp makes it): textures at the render
+    // resolution, in NON_PIXEL_SHADER_RESOURCE, and the camera
+    struct Guides
+    {
+        ID3D12Resource* diffuseAlbedo = nullptr;       // linear
+        ID3D12Resource* specularAlbedo = nullptr;      // linear, the environment BRDF's
+        ID3D12Resource* normalRoughness = nullptr;     // world normal, w = linear roughness
+        ID3D12Resource* linearDepth = nullptr;         // view depth
+        ID3D12Resource* specularHitDistance = nullptr; // world distance, 0: none
+        // Row major, row vectors (v * M), without the jitter; the view's z forward, the clip space's y down the rows
+        float worldToView[16] = {}, viewToClip[16] = {};
+    };
+
+    // On the D3D12 device: the inputs in NON_PIXEL_SHADER_RESOURCE, the output in UNORDERED_ACCESS, and left so.
+    // With guides: ray reconstruct instead, the color (noisy) and the output linear
     struct Resources
     {
         ID3D12Resource* textures[SlotCount] = {};
+        const Guides* guides = nullptr;
         ID3D12Resource* operator[](Slot slot) const { return textures[static_cast<int>(slot)]; }
     };
 
@@ -97,6 +118,8 @@ namespace Upscaling
         // The active version, and the versions offered (empty: only that one)
         virtual std::string Version() const { return ""; }
         virtual std::string Offered() const { return ""; }
+        // Why it can't ray reconstruct (Resources::guides), empty when it can; once loaded
+        virtual std::string RayReconstructionError() const { return "not a feature of this upscaler"; }
         // Why Load or EnsureContext failed, for the settings window
         const std::string& Error() const { return m_error; }
 

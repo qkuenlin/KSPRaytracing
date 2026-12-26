@@ -51,6 +51,8 @@
     <Compile Include="Upscaling.cs" />
     <Compile Include="GILights.cs" />
     <Compile Include="SavedSettings.cs" />
+    <Compile Include="SelectionOutline.cs" />
+    <Compile Include="PartGlow.cs" />
     <Compile Include="ScattererOcean.cs" />
     <Compile Include="SceneryLightmapper.cs" />
     <Compile Include="GIStats.cs" />

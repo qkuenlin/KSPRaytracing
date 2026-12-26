@@ -45,6 +45,16 @@ namespace KSPRaytracing
             }
         }
 
+        // Whether it has a ray reconstruction (Upscaling.RayReconstruction), and why it can't run here: empty when it can,
+        // known once Ready
+        public virtual bool HasRayReconstruction => false;
+        public string RayReconstructionError => HasRayReconstruction ? NativePlugin.RayReconstructionError(Type) : "";
+        // Its models, as Models
+        public virtual string[] RayReconstructionModels => null;
+        public virtual int RayReconstructionModelIndex { get => 0; set { } }
+        public virtual int RayReconstructionModel => 0;
+        public virtual string RayReconstructionModelInfo => "";
+
         // The length of the jitter's Halton sequence
         public virtual int JitterPhases(float ratio) => Mathf.Max(1, (int)(8f * ratio * ratio));
 

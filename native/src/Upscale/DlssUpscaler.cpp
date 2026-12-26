@@ -1,6 +1,11 @@
-// NVIDIA DLSS Super Resolution through Streamline (sl.interposer.dll, sl.common.dll, sl.dlss.dll and nvngx_dlss.dll in
-// PluginData, loaded on first use). Windows SDK D3D12 headers here, never mixed with DirectX-Headers' in the same
-// translation unit.
+// NVIDIA DLSS Super Resolution and Ray Reconstruction through Streamline (sl.interposer.dll, sl.common.dll, sl.dlss.dll and
+// nvngx_dlss.dll in PluginData, for Ray Reconstruction sl.dlss_d.dll and nvngx_dlssd.dll too, loaded on first use). Windows
+// SDK D3D12 headers here, never mixed with DirectX-Headers' in the same translation unit.
+//
+// Ray Reconstruction (Resources::guides given) replaces Super Resolution: it denoises and upscales in one, at the same
+// scaling modes. Each is an instance of its own (a viewport, Streamline's word), made when first used: a frame without
+// guides (the map view) is upscaled by Super Resolution without a hitch, Ray Reconstruction's kept meanwhile, until it's
+// turned off.
 //
 // Streamline in its manual hooking mode, on the plugin's own D3D12 device: nothing of KSP's or Unity's is hooked, and no
 // swap chain is Streamline's (KSP presents with D3D11). But it frees what it queued for destruction
@@ -17,6 +22,7 @@
 
 #include "../../external/Streamline/include/sl.h"
 #include "../../external/Streamline/include/sl_dlss.h"
+#include "../../external/Streamline/include/sl_dlss_d.h"
 #include "../../external/Streamline/include/sl_security.h"
 
 #pragma comment(lib, "dxgi.lib")
@@ -51,6 +57,7 @@ namespace
     public:
         const char* Name() const override { return "DLSS"; }
         std::string Version() const override { return m_version; }
+        std::string RayReconstructionError() const override { return m_rayReconstructionError; }
 
         bool Load(ID3D12Device* device) override
         {
@@ -73,12 +80,22 @@ namespace
         int Dispatch(ID3D12GraphicsCommandList* list, const Resources& resources, const Frame& frame) override
         {
             Present();
+            const Guides* guides = resources.guides;
+            if (guides && !m_rayReconstructionError.empty()) return static_cast<int>(sl::Result::eErrorFeatureNotSupported);
+            if (!frame.rayReconstruction) FreeRayReconstruction(); // turned off
+
             const Size& size = ContextSize();
+            const sl::ViewportHandle& viewport = guides ? m_rayReconstructionViewport : m_viewport;
             sl::FrameToken* token = nullptr;
             sl::Result result = m_getNewFrameToken(token, nullptr);
             if (result != sl::Result::eOk) return static_cast<int>(result);
 
-            result = m_setConstants(MakeConstants(frame, size), *token, m_viewport);
+            sl::Constants constants = MakeConstants(frame, size);
+            // The other one ran since: its history is of another image
+            if (m_rayReconstructed != (guides != nullptr)) constants.reset = sl::Boolean::eTrue;
+            m_rayReconstructed = guides != nullptr;
+            if (guides) constants.cameraViewToClip = Matrix(guides->viewToClip);
+            result = m_setConstants(constants, *token, viewport);
             if (result != sl::Result::eOk) return static_cast<int>(result);
 
             sl::Resource color(sl::ResourceType::eTex2d, resources[Slot::Color], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -93,8 +110,35 @@ namespace
             sl::ResourceTag motionTag(&motion, sl::kBufferTypeMotionVectors, lifecycle, &render);
             sl::ResourceTag outputTag(&output, sl::kBufferTypeScalingOutputColor, lifecycle, &display);
 
-            const sl::BaseStructure* inputs[] = { &m_viewport, &colorTag, &depthTag, &motionTag, &outputTag };
-            result = m_evaluateFeature(sl::kFeatureDLSS, *token, inputs, static_cast<uint32_t>(std::size(inputs)), list);
+            if (guides)
+            {
+                // Another model: another instance, the previous one's memory given back first
+                const sl::DLSSDPreset model = RayReconstructionModel(frame.rayReconstructionModel);
+                if (model != m_rayReconstructionModel) FreeRayReconstruction();
+                m_rayReconstructionModel = model;
+                result = m_setRayReconstructionOptions(viewport, MakeRayReconstructionOptions(frame, size, *guides));
+                if (result != sl::Result::eOk) return static_cast<int>(result);
+                m_hasRayReconstruction = true;
+
+                auto input = [](ID3D12Resource* resource) { return sl::Resource(sl::ResourceType::eTex2d, resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); };
+                sl::Resource linearDepth = input(guides->linearDepth), diffuseAlbedo = input(guides->diffuseAlbedo),
+                             specularAlbedo = input(guides->specularAlbedo), normalRoughness = input(guides->normalRoughness),
+                             hitDistance = input(guides->specularHitDistance);
+                sl::ResourceTag linearDepthTag(&linearDepth, sl::kBufferTypeLinearDepth, lifecycle, &render);
+                sl::ResourceTag diffuseAlbedoTag(&diffuseAlbedo, sl::kBufferTypeAlbedo, lifecycle, &render);
+                sl::ResourceTag specularAlbedoTag(&specularAlbedo, sl::kBufferTypeSpecularAlbedo, lifecycle, &render);
+                sl::ResourceTag normalRoughnessTag(&normalRoughness, sl::kBufferTypeNormalRoughness, lifecycle, &render);
+                sl::ResourceTag hitDistanceTag(&hitDistance, sl::kBufferTypeSpecularHitDistance, lifecycle, &render);
+                const sl::BaseStructure* inputs[] = { &viewport, &colorTag, &linearDepthTag, &motionTag, &outputTag, &diffuseAlbedoTag,
+                                                      &specularAlbedoTag, &normalRoughnessTag, &hitDistanceTag };
+                result = m_evaluateFeature(sl::kFeatureDLSS_RR, *token, inputs, static_cast<uint32_t>(std::size(inputs)), list);
+            }
+            else
+            {
+                const sl::BaseStructure* inputs[] = { &viewport, &colorTag, &depthTag, &motionTag, &outputTag };
+                result = m_evaluateFeature(sl::kFeatureDLSS, *token, inputs, static_cast<uint32_t>(std::size(inputs)), list);
+                m_hasSuperResolution = true;
+            }
             // Upscaled, with the video memory over its budget
             return result == sl::Result::eWarnOutOfVRAM ? 0 : static_cast<int>(result);
         }
@@ -121,7 +165,9 @@ namespace
         {
             // The GPU is done with it (Release waited): freed now, not in the next frames. The queue holds things for a few
             // presents, and what they free may queue more
-            m_freeResources(sl::kFeatureDLSS, m_viewport);
+            if (m_hasSuperResolution) m_freeResources(sl::kFeatureDLSS, m_viewport);
+            if (m_hasRayReconstruction) m_freeResources(sl::kFeatureDLSS_RR, m_rayReconstructionViewport);
+            m_hasSuperResolution = m_hasRayReconstruction = false;
             for (int i = 0; i < 12; i++) Present();
         }
 
@@ -133,6 +179,56 @@ namespace
         }
 
     private:
+        void FreeRayReconstruction()
+        {
+            if (!m_hasRayReconstruction) return;
+            WaitIdle();
+            m_freeResources(sl::kFeatureDLSS_RR, m_rayReconstructionViewport);
+            m_hasRayReconstruction = false;
+            for (int i = 0; i < 12; i++) Present();
+        }
+
+        static sl::float4x4 Matrix(const float (&m)[16])
+        {
+            sl::float4x4 result;
+            for (uint32_t row = 0; row < 4; row++)
+                result.setRow(row, sl::float4(m[row * 4], m[row * 4 + 1], m[row * 4 + 2], m[row * 4 + 3]));
+            return result;
+        }
+
+        // The C# side's DlssRayReconstructionModel, the same values as Streamline's; the others are gone
+        static sl::DLSSDPreset RayReconstructionModel(int model)
+        {
+            const auto preset = static_cast<sl::DLSSDPreset>(model);
+            return preset >= sl::DLSSDPreset::ePresetD && preset <= sl::DLSSDPreset::ePresetF ? preset : sl::DLSSDPreset::eDefault;
+        }
+
+        // Set every frame: the camera is in them
+        static sl::DLSSDOptions MakeRayReconstructionOptions(const Frame& frame, const Size& size, const Guides& guides)
+        {
+            sl::DLSSDOptions options;
+            options.mode = Mode(frame.scaling);
+            options.outputWidth = size.displayW;
+            options.outputHeight = size.displayH;
+            options.colorBuffersHDR = sl::Boolean::eTrue; // linear, the only input it takes
+            options.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
+            options.dlaaPreset = options.qualityPreset = options.balancedPreset = options.performancePreset =
+                options.ultraPerformancePreset = RayReconstructionModel(frame.rayReconstructionModel); // only the current mode's is used
+            options.worldToCameraView = Matrix(guides.worldToView);
+            // Its inverse: a rotation R and a translation t (row vectors) give R^T and -t R^T
+            const float (&m)[16] = guides.worldToView;
+            float inverse[16] = {};
+            for (int row = 0; row < 3; row++)
+                for (int column = 0; column < 3; column++)
+                {
+                    inverse[row * 4 + column] = m[column * 4 + row];
+                    inverse[12 + column] -= m[12 + row] * m[column * 4 + row];
+                }
+            inverse[15] = 1.0f;
+            options.cameraViewToWorld = Matrix(inverse);
+            return options;
+        }
+
         static sl::DLSSMode Mode(Scaling scaling)
         {
             switch (scaling)
@@ -152,8 +248,8 @@ namespace
             return preset >= sl::DLSSPreset::ePresetJ && preset <= sl::DLSSPreset::ePresetM ? preset : sl::DLSSPreset::eDefault;
         }
 
-        // DLSS itself reads the jitter, the motion vectors' scale and the flags; the matrices are for Streamline's other
-        // features, but must be given
+        // DLSS itself reads the jitter, the motion vectors' scale and the flags (Ray Reconstruction the camera to clip matrix
+        // too, given there); the matrices are for Streamline's other features, but must be given
         static sl::Constants MakeConstants(const Frame& frame, const Size& size)
         {
             sl::float4x4 identity;
@@ -261,7 +357,10 @@ namespace
             if (!LoadInterposer(directory)) return false;
 
             const wchar_t* paths[] = { directory.c_str() };
-            const sl::Feature features[] = { sl::kFeatureDLSS };
+            // Ray Reconstruction only with its DLLs, DLSS runs without them
+            const bool rayReconstruction = GetFileAttributesW((directory + L"sl.dlss_d.dll").c_str()) != INVALID_FILE_ATTRIBUTES &&
+                                           GetFileAttributesW((directory + L"nvngx_dlssd.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+            const sl::Feature features[] = { sl::kFeatureDLSS, sl::kFeatureDLSS_RR };
             sl::Preferences preferences;
             preferences.pathsToPlugins = paths;
             preferences.numPathsToPlugins = 1;
@@ -270,7 +369,7 @@ namespace
             preferences.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
                                 sl::PreferenceFlags::eUseFrameBasedResourceTagging;
             preferences.featuresToLoad = features;
-            preferences.numFeaturesToLoad = 1;
+            preferences.numFeaturesToLoad = rayReconstruction ? 2 : 1;
             preferences.engine = sl::EngineType::eUnity;
             preferences.engineVersion = EngineVersion;
             preferences.projectId = ProjectId;
@@ -292,6 +391,9 @@ namespace
             if (result != sl::Result::eOk || !setOptions) return Stop("slDLSSSetOptions: " + ResultText(result));
             m_setOptions = reinterpret_cast<PFun_slDLSSSetOptions*>(setOptions);
 
+            m_rayReconstructionError = rayReconstruction ? StartRayReconstruction(adapter) : "sl.dlss_d.dll or nvngx_dlssd.dll missing";
+            if (!m_rayReconstructionError.empty()) Log("no Ray Reconstruction: " + m_rayReconstructionError);
+
             if (!CreateSwapChain(device)) return Stop("no swap chain for Streamline");
 
             sl::FeatureVersion version;
@@ -300,6 +402,19 @@ namespace
             Log(m_version + " loaded from " + Narrow(directory));
             m_started = true;
             return true;
+        }
+
+        // Why it can't, empty when it can
+        std::string StartRayReconstruction(const sl::AdapterInfo& adapter)
+        {
+            sl::Result result = m_isFeatureSupported(sl::kFeatureDLSS_RR, adapter);
+            if (result == sl::Result::eErrorFeatureMissing || result == sl::Result::eErrorFeatureFailedToLoad) return "sl.dlss_d.dll or nvngx_dlssd.dll not loading";
+            if (result != sl::Result::eOk) return ResultText(result);
+            void* setOptions = nullptr;
+            result = m_getFeatureFunction(sl::kFeatureDLSS_RR, "slDLSSDSetOptions", setOptions);
+            if (result != sl::Result::eOk || !setOptions) return "slDLSSDSetOptions: " + ResultText(result);
+            m_setRayReconstructionOptions = reinterpret_cast<PFun_slDLSSDSetOptions*>(setOptions);
+            return "";
         }
 
         bool Stop(const std::string& error)
@@ -329,12 +444,18 @@ namespace
         PFun_slEvaluateFeature* m_evaluateFeature = nullptr;
         PFun_slFreeResources* m_freeResources = nullptr;
         PFun_slDLSSSetOptions* m_setOptions = nullptr;
+        PFun_slDLSSDSetOptions* m_setRayReconstructionOptions = nullptr;
         PFun_slUpgradeInterface* m_upgradeInterface = nullptr;
 
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> m_queue;
         Microsoft::WRL::ComPtr<IDXGISwapChain> m_swapChain;
 
         const sl::ViewportHandle m_viewport { 0u };
+        const sl::ViewportHandle m_rayReconstructionViewport { 1u };
+        bool m_hasSuperResolution = false, m_hasRayReconstruction = false; // their instances
+        bool m_rayReconstructed = false; // the last frame
+        sl::DLSSDPreset m_rayReconstructionModel = sl::DLSSDPreset::eDefault; // its instance's
+        std::string m_rayReconstructionError = "not loaded yet";
         bool m_initialized = false; // slInit done, slShutdown due
         bool m_started = false;     // and running on the device
         bool m_loadFailed = false;

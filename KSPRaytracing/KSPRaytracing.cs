@@ -315,12 +315,13 @@ namespace KSPRaytracing
             rows.Add(StatSection("GPU", Ms(s.gpuTotalMs / n)));
             rows.Add(Stat("Shadow rays", Ms(s.gpuShadowsMs / n)));
             if (s.gpuDenoiseMs > 0f) rows.Add(Stat("SIGMA denoiser", Ms(s.gpuDenoiseMs / n)));
+            bool rayReconstruction = Upscaling.RayReconstructing; // in the denoisers' place, in the upscale's cost
             if (giTotal > 0f)
             {
                 rows.Add(Stat("RTGI", Ms(giTotal)));
                 rows.Add(Stat("rays", Ms(giRays), giPixels > 0 ? $"{giRays * 1e6 / giPixels:F2} ns per pixel" : "", 1));
                 AddSplitRows(rows, s.gpuGIScreenMs / n, s.gpuGITraceMs / n, s.gpuGIShadeMs / n, giPixels);
-                rows.Add(Stat("denoiser", Ms(giDenoise), RaytracingCamera.GIDenoiser.ToString(), 1));
+                rows.Add(Stat("denoiser", Ms(giDenoise), rayReconstruction ? "DLSS Ray Reconstruction" : RaytracingCamera.GIDenoiser.ToString(), 1));
                 if (giUpsample > 0f) rows.Add(Stat("upsample", Ms(giUpsample), "", 1));
             }
             else
@@ -332,7 +333,7 @@ namespace KSPRaytracing
                 rows.Add(Stat("RT reflections", Ms(reflTotal)));
                 rows.Add(Stat("rays", Ms(reflRays), reflPixels > 0 ? $"{reflRays * 1e6 / reflPixels:F2} ns per pixel" : "", 1));
                 AddSplitRows(rows, s.gpuReflectionsScreenMs / n, s.gpuReflectionsTraceMs / n, s.gpuReflectionsShadeMs / n, reflPixels);
-                rows.Add(Stat("denoiser", Ms(reflDenoise), RaytracingCamera.ReflectionsDenoiser.ToString(), 1));
+                rows.Add(Stat("denoiser", Ms(reflDenoise), rayReconstruction ? "DLSS Ray Reconstruction" : RaytracingCamera.ReflectionsDenoiser.ToString(), 1));
                 if (reflUpsample > 0f) rows.Add(Stat("upsample", Ms(reflUpsample), "", 1));
             }
             if (s.gpuGlassMs > 0f) rows.Add(Stat("RT glass reflections", Ms(s.gpuGlassMs / n), $"{NativeScene.GlassRenderers.Count} glass renderers"));
@@ -345,12 +346,12 @@ namespace KSPRaytracing
             if (gi)
             {
                 rows.Add(StatSection("RTGI"));
-                rows.Add(Stat("Resolution", RaytracingCamera.GIResolution.ToString(), $"{statsGIViews / (float)statsGIFrames:F1} views"));
+                rows.Add(Stat("Resolution", (rayReconstruction ? RaytracingCamera.GIResolutionMode.Full : RaytracingCamera.GIResolution).ToString(), $"{statsGIViews / (float)statsGIFrames:F1} views"));
                 rows.Add(Stat("Traced pixels", $"{giPixels / 1e6:F2} M", "per frame"));
                 rows.Add(Stat("Bounce rays", $"{statsGIPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s"));
                 if (statsReflectionPixels > 0)
                     rows.Add(Stat("Reflection rays", $"{statsReflectionPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s",
-                                  RaytracingCamera.ReflectionsResolution + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
+                                  (rayReconstruction ? RaytracingCamera.GIResolutionMode.Full : RaytracingCamera.ReflectionsResolution) + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
                 rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
                 rows.Add(Stat("Sky", RaytracingCamera.EffectiveGISky.ToString()));
             }
@@ -747,10 +748,18 @@ namespace KSPRaytracing
             }
         }
 
+        // On the tabs of the effects it denoises
+        static void RayReconstructionNote(string settings)
+        {
+            if (Upscaling.RayReconstructing)
+                GUILayout.Label($"DLSS Ray Reconstruction is on: one ray per pixel, no denoiser here (its settings, {settings}: for when it's off)");
+        }
+
         void DrawShadowsTab()
         {
             RaytracingCamera.Enabled = Switch("Ray traced shadows", RaytracingCamera.Enabled);
             Cost("shadow rays and SIGMA", costShadows);
+            RayReconstructionNote("samples");
 
             Section("Shadows");
             ShadowMaskInjector.Replace = Cycle("Shadow cascades", ShadowMaskInjector.Replace ? CascadesMode.Replaced : CascadesMode.Combined) == CascadesMode.Replaced;
@@ -784,6 +793,7 @@ namespace KSPRaytracing
             if (NeedsNative("RTGI")) return;
             RaytracingCamera.ApplyGI = Switch("RTGI", RaytracingCamera.ApplyGI);
             Cost("rays and denoiser", costGI);
+            RayReconstructionNote("resolution, checkerboard");
             if (!RaytracingCamera.SurfaceModesAvailable)
                 GUILayout.Label("Needs rtgi (vertex data and materials)");
             if (RaytracingCamera.ApplyGI && !DeferredLighting.Installed)
@@ -830,6 +840,7 @@ namespace KSPRaytracing
             if (NeedsNative("RT reflections")) return;
             RaytracingCamera.ApplyReflections = Switch("RT reflections", RaytracingCamera.ApplyReflections);
             Cost("rays and denoiser", costReflections);
+            RayReconstructionNote("resolution, checkerboard");
             if (!RaytracingCamera.SurfaceModesAvailable)
                 GUILayout.Label("Needs rtgi (vertex data and materials)");
             if (RaytracingCamera.ApplyReflections && !DeferredLighting.Installed)
@@ -1024,7 +1035,21 @@ namespace KSPRaytracing
             }
             if (upscaler.Loading) GUILayout.Label($"{upscaler.Name} is starting...");
             Upscaling.ScalingMode = Cycle($"Scaling (x{upscaler.Ratio(Upscaling.ScalingMode):0.0#} per axis)", Upscaling.ScalingMode);
-            if (upscaler.Models != null)
+            string rayReconstructionError = upscaler.Ready ? upscaler.RayReconstructionError : "";
+            if (upscaler.HasRayReconstruction)
+            {
+                Upscaling.RayReconstruction = Toggle("Ray Reconstruction (denoises the ray tracing too)", Upscaling.RayReconstruction);
+                if (Upscaling.RayReconstruction)
+                    GUILayout.Label(rayReconstructionError.Length > 0 ? $"Ray Reconstruction can't run here: {rayReconstructionError}"
+                                    : Upscaling.RayReconstructing ? "In place of the shadows', RTGI's and reflections' denoisers, from one ray per pixel each"
+                                    : "Not in this view: it needs the ray tracing and Deferred (upscaled only)");
+                if (Upscaling.RayReconstruction && rayReconstructionError.Length == 0 && upscaler.RayReconstructionModels != null)
+                {
+                    upscaler.RayReconstructionModelIndex = CycleIndex("Ray Reconstruction model", upscaler.RayReconstructionModels, upscaler.RayReconstructionModelIndex);
+                    GUILayout.Label(upscaler.RayReconstructionModelInfo);
+                }
+            }
+            if (upscaler.Models != null && !(Upscaling.RayReconstructing && rayReconstructionError.Length == 0)) // Super Resolution's
             {
                 upscaler.ModelIndex = CycleIndex("Model", upscaler.Models, upscaler.ModelIndex);
                 GUILayout.Label(upscaler.ModelInfo(Upscaling.ScalingMode));
@@ -1046,7 +1071,9 @@ namespace KSPRaytracing
             }
 
             Section("Debug");
-            GUILayout.Label($"Upscales dispatched: {info[2]}, last result {info[3]} (0: OK), frames presented: {Upscaling.PresentedFrames}");
+            GUILayout.Label($"Upscales dispatched: {info[2]}, last result {info[3]} (0: OK), frames presented: {Upscaling.PresentedFrames}" +
+                            (NativePlugin.RayReconstructed ? ", ray reconstructed" : ""));
+            Upscaling.ShownInput = Cycle($"Show {upscaler.Name}'s inputs", Upscaling.ShownInput);
             if (upscaler.HasDebugView)
                 Upscaling.DebugView = Toggle($"{upscaler.Name}'s debug view", Upscaling.DebugView);
         }
