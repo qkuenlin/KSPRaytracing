@@ -3,7 +3,7 @@
 # KSPRaytracing
 
 Hardware ray tracing for Kerbal Space Program 1.12: ray traced sun shadows, global illumination, reflections, glass and
-water reflections, and AMD FSR upscaling.
+water reflections, and AMD FSR or NVIDIA DLSS upscaling.
 
 KSP keeps running on D3D11, its default API, which every mod supports. The ray tracing runs on a separate D3D12 device
 on the same GPU, created by a native plugin that shares textures and a fence with Unity's D3D11 device (see
@@ -35,6 +35,7 @@ Download the release zip and merge its `GameData` folder into your KSP install's
   but forward rendering is much slower, and the GI, reflections and shading need Deferred's G-buffer. A message is
   shown at startup when Deferred is missing (`warnWithoutDeferred` in the config).
 - For FSR: AMD's signed FidelityFX upscaler DLL: in the release zip, not in this repository (see [FSR DLL](#fsr-dll)).
+- For DLSS: an NVIDIA RTX GPU, and NVIDIA's signed Streamline and DLSS DLLs (see [DLSS DLLs](#dlss-dlls)).
 
 ## Features
 
@@ -97,12 +98,14 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
 - Kept in sync incrementally: KSP's events, plus scans spread over frames with a time budget.
 - Can skip the outside behind the cockpit while in IVA.
 
-### FSR upscaling
+### Upscaling (FSR, DLSS)
 - AMD FSR (FidelityFX SDK, FSR 4 where the GPU supports it, else FSR 3) for the whole 3D view: galaxy, scaled space,
   local scene, IVA and other mods' effects, all rendered at the lower resolution; the UI stays at the display
   resolution.
 - Native AA (no scaling), Quality, Balanced, Performance and Ultra Performance modes, sharpening, and texture mip bias.
 - Works in flight, IVA, map view, the tracking station and the editors.
+- NVIDIA DLSS Super Resolution (through Streamline) on RTX GPUs, over the same 3D view: DLAA (NativeAA), Quality,
+  Balanced, Performance, Ultra Performance. Its model can be chosen (J, K, L, M, or NVIDIA's choice for the scaling).
 
 ### Debug and diagnostics
 - Per-pass GPU timings and memory (Timings and Memory tabs).
@@ -175,6 +178,14 @@ zip has it). To build from source, get it from AMD's
 put it in `native/external/FidelityFX/signedbin/`, next to `amd_fidelityfx_loader_dx12.dll`. The native build copies
 both into `GameData/KSPRaytracing/PluginData`. Without it, everything else works and the Upscaling tab offers no FSR.
 
+## DLSS DLLs
+
+Four DLLs of NVIDIA's, **not in this repository**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and
+`nvngx_dlss.dll`. To build with DLSS, get them from the [Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases)
+2.14.16 (`bin/x64/`, not `bin/x64/development/`) and put them in `native/external/Streamline/bin/`. The native build
+copies them into `GameData/KSPRaytracing/PluginData`. Without them, everything else works and selecting DLSS says what
+is missing.
+
 ## How it works
 
 ### Overview
@@ -190,7 +201,7 @@ flowchart LR
         subgraph Native["KSPRaytracingNative.dll (PluginData)"]
             Plugin["Plugin.cpp<br/>scene, BLAS/TLAS, passes"]
             NRD["NRD<br/>SIGMA, ReBLUR, ReLAX"]
-            FSR["Upscaling.cpp, FsrUpscaler.cpp<br/>FidelityFX SDK"]
+            FSR["Upscaling.cpp<br/>FsrUpscaler.cpp (FidelityFX SDK),<br/>DlssUpscaler.cpp (Streamline)"]
             Bridge["Bridge<br/>D3D12 device on the same adapter,<br/>shared textures, shared fence"]
         end
         D3D12["D3D12 device<br/>NVRHI, inline RayQuery (SM 6.5)"]
@@ -256,7 +267,8 @@ sequenceDiagram
   so KSP's and other mods' shaders see it as the sun's shadows. KSP's cascade shadow map itself is left as it is.
 - **Upscaling**: while on, every 3D camera renders into the screen's lower left corner at the render resolution
   (`Camera.rect`) with a jittered projection, so other mods' effects run at that size with no changes on their side.
-  The UI camera copies that corner, the upscaler (FSR) upscales it on the D3D12 device, and the output is drawn before the UI.
+  The UI camera copies that corner, the upscaler (FSR or DLSS) upscales it on the D3D12 device, and the output is
+  drawn before the UI.
 
 More detail on the interop: [docs/D3D12Interop.md](docs/D3D12Interop.md).
 
@@ -289,8 +301,9 @@ is the one to use.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs license), the FidelityFX
-SDK and its signed DLLs (AMD, MIT), Unity's built-in deferred shaders (MIT); see [Licenses](Licenses).
+MIT, see [LICENSE](LICENSE). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs license),
+Streamline (NVIDIA, MIT), DLSS (NVIDIA RTX SDKs license), the FidelityFX SDK and its signed DLLs (AMD, MIT), Unity's
+built-in deferred shaders (MIT); see [Licenses](Licenses).
 
-KSPRaytracing uses NVIDIA® Real-time Denoisers (NRD), © NVIDIA Corporation. It is not sponsored or endorsed by NVIDIA,
+KSPRaytracing uses NVIDIA® Real-time Denoisers (NRD) and NVIDIA® DLSS, © NVIDIA Corporation. It is not sponsored or endorsed by NVIDIA,
 AMD or Unity Technologies.

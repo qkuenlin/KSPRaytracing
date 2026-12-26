@@ -1,4 +1,4 @@
-// The base of the upscalers (FSR, ...): what differs between them, behind the common part (Upscaling.cpp: Unity's
+// The base of the upscalers (FSR, DLSS): what differs between them, behind the common part (Upscaling.cpp: Unity's
 // textures shared with D3D12, the command list, the timings, the frame's parameters). An upscaler only has its SDK to
 // load, a context for a render and display size to create and destroy, and an upscale to record.
 //
@@ -22,8 +22,9 @@ namespace Upscaling
     {
         None = 0,
         Fsr = 1,
+        Dlss = 2,
     };
-    constexpr int TypeCount = 2;
+    constexpr int TypeCount = 3;
 
     // The C# side's UpscalerScaling
     enum class Scaling : int
@@ -129,6 +130,7 @@ namespace Upscaling
     };
 
     std::unique_ptr<Upscaler> CreateFsrUpscaler();
+    std::unique_ptr<Upscaler> CreateDlssUpscaler();
 
     // Upscaling.cpp, for the upscalers
     void Log(const std::string& text);

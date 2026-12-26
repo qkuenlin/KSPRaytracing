@@ -53,7 +53,7 @@ namespace
     std::atomic<uint32_t> g_dispatches { 0 };
     std::atomic<int> g_lastResult { -1 };
 
-    // Loaded on a thread of their own (an SDK can take a second or two: a freeze otherwise), at the C# side's demand (Prepare),
+    // Loaded on a thread of their own (DLSS takes a second or two: a freeze otherwise), at the C# side's demand (Prepare),
     // and then kept until the device goes: switching between them costs only their contexts
     enum class State : int { None, Loading, Ready, Failed };
     std::unique_ptr<Upscaler> g_upscalers[TypeCount]; // the loading thread's own while Loading, else the render thread's
@@ -89,6 +89,7 @@ namespace
         switch (type)
         {
         case Type::Fsr: return CreateFsrUpscaler();
+        case Type::Dlss: return CreateDlssUpscaler();
         default: return nullptr;
         }
     }

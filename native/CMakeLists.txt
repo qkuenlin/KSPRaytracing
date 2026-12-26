@@ -103,6 +103,7 @@ add_library(KSPRaytracingNative SHARED
     src/Upscale/Upscaler.cpp
     src/Upscale/Upscaler.h
     src/Upscale/FsrUpscaler.cpp
+    src/Upscale/DlssUpscaler.cpp
     ${SHADER_HEADERS}
 )
 
@@ -133,10 +134,21 @@ set(FFX_DLLS
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll"
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll")
 
+# NVIDIA's signed Streamline and DLSS DLLs (not in the repository, see the README), loaded the same way
+# (DlssUpscaler.cpp). Optional: without them the build has no DLSS
+set(SL_DLLS)
+foreach(DLL sl.interposer sl.common sl.dlss nvngx_dlss)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/Streamline/bin/${DLL}.dll")
+        list(APPEND SL_DLLS "${CMAKE_CURRENT_SOURCE_DIR}/external/Streamline/bin/${DLL}.dll")
+    else()
+        message(STATUS "${DLL}.dll not in external/Streamline/bin: no DLSS")
+    endif()
+endforeach()
+
 add_custom_command(TARGET KSPRaytracingNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${REPO_PLUGINS}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${REPO_PLUGINS}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} "${REPO_PLUGINS}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} "${REPO_PLUGINS}"
 )
 
 # Shaders also as .cso files in PluginData/Shaders: the plugin prefers them over its embedded copy, and reloads them
@@ -157,7 +169,7 @@ add_custom_target(KSPRaytracingShaders ALL ${SHADER_COPY_COMMANDS} DEPENDS ${SHA
 if(KSP_DIR)
     add_custom_command(TARGET KSPRaytracingNative POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
     )
 endif()

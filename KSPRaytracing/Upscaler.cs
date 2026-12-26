@@ -3,7 +3,7 @@ using UnityEngine;
 namespace KSPRaytracing
 {
     // The upscalers, the same values as the native plugin's (Upscaler.h, Type); saved by name (upscaler)
-    public enum UpscalerType { None = 0, FSR = 1 }
+    public enum UpscalerType { None = 0, FSR = 1, DLSS = 2 }
 
     // Display over render size (Upscaler.Ratio), the same values as the native plugin's (Upscaler.h, Scaling)
     public enum UpscalerScaling { NativeAA, Quality, Balanced, Performance, UltraPerformance }
@@ -13,7 +13,7 @@ namespace KSPRaytracing
     // To add one: a class deriving from this one, its UpscalerType and its line in All
     public abstract class Upscaler
     {
-        static readonly Upscaler[] All = { new FsrUpscaler() };
+        static readonly Upscaler[] All = { new FsrUpscaler(), new DlssUpscaler() };
 
         // Null for None
         public static Upscaler Get(UpscalerType type)
@@ -28,7 +28,7 @@ namespace KSPRaytracing
 
         // Why it can't run here (a DLL missing, the GPU...), empty when it can or wasn't tried yet: tried when selected
         public string Error => NativePlugin.UpscaleError(Type);
-        // Its SDK loaded, in the background once selected
+        // Its SDK loaded, in the background once selected (DLSS: a second or two)
         public bool Ready => NativePlugin.UpscalerStateOf(Type) == NativePlugin.UpscalerState.Ready;
         public bool Loading => NativePlugin.UpscalerStateOf(Type) == NativePlugin.UpscalerState.Loading;
 
