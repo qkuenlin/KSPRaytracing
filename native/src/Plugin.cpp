@@ -15,7 +15,7 @@
 #include <psapi.h>
 
 #include "Bridge/Bridge.h"
-#include "Fsr/Fsr.h"
+#include "Upscale/Upscaling.h"
 #include "Denoiser/Denoiser.h"
 #include "BlueNoise.h"
 
@@ -1170,7 +1170,8 @@ namespace
         RenderEvent_Shutdown = 3, // releases everything, D3D12 device included, after the work already queued
         RenderEvent_ReloadShaders = 4, // shaders read again from PluginData/Shaders/*.cso
         RenderEvent_Glass = 5, // IssuePluginEventAndData, data = view index: its glass mirrors (after its shadows)
-        RenderEvent_Fsr = 6, // the FSR upscale (Fsr.h), after the 3D cameras
+        RenderEvent_Upscale = 6, // the upscale (Upscaling.h), after the 3D cameras
+        RenderEvent_PrepareUpscaler = 7, // KSPRT_PrepareUpscaler's loaded in the background
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1308,7 +1309,7 @@ namespace
         if (g_device)
             g_device->waitForIdle();
 
-        Fsr::Release();
+        Upscaling::Release();
         ReleaseCameraViews();
         ReleaseScene();
         g_shadowPipeline = nullptr;
@@ -5249,7 +5250,8 @@ namespace
             g_status = "shut down";
             break;
         case RenderEvent_ReloadShaders: ReloadShaders(); break;
-        case RenderEvent_Fsr: Fsr::Render(); break;
+        case RenderEvent_Upscale: Upscaling::Render(); break;
+        case RenderEvent_PrepareUpscaler: Upscaling::Prepare(); break;
         default: break;
         }
     }
@@ -5276,7 +5278,7 @@ KSPRT_EXPORT bool KSPRT_Initialize(void* d3d11Resource)
         return true;
 
     KSPD3D12_SetLogCallback([](const char* message) { Log(message); });
-    Fsr::SetLog([](const std::string& message) { Log(message); });
+    Upscaling::SetLog([](const std::string& message) { Log(message); });
     if (!KSPD3D12_Initialize(d3d11Resource))
     {
         char status[512];

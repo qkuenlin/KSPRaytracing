@@ -98,8 +98,11 @@ add_library(KSPRaytracingNative SHARED
     src/BlueNoise.h
     src/Denoiser/Denoiser.cpp
     src/Denoiser/Denoiser.h
-    src/Fsr/Fsr.cpp
-    src/Fsr/Fsr.h
+    src/Upscale/Upscaling.cpp
+    src/Upscale/Upscaling.h
+    src/Upscale/Upscaler.cpp
+    src/Upscale/Upscaler.h
+    src/Upscale/FsrUpscaler.cpp
     ${SHADER_HEADERS}
 )
 
@@ -118,13 +121,14 @@ target_link_options(KSPRaytracingNative PRIVATE "/MAP:$<TARGET_FILE_DIR:KSPRaytr
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(REPO_PLUGINS "${REPO_ROOT}/GameData/KSPRaytracing/PluginData")
 
-if(EXISTS "${REPO_ROOT}/KSPDir.props")
+option(KSP_DEPLOY "Copy the build into the KSP install of KSPDir.props" ON)
+if(KSP_DEPLOY AND EXISTS "${REPO_ROOT}/KSPDir.props")
     file(READ "${REPO_ROOT}/KSPDir.props" KSP_PROPS)
     string(REGEX MATCH "<KSPDir>([^<]*)</KSPDir>" _ "${KSP_PROPS}")
     set(KSP_DIR "${CMAKE_MATCH_1}")
 endif()
 
-# AMD's signed FidelityFX DLLs (FSR), loaded at run time from PluginData next to the plugin (Fsr.cpp)
+# AMD's signed FidelityFX DLLs (FSR), loaded at run time from PluginData next to the plugin (FsrUpscaler.cpp)
 set(FFX_DLLS
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll"
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll")
