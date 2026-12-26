@@ -97,17 +97,32 @@ namespace KSPRaytracing
             Deactivate();
         }
 
-        // A floating origin shift: the history thrown away for a real recentering (the camera jumping in Unity's space,
-        // KSP's threshold 500 m), not for the small ones of every physics frame while Krakensbane is on (from ~750 m/s, or
-        // the continuous mode: the origin set on the vessel each step, the world moved by the frame's offset): those
-        // the motion vectors already follow (the moved transforms' own), a reset every frame would leave the image aliased
-        const double OriginResetDistance = 100.0;
+        // A floating origin shift: the history thrown away for a real recentering, the camera jumping in Unity's space with
+        // everything else (KSP's threshold 500 m). Not for the shifts of every physics step, while Krakensbane is on (from
+        // ~750 m/s) and in timewarp (kilometers each): the origin stays on the vessel and the camera with it, the world
+        // moves, which the motion vectors follow (the moved transforms' own). A reset every frame would leave the image
+        // aliased and noisy: never two frames in a row
+        const float OriginResetDistance = 100f;
+        bool originShifted, originJumped;
+        Vector3 previousPosition; // the main camera's, last frame
 
-        void OnFloatingOriginShift(Vector3d offset, Vector3d nonFrame)
+        void OnFloatingOriginShift(Vector3d offset, Vector3d nonFrame) => originShifted = true;
+
+        // Each frame, the camera placed; cameraChanged: no previous position
+        void CheckOriginJump(bool cameraChanged)
         {
-            if (offset.magnitude < OriginResetDistance) return;
-            reset = motionReset = true;
-            Debug.Log($"[KSPRaytracing] Upscaling: history reset, floating origin shifted {offset.magnitude:F0} m");
+            Vector3 position = mainCamera.transform.position;
+            float moved = cameraChanged ? 0f : (position - previousPosition).magnitude;
+            bool jumped = originShifted && moved >= OriginResetDistance;
+            if (jumped) motionReset = true;
+            if (jumped && !originJumped)
+            {
+                reset = true;
+                Debug.Log($"[KSPRaytracing] Upscaling: history reset, the camera moved {moved:F0} m with the floating origin");
+            }
+            originJumped = jumped;
+            originShifted = false;
+            previousPosition = position;
         }
 
         // The frame's cameras and textures, after KSP's own camera work
@@ -149,13 +164,15 @@ namespace KSPRaytracing
                 return;
             }
 
-            if (main != mainCamera)
+            bool cameraChanged = main != mainCamera;
+            if (cameraChanged)
             {
                 RemoveInputsBuffer();
                 mainCamera = main;
                 motionReset = true;
                 reset = true;
             }
+            CheckOriginJump(cameraChanged);
             Camera ui = Utils.FindCamera("UIMainCamera");
             if (ui == null || !ui.enabled || ui.depth <= mainCamera.depth)
             {
