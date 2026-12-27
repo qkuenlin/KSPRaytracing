@@ -27,7 +27,8 @@ namespace
 
     std::function<void(const std::string&)> g_log;
 
-    const char* const SlotNames[SlotCount] = { "upscale color", "upscale depth", "upscale motion vectors", "upscale output", "upscale glow", "upscale glow depth" };
+    const char* const SlotNames[SlotCount] = { "upscale color", "upscale depth", "upscale motion vectors", "upscale output", "upscale glow", "upscale glow depth",
+                                               "upscale before transparent", "upscale after transparent", "upscale distortion" };
 
     // Unity's textures (ID3D11Texture2D, AddRef'd), handed over by KSPRT_SetUpscaleTextures, adopted at the next event
     struct TextureRequest
@@ -396,9 +397,18 @@ namespace Upscaling
             g_timerPending[index] = false;
         }
 
-        // The glow only in the frames that have one
-        auto isGlow = [](int slot) { return slot == static_cast<int>(Slot::Glow) || slot == static_cast<int>(Slot::GlowDepth); };
-        auto isRead = [&](int slot) { return !IsOutput(slot) && g_textures[slot].own && (!isGlow(slot) || frame.glowFalloff > 0.0f); };
+        // The optional ones only in the frames that have them
+        auto isRead = [&](int slot)
+        {
+            if (IsOutput(slot) || !g_textures[slot].own) return false;
+            switch (static_cast<Slot>(slot))
+            {
+            case Slot::Glow: case Slot::GlowDepth: return frame.glowFalloff > 0.0f;
+            case Slot::BeforeLayers: case Slot::AfterLayers: return frame.rayReconstruction && frame.layers;
+            case Slot::Distortion: return frame.rayReconstruction && frame.distortion;
+            default: return true;
+            }
+        };
         for (int i = 0; i < SlotCount; i++)
             if (isRead(i)) KSPD3D12_CopyToShared(g_textures[i].shared);
         KSPD3D12_D3D11ToD3D12();
@@ -441,7 +451,12 @@ namespace Upscaling
             g_uncoveredMotion.Skip();
 
         const int result = g_upscaler->Dispatch(g_list.Get(), resources, frame);
-        if (rayReconstruct) g_rayReconstruction.Resolve(device, g_list.Get(), index, size, Get(Slot::Output).own.Get());
+        if (rayReconstruct)
+        {
+            const Texture& distortion = Get(Slot::Distortion);
+            const bool distorted = frame.distortion && distortion.own && distortion.width == size.renderW && distortion.height == size.renderH;
+            g_rayReconstruction.Resolve(device, g_list.Get(), index, size, frame, distorted ? distortion.own.Get() : nullptr, Get(Slot::Output).own.Get());
+        }
         const Texture& glow = Get(Slot::Glow);
         const Texture& glowDepth = Get(Slot::GlowDepth);
         if (rayReconstruct && frame.glowFalloff > 0.0f && glow.own && glowDepth.own && glow.width == size.renderW && glow.height == size.renderH)
@@ -552,6 +567,17 @@ KSPRT_EXPORT void KSPRT_SetHighlightGlow(float falloff)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_frame.glowFalloff = falloff;
+}
+
+// What a ray reconstruction has of the transparent objects this frame: layers, the image before and after them
+// (Slot::BeforeLayers, AfterLayers); distortion, heat haze left out of the image, for its output (Slot::Distortion). raw: it
+// runs before the main camera's image effects, the color and the output are HDR
+KSPRT_EXPORT void KSPRT_SetUpscaleLayers(int layers, int distortion, int raw)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_frame.layers = layers != 0;
+    g_frame.distortion = distortion != 0;
+    g_frame.raw = raw != 0;
 }
 
 // The upscale's inputs on the screen in place of its output (InputsView.h; the C# side's Upscaling.InputView), 0: off

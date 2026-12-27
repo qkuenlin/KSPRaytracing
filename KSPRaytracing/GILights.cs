@@ -7,6 +7,8 @@ namespace KSPRaytracing
     // cabin lights, lamps. Every frame the nearest ones to the camera (at most 128, within MaxDistance of their range) go
     // to the plugin in world space: the IVA's lights are in internal space and are placed with their interior, as the
     // traced interiors are (NativeScene.InternalToWorld). The light list itself is refreshed once a second.
+    // Before them KSP's reentry light (AerodynamicsFX.fxLight, orange, as bright as the sun): the only directional light
+    // besides the sun, on the active vessel only (its culling mask leaves the terrain out).
     public static class GILights
     {
         public static bool Enabled = true;
@@ -19,7 +21,11 @@ namespace KSPRaytracing
         const int RefreshFrames = 60;
         const int InternalLayer = 16, InternalLayer2 = 20;
 
+        const float VesselMargin = 10f; // around the vessel's outermost part (their size isn't counted)
+
         static Light[] lights = new Light[0];
+        static AerodynamicsFX aeroFX;
+        static float vesselRadius;
         static int refreshFrame = -RefreshFrames, updateFrame = -1;
         static readonly Dictionary<Light, InternalModel> interiors = new Dictionary<Light, InternalModel>();
         static readonly Dictionary<Light, int> owners = new Dictionary<Light, int>(); // NativeScene.OwnerIdOf
@@ -53,8 +59,10 @@ namespace KSPRaytracing
                 lights = Object.FindObjectsOfType<Light>();
                 interiors.Clear();
                 owners.Clear();
+                if (aeroFX == null && HighLogic.LoadedSceneIsFlight) aeroFX = Object.FindObjectOfType<AerodynamicsFX>();
+                vesselRadius = VesselRadius();
                 foreach (Light light in lights)
-                    if (light != null && light != sun && light.isActiveAndEnabled && light.type != LightType.Point && light.type != LightType.Spot &&
+                    if (light != null && light != sun && (aeroFX == null || light != aeroFX.fxLight) && light.isActiveAndEnabled && light.type != LightType.Point && light.type != LightType.Spot &&
                         logLines < MaxLogLines && loggedSkipped.Add(light))
                     {
                         logLines++;
@@ -103,8 +111,8 @@ namespace KSPRaytracing
             }
 
             candidates.Sort((a, b) => a.Key.CompareTo(b.Key));
-            int count = Mathf.Min(candidates.Count, Max);
-            int lightIndex = 0;
+            int lightIndex = AddReentryLight(sun) ? 1 : 0;
+            int count = Mathf.Min(candidates.Count + lightIndex, Max);
             for (int i = 0; i < candidates.Count && lightIndex < count; i++)
             {
                 int source = candidates[i].Value;
@@ -141,5 +149,41 @@ namespace KSPRaytracing
             Count = count;
             NativePlugin.SetGILights(data, count);
         }
+
+        // From the vessel's position (its root part) to its outermost part
+        static float VesselRadius()
+        {
+            Vessel vessel = HighLogic.LoadedSceneIsFlight ? FlightGlobals.ActiveVessel : null;
+            if (vessel == null) return 0f;
+            Vector3 center = vessel.transform.position;
+            float square = 0f;
+            foreach (Part part in vessel.parts)
+                if (part != null) square = Mathf.Max(square, (part.transform.position - center).sqrMagnitude);
+            return Mathf.Sqrt(square) + VesselMargin;
+        }
+
+        // The reentry light in the first slot, while it's on
+        static bool AddReentryLight(Light sun)
+        {
+            Light light = aeroFX != null ? aeroFX.fxLight : null;
+            Vessel vessel = HighLogic.LoadedSceneIsFlight ? FlightGlobals.ActiveVessel : null;
+            if (light == null || light == sun || vessel == null || light.type != LightType.Directional || !light.isActiveAndEnabled || light.intensity <= 0f)
+                return false;
+
+            if (!reentryLogged)
+            {
+                reentryLogged = true;
+                Debug.Log($"[KSPRaytracing] GI light: {light.name}, the reentry light, intensity {light.intensity:F2}, color {light.color}, " +
+                          $"culling mask 0x{light.cullingMask:X}, within {vesselRadius:F1} m of {vessel.vesselName}");
+            }
+            Vector3 center = vessel.transform.position, direction = light.transform.forward;
+            Color color = light.color * light.intensity;
+            data[0] = center.x; data[1] = center.y; data[2] = center.z; data[3] = vesselRadius;
+            data[4] = color.r; data[5] = color.g; data[6] = color.b; data[7] = -3f; // directional (Lights.hlsli)
+            data[8] = direction.x; data[9] = direction.y; data[10] = direction.z; data[11] = 0f;
+            return true;
+        }
+
+        static bool reentryLogged;
     }
 }

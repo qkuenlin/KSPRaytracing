@@ -352,7 +352,7 @@ namespace KSPRaytracing
                 if (statsReflectionPixels > 0)
                     rows.Add(Stat("Reflection rays", $"{statsReflectionPixels / Mathf.Max(seconds, 1e-3f) / 1e6:F0} M/s",
                                   (rayReconstruction ? RaytracingCamera.GIResolutionMode.Full : RaytracingCamera.ReflectionsResolution) + (DeferredSSR.Off ? ", Deferred's SSR off" : "")));
-                rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point and spot" : "off"));
+                rows.Add(Stat("Lights", $"{GILights.Count}", GILights.Enabled ? "point, spot, reentry" : "off"));
                 rows.Add(Stat("Sky", RaytracingCamera.EffectiveGISky.ToString()));
             }
 
@@ -983,7 +983,8 @@ namespace KSPRaytracing
             RaytracingCamera.GIEnvironmentFaceSize = (int)Doubler("Sky blur", RaytracingCamera.GIEnvironmentFaceSize, 1f, 256f, "{0:F0} px per face");
 
             Section("Lights");
-            GILights.Enabled = Toggle($"Point and spot lights ({GILights.Count} in use)", GILights.Enabled);
+            GILights.Enabled = Toggle($"Point, spot and reentry lights ({GILights.Count} in use)", GILights.Enabled);
+            SurfaceLayers.Enabled = Toggle("Weathering layers lit with the hull", SurfaceLayers.Enabled);
 
             Section("Range");
             RaytracingCamera.RangeFadeStart = Stepper("RT effects fade out from (of the RT world's range, 0: never)", RaytracingCamera.RangeFadeStart, 0.05f, 0f, 0.95f, "{0:P0}");

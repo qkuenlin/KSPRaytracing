@@ -29,6 +29,9 @@ namespace KSPRaytracing
 
             public Mesh classifiedMesh;
             public bool classified, usable;
+            public Helper helper;
+            public Part maskedPart;       // Helper.DepthMask: the part whose mouth it closes
+            public Renderer overlaidBase; // Helper.Overlay: the renderer it's a layer of
 
             // Terrain quads: the material last checked for Parallax's hiding shader, and the result
             public Material checkedMaterial;
@@ -76,6 +79,20 @@ namespace KSPRaytracing
         public static HashSet<int> ShadowlessSubmeshes(Mesh mesh) =>
             mesh != null && shadowlessSubmeshes.TryGetValue(mesh.name, out var set) ? set : null;
 
+        // Blended over what is behind it, but drawn with the opaque geometry (a mod's choice of queue: Procedural Tiled
+        // Heatshields' soot streaks and glow, layers over its tiles): a transparent shader, whatever the material's queue
+        public static bool IsBlendedOverlay(Material material)
+        {
+            if (material == null) return false;
+            Shader shader = material.shader;
+            if (shader == null) return false;
+            if (!transparentShaders.TryGetValue(shader, out bool transparent))
+                transparentShaders[shader] = transparent = shader.renderQueue >= (int)RenderQueue.Transparent;
+            return transparent && material.renderQueue <= (int)RenderQueue.GeometryLast;
+        }
+
+        static readonly Dictionary<Shader, bool> transparentShaders = new Dictionary<Shader, bool>();
+
         static bool IsShadowlessRenderer(Renderer renderer)
         {
             if (shadowlessNames.Count == 0) return false;
@@ -104,6 +121,51 @@ namespace KSPRaytracing
         {
             sourceInfos.Clear();
         }
+
+        // Renderers the rays don't hit, but that change what they see (native only: Helpers.hlsli, Overlays.hlsli)
+        public enum Helper
+        {
+            None,
+            DepthMask, // closes a part's mouth in the depth buffer (ReStock's intakes, engines): what pokes inside is hidden
+            Overlay,   // a layer blended over another renderer (Procedural Tiled Heatshields' soot streaks over its tiles)
+        }
+
+        // Of a renderer that passed IsValidSource
+        public static Helper HelperOf(Renderer renderer) => GetSourceInfo(renderer).helper;
+        public static Part MaskedPart(Renderer renderer) => GetSourceInfo(renderer).maskedPart;
+        public static Renderer OverlaidBase(Renderer renderer) => GetSourceInfo(renderer).overlaidBase;
+
+        static Helper FindHelper(Renderer renderer, SourceInfo info)
+        {
+            info.maskedPart = null;
+            info.overlaidBase = null;
+            Material[] materials = renderer.sharedMaterials;
+            if (info.isTerrain || info.isSkinned || materials.Length == 0 || materials[0] == null || materials[0].shader == null) return Helper.None;
+
+            if (IsDepthMaskShader(materials[0].shader.name))
+            {
+                // Drawn after its part and before the others (ReStock moves the part's queues below its mask's). The other
+                // depth masks (before everything, against water) hide nothing the rays should miss
+                Part part = renderer.GetComponentInParent<Part>();
+                if (part == null) return Helper.None;
+                foreach (Renderer other in part.FindModelComponents<Renderer>())
+                {
+                    if (other == null || other == renderer || other.sharedMaterial == null || other.sharedMaterial.renderQueue >= materials[0].renderQueue) continue;
+                    info.maskedPart = part;
+                    return Helper.DepthMask;
+                }
+                return Helper.None;
+            }
+
+            if (System.Array.TrueForAll(materials, IsBlendedOverlay) && renderer.transform.parent != null)
+            {
+                info.overlaidBase = renderer.transform.parent.GetComponentInParent<Renderer>();
+                if (info.overlaidBase != null) return Helper.Overlay;
+            }
+            return Helper.None;
+        }
+
+        static bool IsDepthMaskShader(string shaderName) => shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask");
 
         static SourceInfo GetSourceInfo(Renderer renderer)
         {
@@ -192,7 +254,9 @@ namespace KSPRaytracing
             return info.part != null ? PartsLayer : layer;
         }
 
-        public static bool IsValidSource(Renderer renderer, int layerMask, float terrainDistance, bool alreadyIncluded, bool ignoreSize = false)
+        // helpers: the helpers (HelperOf) are valid too
+        public static bool IsValidSource(Renderer renderer, int layerMask, float terrainDistance, bool alreadyIncluded, bool ignoreSize = false,
+                                         bool helpers = false)
         {
             if (renderer == null || !renderer.enabled) return false;
 
@@ -251,12 +315,15 @@ namespace KSPRaytracing
 
             if (!info.classified || mesh != info.classifiedMesh)
             {
-                info.classified = true;
+                // Not remembered for an empty mesh, it may be filled later (BurstPQS makes its terrain quads empty)
+                info.classified = mesh == null || mesh.vertexCount > 0;
                 info.classifiedMesh = mesh;
-                info.usable = IsUsableMesh(mesh, info.isSkinned) && (info.isTerrain || (IsVisibleGeometry(renderer) && !IsLowerLod(renderer)));
+                bool usableMesh = IsUsableMesh(mesh, info.isSkinned);
+                info.helper = usableMesh ? FindHelper(renderer, info) : Helper.None;
+                info.usable = usableMesh && (info.isTerrain || info.helper != Helper.None || (IsVisibleGeometry(renderer) && !IsLowerLod(renderer)));
             }
 
-            return info.usable;
+            return info.usable && (helpers || info.helper == Helper.None);
         }
 
         // Diagnostics (scene renderers check): the first filter of IsValidSource rejecting a renderer, null if it's valid.
@@ -324,6 +391,9 @@ namespace KSPRaytracing
 
             if (IsShadowlessRenderer(renderer)) return false;
 
+            // Nothing but blended layers (with some, only their submeshes are left out: NativeScene.ProcessRenderer)
+            if (System.Array.TrueForAll(materials, IsBlendedOverlay)) return false;
+
             foreach (var material in materials)
             {
                 if (material == null || material.shader == null) continue;
@@ -331,7 +401,7 @@ namespace KSPRaytracing
                 string shaderName = material.shader.name;
 
                 // Dummy quad attached to cameras by the Deferred mod's ForwardRenderingCompatibility, and depth masks hiding water/air in parts
-                if (shaderName == "Deferred/DummyForwardShader" || shaderName.Contains("DepthMask") || shaderName.Contains("Depth Mask"))
+                if (shaderName == "Deferred/DummyForwardShader" || IsDepthMaskShader(shaderName))
                     return false;
 
                 // Invisible planes that only show the shadows falling on them (the VAB floor's ShadowPlane, just above the

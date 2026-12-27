@@ -198,7 +198,7 @@ namespace
         float oceanColor[4] = {};
 
         // The instances its rays see (KSPRT_SetViewRayMask)
-        uint32_t rayMask = 0xFF;
+        uint32_t rayMask = 0x7F; // SceneRayMask
     };
 
     // Keep in sync with Guides.hlsl
@@ -232,11 +232,13 @@ namespace
         uint32_t padding[2]; // HLSL's packing: a float4 starts a 16 byte row
         float ocean[4];      // Ocean.hlsli, set at the event
         float oceanColor[4];
+        float sunColor[4];   // w: 1 with an environment, set at the event
     };
 
     struct DebugView
     {
         SharedTexture output;
+        SharedTexture environment; // the GI's or the reflections' (Lit mode), may be missing
         nvrhi::BindingSetHandle bindings;
         uint32_t boundVersion = 0;
     };
@@ -244,6 +246,7 @@ namespace
     struct DebugViewRequest
     {
         ID3D11Texture2D* output = nullptr; // referenced until adopted
+        ID3D11Texture2D* environment = nullptr;
         bool pending = false;
         bool enabled = false;              // traced at the view's shadow events while true
         DebugConstants constants = {};
@@ -356,7 +359,7 @@ namespace
         bool valid = false;
         float projection[4], cameraPos[4], cameraToWorld[12], viewProj[16];
         float ocean[4] = {}, oceanColor[4] = {};
-        uint32_t rayMask = 0xFF;
+        uint32_t rayMask = 0x7F; // SceneRayMask
         int stabilizedFrames = -1;
     };
     FrameCamera g_frameCameras[MaxViews];
@@ -919,6 +922,19 @@ namespace
     // Water (RaytracingScene.MaskWater): never opaque, semi transparent in the rays (PassesWater in AlphaTest.hlsli)
     constexpr uint32_t WaterMask = 1u << 7;
 
+    // Helpers (parts' depth masks, layers over parts: NativeScene.HelperMask): alone on the last bit of the instance masks,
+    // the rays only see them when they look for them. The water, whose bit that is in the category, shares MaskOther's.
+    // Keep in sync with Helpers.hlsli
+    constexpr uint32_t HelperMask = (1u << 8) | (1u << 10);
+    constexpr uint32_t OtherMask = 1u << 5; // RaytracingScene.MaskOther
+    constexpr uint32_t SceneRayMask = 0x7F, HelperRayMask = 0x80;
+
+    uint32_t InstanceMaskOf(uint32_t mask)
+    {
+        if (mask & HelperMask) return HelperRayMask;
+        return (mask & SceneRayMask) | (mask & WaterMask ? OtherMask : 0);
+    }
+
     nvrhi::rt::InstanceFlags InstanceFlagsFor(uint32_t mask, bool alphaTested)
     {
         nvrhi::rt::InstanceFlags flags = alphaTested || (mask & WaterMask) ? nvrhi::rt::InstanceFlags::None : nvrhi::rt::InstanceFlags::ForceOpaque;
@@ -1285,6 +1301,7 @@ namespace
 
             g_debugViews[i] = DebugView();
             if (g_debugRequests[i].output) g_debugRequests[i].output->Release();
+            if (g_debugRequests[i].environment) g_debugRequests[i].environment->Release();
             g_debugRequests[i] = DebugViewRequest();
 
             for (int slot : { GIViewSlot(i, false), GIViewSlot(i, true) })
@@ -1502,6 +1519,7 @@ namespace
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2))
             .addItem(nvrhi::BindingLayoutItem::TypedBuffer_SRV(3))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6))
+            .addItem(nvrhi::BindingLayoutItem::Texture_SRV(7))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8))
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0))
@@ -2513,7 +2531,10 @@ namespace
             scatterRequests.swap(g_scatterRequests);
 
             for (auto& set : g_materialSetRequests)
-                g_materialSets[set.first] = std::move(set.second);
+            {
+                if (!g_materialSets.insert_or_assign(set.first, std::move(set.second)).second)
+                    InvalidateGeometryInfos(); // replaced: its colors changed
+            }
             if (!g_materialSetRequests.empty())
                 g_forceTlasRebuild = true;
             g_materialSetRequests.clear();
@@ -3662,7 +3683,7 @@ namespace
 
                     nvrhi::rt::InstanceDesc desc;
                     desc.setTransform(m)
-                        .setInstanceMask(instance.mask & 0xFF)
+                        .setInstanceMask(InstanceMaskOf(instance.mask))
                         .setInstanceID(instance.mask & 0xFFFFFF)
                         .setInstanceContributionToHitGroupIndex(geometryBase)
                         .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
@@ -3731,8 +3752,8 @@ namespace
 
             nvrhi::rt::InstanceDesc desc;
             desc.setTransform(instance.transform)
-                .setInstanceMask(instance.mask & 0xFF)
-                .setInstanceID(instance.mask & 0xFFFFFF) // category, read back by the world debug view
+                .setInstanceMask(InstanceMaskOf(instance.mask))
+                .setInstanceID(instance.mask & 0xFFFFFF) // category (read back by the world debug view), Helpers.hlsli's flags
                 .setInstanceContributionToHitGroupIndex(geometryBase) // geometry infos, see GeometryData.hlsli
                 .setFlags(InstanceFlagsFor(instance.mask, alphaTested))
                 .setBLAS(blas);
@@ -3971,6 +3992,7 @@ namespace
     bool UpdateDebugView(int index, DebugConstants& constants)
     {
         ID3D11Texture2D* output = nullptr;
+        ID3D11Texture2D* environment = nullptr;
         bool pending, enabled;
         {
             std::lock_guard<std::mutex> lock(g_viewMutex);
@@ -3979,7 +4001,8 @@ namespace
             if (pending)
             {
                 output = request.output;
-                request.output = nullptr;
+                environment = request.environment;
+                request.output = request.environment = nullptr;
                 request.pending = false;
             }
             enabled = request.enabled;
@@ -4000,6 +4023,11 @@ namespace
                     Log("debug view " + std::to_string(index) + ": shared " + std::to_string(view.output.width) + "x" + std::to_string(view.output.height) + " output created");
                 output->Release(); // reference taken in KSPRT_SetDebugView
             }
+            if (environment)
+            {
+                CreateSharedTexture(environment, false, "debug view " + std::to_string(index) + " environment", view.environment);
+                environment->Release();
+            }
         }
 
         if (!enabled || !view.output)
@@ -4007,6 +4035,7 @@ namespace
 
         constants.width = view.output.width;
         constants.height = view.output.height;
+        constants.sunColor[3] = view.environment ? 1.0f : 0.0f;
         return true;
     }
 
@@ -4601,6 +4630,7 @@ namespace
 
         KSPD3D12_CopyToShared(view.input.shared.get());
         if (view.guide) KSPD3D12_CopyToShared(view.guide.shared.get());
+        if (debug && debugView.environment) KSPD3D12_CopyToShared(debugView.environment.shared.get());
         for (int kind = 0; kind < 2; kind++)
             if (giOf[kind]) KSPD3D12_CopyToShared(giViewOf[kind]->environment.shared.get());
         if (screenTraced || rayReconstruction)
@@ -4668,6 +4698,7 @@ namespace
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
                 .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, g_instanceEmissiveBuffer))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(7, debugView.environment ? debugView.environment.texture : view.input.texture)) // sunColor.w
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, g_giLightBuffer))
                 .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_UAV(0, debugView.output.texture))
@@ -5455,7 +5486,7 @@ KSPRT_EXPORT void KSPRT_SetViewRayMask(int view, int mask)
 {
     if (view < 0 || view >= MaxViews) return;
     std::lock_guard<std::mutex> lock(g_viewMutex);
-    g_viewRequests[view].rayMask = static_cast<uint32_t>(mask) & 0xFF;
+    g_viewRequests[view].rayMask = static_cast<uint32_t>(mask) & SceneRayMask;
 }
 
 // Snapshots the view's current parameters and camera for this frame's render event, returns the slot to pass with it
@@ -5532,25 +5563,31 @@ KSPRT_EXPORT void KSPRT_SetShadowStabilization(int view, int frames)
 }
 
 // World debug view of a shadow view: Unity's output texture (ARGBFloat RenderTexture, GetNativeTexturePtr), adopted
-// at the view's next shadow event. nullptr releases it.
-KSPRT_EXPORT void KSPRT_SetDebugView(int view, void* outputTexture)
+// at the view's next shadow event. nullptr releases it. environmentTexture: the GI's or the reflections' (KSPRT_SetGIView),
+// for the Lit mode, nullptr without.
+KSPRT_EXPORT void KSPRT_SetDebugView(int view, void* outputTexture, void* environmentTexture)
 {
     if (view < 0 || view >= MaxViews) return;
 
     auto* output = static_cast<ID3D11Texture2D*>(outputTexture);
+    auto* environment = static_cast<ID3D11Texture2D*>(environmentTexture);
     if (output) output->AddRef();
+    if (environment) environment->AddRef();
 
     std::lock_guard<std::mutex> lock(g_viewMutex);
     DebugViewRequest& request = g_debugRequests[view];
     if (request.output) request.output->Release();
+    if (request.environment) request.environment->Release();
     request.output = output;
+    request.environment = environment;
     request.pending = true;
 }
 
 // Per frame debug view parameters (main thread). enabled = 0 stops tracing it. projection: P[0][0], P[1][1], P[0][2],
-// P[1][2]; cameraPos: xyz + near plane; cameraToWorld: 3x3 rotation, row major.
+// P[1][2]; cameraPos: xyz + near plane; cameraToWorld: 3x3 rotation, row major. sun: the light's color * intensity.
 KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const float* projection, const float* cameraPos, const float* cameraToWorld,
-                                       float lightX, float lightY, float lightZ, float maxDistance, float shadowMaxDistance)
+                                       float lightX, float lightY, float lightZ, float sunR, float sunG, float sunB,
+                                       float maxDistance, float shadowMaxDistance)
 {
     if (view < 0 || view >= MaxViews) return;
 
@@ -5571,6 +5608,9 @@ KSPRT_EXPORT void KSPRT_SetDebugParams(int view, int enabled, int mode, const fl
     c.lightDir[0] = lightX;
     c.lightDir[1] = lightY;
     c.lightDir[2] = lightZ;
+    c.sunColor[0] = sunR;
+    c.sunColor[1] = sunG;
+    c.sunColor[2] = sunB;
     c.maxDistance = maxDistance;
     c.shadowMaxDistance = shadowMaxDistance;
     c.mode = static_cast<uint32_t>(mode);
@@ -5679,7 +5719,7 @@ KSPRT_EXPORT void KSPRT_SetGlassParams(int view, int enabled, float sunR, float 
 }
 
 // Point and spot lights for the GI hits (main thread, when they change): count lights of 12 floats, world space:
-// position, range, color * intensity (gamma space, as Unity's), cos of the spot's outer half angle (-2: point light),
+// position, range, color * intensity (gamma space, as Unity's), cos of the spot's outer half angle (-2: point light, -3: directional),
 // spot direction, 1 if it casts shadows (else lit through everything). At most 64.
 KSPRT_EXPORT void KSPRT_SetGILights(const float* lights, int count)
 {

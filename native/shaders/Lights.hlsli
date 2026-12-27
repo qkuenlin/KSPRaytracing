@@ -1,27 +1,34 @@
 // Point and spot lights of the scene (RaytracingCamera' GILights, KSPRT_SetGILights) lighting ray hits: Unity's
 // legacy point and spot light falloff, Lambert without 1 / pi as Unity's lighting, ray traced shadows. A light's own
 // part (or IVA interior) doesn't shadow it: KSP's lamps sit inside their part's mesh.
+// KSP's reentry light too (AerodynamicsFX.fxLight): directional, on the craft around position only (Unity's lights the
+// parts' layer, not the terrain).
 // Include after the Scene declaration (t1).
 
 #pragma once
 
-#include "AlphaTest.hlsli"
+#include "Helpers.hlsli"
 #include "Surface.hlsli" // InstanceEmissive: w = minus the instance's owner
 
-// The instances the view's light rays see (its constants' rayMask, set by the including shader's main; 0xFF all)
-static uint s_rayMask = 0xFF;
+// The instances the view's light rays see (its constants' rayMask, set by the including shader's main)
+static uint s_rayMask = SceneRayMask;
 
-// Point and spot lights (KSPRT_SetGILights), world space
+// The lights (KSPRT_SetGILights), world space
 struct GILight
 {
-    float3 position;
-    float range;
+    float3 position;  // directional: the center of what it lights
+    float range;      // directional: the radius of what it lights
     float3 color;     // color * intensity, gamma space
-    float cosOuter;   // spot: cos of the cone's half angle, point: -2
-    float3 direction; // spot: its forward
+    float cosOuter;   // spot: cos of the cone's half angle, point: -2, directional: -3
+    float3 direction; // spot, directional: its forward
     float owner;      // its part or IVA interior (NativeScene.OwnerIdOf), 0: none; its instances don't shadow it
 };
 StructuredBuffer<GILight> Lights : register(t8);
+
+bool IsDirectional(GILight light)
+{
+    return light.cosOuter < -2.5;
+}
 
 // A light's unshadowed Lambert light on a surface point (Unity's: no 1 / pi), its legacy attenuation (about
 // 1 / (1 + 25 (d / range)^2), down to 0 at the range) and spot cone. toLight: unit, distance: to the light.
@@ -29,6 +36,13 @@ float3 LightContribution(GILight light, float3 position, float3 normal, out floa
 {
     float3 delta = light.position - position;
     distance = length(delta);
+    if (IsDirectional(light))
+    {
+        toLight = -light.direction;
+        bool lit = distance < light.range;
+        distance = 2.0 * light.range; // the shadow ray's length: out of the sphere from anywhere in it
+        return lit ? light.color * saturate(dot(normal, toLight)) : 0.0;
+    }
     toLight = delta / max(distance, 1e-4);
     float q = distance * distance / max(light.range * light.range, 1e-6);
     if (q >= 1.0) return 0.0;
@@ -53,7 +67,6 @@ float3 LightContribution(GILight light, float3 position, float3 normal, out floa
 // specularOn: false = diffuse only. minRoughness: perceptual roughness (1 - smoothness) at least this.
 static const float MaxSpecular = 64.0;
 static const uint MaxLights = 128; // Plugin.cpp MaxGILights, GILights.Max
-static const float DebugMinRoughness = 0.045; // the debug view: alpha 0.002, keeps the sharpest highlights finite
 static const float GIMinRoughness = 0.3;      // the GI rays: sharp highlights would be fireflies
 
 // EON diffuse (Portsmouth, Kutz and Hill 2024, "EON: A practical energy-preserving rough diffuse BRDF"): Fujii's
@@ -136,10 +149,11 @@ float3 HitBrdf(Surface s, float3 view, float3 toLight, bool specularOn, float mi
 
 // Shadow ray towards a light, stopping short of the lamp's own fixture: part spotlights sit inside their housing,
 // behind a lens facing the lit side (the last 30 cm, at most half the way, are not tested)
-bool LightVisible(float3 position, float3 normal, float3 toLight, float distance, float owner)
+bool LightVisible(GILight light, float3 position, float3 normal, float3 toLight, float distance)
 {
+    const float owner = light.owner;
     RayDesc shadowRay;
-    shadowRay.Origin = position + normal * max(distance * 1e-3, 0.005);
+    shadowRay.Origin = position + normal * (IsDirectional(light) ? 0.005 : max(distance * 1e-3, 0.005));
     shadowRay.Direction = toLight;
     shadowRay.TMin = 0.0;
     shadowRay.TMax = max(distance - min(0.3, distance * 0.5), 0.0);
@@ -148,6 +162,7 @@ bool LightVisible(float3 position, float3 normal, float3 toLight, float distance
     {
         query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay);
         PROCEED_WITH_ALPHA_TEST(query)
+        APPLY_DEPTH_MASKS_ANY_HIT(query, Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay)
         return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
     }
 
@@ -188,13 +203,13 @@ float3 SampleLights(float3 position, Surface s, float3 view, bool specularOn, fl
         if (weight <= 0.0 || (sum < target && j + 1 < count))
             continue;
 
-        return LightVisible(position, normal, toLight, distance, Lights[j].owner) ? light * HitBrdf(s, view, toLight, specularOn, minRoughness) * (total / weight) : 0.0;
+        return LightVisible(Lights[j], position, normal, toLight, distance) ? light * HitBrdf(s, view, toLight, specularOn, minRoughness) * (total / weight) : 0.0;
     }
     return 0.0;
 }
 
 // Every light with its own shadow ray: exact, no noise (the world debug view, the glass mirrors)
-float3 AllLights(float3 position, Surface s, float3 view, uint count, bool specularOn = true, float minRoughness = DebugMinRoughness)
+float3 AllLights(float3 position, Surface s, float3 view, uint count, bool specularOn, float minRoughness)
 {
     float3 normal = s.normal;
     float3 sum = 0.0;
@@ -202,7 +217,7 @@ float3 AllLights(float3 position, Surface s, float3 view, uint count, bool specu
     {
         float3 toLight; float distance;
         float3 light = LightContribution(Lights[i], position, normal, toLight, distance);
-        if (any(light > 0.0) && LightVisible(position, normal, toLight, distance, Lights[i].owner))
+        if (any(light > 0.0) && LightVisible(Lights[i], position, normal, toLight, distance))
             sum += light * HitBrdf(s, view, toLight, specularOn, minRoughness);
     }
     return sum;

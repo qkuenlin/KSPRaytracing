@@ -54,6 +54,8 @@
     <Compile Include="SavedSettings.cs" />
     <Compile Include="SelectionOutline.cs" />
     <Compile Include="PartGlow.cs" />
+    <Compile Include="TransparentLayers.cs" />
+    <Compile Include="SurfaceLayers.cs" />
     <Compile Include="ScattererOcean.cs" />
     <Compile Include="SceneryLightmapper.cs" />
     <Compile Include="GIStats.cs" />
@@ -70,6 +72,7 @@
     <Compile Include="NativePlugin.cs" />
     <Compile Include="SkyCapture.cs" />
     <Compile Include="NativeScene.cs" />
+    <Compile Include="NativeScene.Deforming.cs" />
     <Compile Include="NativeScene.Parallax.cs" />
     <Compile Include="SceneRenderers.cs" />
   </ItemGroup>

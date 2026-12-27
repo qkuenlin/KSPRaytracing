@@ -120,6 +120,7 @@ namespace KSPRaytracing
             Add("giMissAmbientBoostScale", () => RaytracingCamera.GIMissAmbientBoostScale, v => RaytracingCamera.GIMissAmbientBoostScale = v);
             Add("giEnvironmentFaceSize", () => RaytracingCamera.GIEnvironmentFaceSize, v => RaytracingCamera.GIEnvironmentFaceSize = v);
             Add("lights", () => GILights.Enabled, v => GILights.Enabled = v);
+            Add("surfaceLayers", () => SurfaceLayers.Enabled, v => SurfaceLayers.Enabled = v);
             Add("rangeFadeStart", () => RaytracingCamera.RangeFadeStart, v => RaytracingCamera.RangeFadeStart = v);
             Add("nativeIncludeSkinned", () => NativeScene.IncludeSkinned, v => NativeScene.IncludeSkinned = v);
             Add("nativeSkinnedRefit", () => NativePlugin.SkinnedRefit, v => NativePlugin.SkinnedRefit = v);

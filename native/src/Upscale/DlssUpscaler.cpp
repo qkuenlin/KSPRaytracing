@@ -130,9 +130,13 @@ namespace
                 sl::ResourceTag specularAlbedoTag(&specularAlbedo, sl::kBufferTypeSpecularAlbedo, lifecycle, &render);
                 sl::ResourceTag normalRoughnessTag(&normalRoughness, sl::kBufferTypeNormalRoughness, lifecycle, &render);
                 sl::ResourceTag hitDistanceTag(&hitDistance, sl::kBufferTypeSpecularHitDistance, lifecycle, &render);
+                // NVIDIA's guide, 3.4.11: transparent objects have none of the guides, this tells them from the surface's noise
+                sl::Resource beforeLayers = input(guides->beforeLayers);
+                sl::ResourceTag beforeLayersTag(&beforeLayers, sl::kBufferTypeColorBeforeTransparency, lifecycle, &render);
                 const sl::BaseStructure* inputs[] = { &viewport, &colorTag, &linearDepthTag, &motionTag, &outputTag, &diffuseAlbedoTag,
-                                                      &specularAlbedoTag, &normalRoughnessTag, &hitDistanceTag };
-                result = m_evaluateFeature(sl::kFeatureDLSS_RR, *token, inputs, static_cast<uint32_t>(std::size(inputs)), list);
+                                                      &specularAlbedoTag, &normalRoughnessTag, &hitDistanceTag, &beforeLayersTag };
+                const uint32_t count = static_cast<uint32_t>(std::size(inputs)) - (guides->beforeLayers ? 0 : 1);
+                result = m_evaluateFeature(sl::kFeatureDLSS_RR, *token, inputs, count, list);
             }
             else
             {

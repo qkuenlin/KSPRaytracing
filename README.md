@@ -57,8 +57,8 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
 ### Ray traced global illumination (RTGI)
 - One bounce of diffuse light per pixel from the G-buffer, replacing Deferred's ambient: light bouncing off the ground,
   parts and buildings, color bleeding, ambient occlusion from real geometry.
-- Lit by the sun (with its ray traced shadow at the hit), KSP's point and spot lights, emissive surfaces (cockpit
-  lights, engine glow), and the sky captured from KSP's (or Scatterer's) sky.
+- Lit by the sun (with its ray traced shadow at the hit), KSP's point and spot lights, its reentry light (on the active
+  vessel), emissive surfaces (cockpit lights, engine glow), and the sky captured from KSP's (or Scatterer's) sky.
 - Denoised by NRD ReBLUR in NRD's SH mode (spherical gaussians, keeps normal map detail) by default. The denoiser can be
   changed in the settings window (RTGI tab, *Denoiser*: Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH).
 - Traced and denoised at a quarter of the render resolution by default (half per axis), or at full or a sixteenth
@@ -115,30 +115,55 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
   tracing and upscales. While it's on, the shadows', GI's and reflections' own denoisers are off, and each of the three
   traces one ray per pixel at the render resolution, whatever their settings. It needs Deferred; the map view and the
   tracking station are only upscaled. It has its own models (D, E, F, or NVIDIA's choice). KSP's outline and
-  glow on the selected parts are drawn after it (not in IVA).
+  glow on the selected parts are drawn after it (not in IVA). In Native AA, outside the cockpit, it runs before the image
+  effects (TUFX's exposure, colors, bloom), which then work on the clean image; in the other modes and in IVA, after them.
 
 ### Debug and diagnostics
 - Per-pass GPU timings and memory (Timings and Memory tabs).
 - Debug views: the ray tracing world (lit, albedo, normals, emissive, distance, sun shadow, object categories, instance
   ids, with a pick tool), the GI alone, the reflections alone, glass and water alone, the raw shadow mask, NRD's
   validation overlay, FSR's debug view, the upscaler's inputs (color, depth, motion vectors, and Ray Reconstruction's
-  albedos, normals, roughness and hit distance), one by one or all in a grid.
+  albedos, normals, roughness, hit distance and color without transparent objects), one by one or all in a grid.
 - An on/off switch and an A/B bypass to compare with the game's own rendering.
 
 ## Mods
 
 ### Tested together
 
-Tested in one install, all loaded together:
+Tested in one install of KSP 1.12.5, all loaded together, in these versions (December 2026). Other versions may work as
+well, they weren't tested.
 
-- [Deferred](https://github.com/LGhassen/Deferred) (required)
-- [Scatterer](https://github.com/LGhassen/Scatterer)
-- [EVE Redux and its volumetric clouds](https://github.com/LGhassen/EnvironmentalVisualEnhancements)
-- [Parallax Continued](https://github.com/Gameslinx/Tessellation)
-- [TUFX](https://github.com/KSPModStewards/TUFX)
-- Kopernicus, ReStock / ReStock+, TexturesUnlimited, Waterfall, Firefly, Conformal Decals, Distant Object Enhancement,
-  Singularity, Shabby, Kerbal Konstructs, OPM, and a large set of part mods (Near Future, Far Future, Kerbal Atomics,
-  Cryo Engines, SystemHeat, Kerbalism, Tantares, Wild Blue Industries...)
+| Mod | Version tested |
+|---|---|
+| [Deferred](https://github.com/LGhassen/Deferred) (required) | 1.3.5.0 |
+| [Scatterer](https://github.com/LGhassen/Scatterer) | 0.0856 (the volumetric clouds') |
+| [EVE Redux](https://github.com/LGhassen/EnvironmentalVisualEnhancements) and its volumetric clouds | 2.1.3.0 (early access, June 2023) |
+| [Parallax Continued](https://github.com/Gameslinx/Parallax-Continued) | 1.1.2 (terrain and scatter textures 1.1.1, planet textures 1.0.3) |
+| [TUFX](https://github.com/KSPModStewards/TUFX) | 1.1.1 |
+| [BurstPQS](https://github.com/Phantomical/BurstPQS) | 1.0.36 |
+| [Procedural Tiled Heatshields](https://github.com/timduebi/Procedural-Tiled-Heatshields) | 2.0.0 |
+| [Reforged Materials Redux](https://github.com/J4COB1534/Reforged-Materials) | 1.1.3 |
+| Kopernicus | release 257 |
+| ReStock, ReStock+ | 1.5.1 |
+| TexturesUnlimited | 1.6.4.30 |
+| Waterfall | 0.11.0 (Stock Waterfall Effects 0.8.0) |
+| Firefly | 1.0.6 |
+| [Emberwake](https://github.com/Tatara-Works/Emberwake) | 0.15.0 (tested without Firefly) |
+| [KSP Tethers](https://github.com/CritZitGaming/KSP-Tethers) | 1.1.0 |
+| Conformal Decals | 0.4.2 |
+| Distant Object Enhancement | 2.2.1.8 |
+| Singularity | 0.994 |
+| Shabby | 0.4.2 |
+| Kerbal Konstructs | 1.12.3.0 |
+| Outer Planets Mod | 2.2.12 |
+| KSP Community Fixes | 1.41.1 |
+| KSPTextureLoader | 1.0.47 |
+
+And a large set of part and gameplay mods: Near Future Aeronautics 2.1.2, Construction 1.3.3, Electrical 2.0.1,
+Exploration 1.1.3, Launch Vehicles 2.2.2, Propulsion 1.3.6, Solar 1.3.3 and Spacecraft 1.4.6, Far Future Technologies
+1.4.2, Kerbal Atomics 1.3.4, Cryo Engines 2.0.8, Cryo Tanks 1.6.7, Heat Control 0.6.2, SystemHeat 0.9.1, Space Dust
+0.5.5, Kerbalism 3.44, Tantares 28.0, TantaresLV 16.2, and Wild Blue Industries' Blueshift 1.19.1, Buffalo 2 1.12.1,
+DSEV 3.35.2 and Pathfinder 1.45.1.
 
 ### Mods with specific behavior
 
@@ -175,9 +200,31 @@ happens without them.
   - Its scatters (drawn with GPU instancing, with no renderers) are read from Parallax's GPU buffers and added as
     instances: trees and rocks up to a distance, ground clutter near the camera, tinted by the terrain's color.
 - **TUFX (Unity's post-processing stack)**: its anti-aliasing (FXAA, SMAA, TAA) is turned off while upscaling, and
-  given back after. The jitter is applied after TUFX resets the camera's projection.
+  given back after. The jitter is applied after TUFX resets the camera's projection. With Ray Reconstruction in Native AA,
+  its effects are applied to the denoised image.
+- **Waterfall**: with Ray Reconstruction, the engines' heat haze (which bends the image behind it) is drawn on the
+  denoised image instead of the noisy one (not in IVA).
+- **Emberwake, volumetric clouds and other transparent effects**: Ray Reconstruction is also given the image from before
+  they're drawn, to tell them from the surfaces behind them. No change on their side.
 - **TexturesUnlimited**: its editor reflection probe (8 bit, rendered once) is passed over for Deferred's HDR VAB/SPH
   probe as the GI's sky in the editors.
+- **ReStock**: its depth masks (invisible surfaces closing the mouths of intakes and jet engines, hiding the parts they're
+  sunk in) hide the same things from the rays.
+- **Procedural Tiled Heatshields**: its weathering (soot and ash streaks) is a transparent layer over the tiles, drawn by
+  KSP over the lit image. KSPRaytracing makes it part of the tiles' surface instead:
+  - In the rays: the layer isn't hit itself, it's blended on the tiles where the rays hit them (GI, reflections, RT world
+    view), and follows the mod when it projects the streaks again along the airflow.
+  - In the normal view: it's blended into Deferred's G-buffer before the lighting, and KSP's own drawing of it is skipped
+    on the ray traced cameras. The streaks then get the ray traced shadows, GI and reflections of the tiles, and
+    Ray Reconstruction has them in its guides instead of taking them for light. On by default, can be turned off in the
+    settings window (*Weathering layers lit with the hull*).
+  - In both, it changes the tiles' albedo, and takes away their specular and smoothness (soot is matt) 2.5 times faster
+    than their color. The mod's textures, placement and strength are used as they are.
+  - The tiles' glow is left to KSP, and doesn't light the GI.
+- **KSP Tethers**: its ropes are objects of their own that appear in flight, with a mesh rebuilt every frame. New objects
+  are looked for on every scan of the scene, and meshes that keep changing shape are followed every frame, as the skinned
+  ones are (no change for this mod alone: other mods' are too).
+- **BurstPQS**: its terrain quads are created empty and filled later: they're looked at again once they have a mesh.
 - **ReStock, SystemHeat**: modules driving an emissive color (ReStock's radiators' heat glow, SystemHeat's color
   animator) light the GI like the stock cockpit lights.
 
@@ -273,6 +320,7 @@ sequenceDiagram
     U->>U: transparent pass (Scatterer's ocean)
     U->>P: glass event: mirror rays for visors, windows and the ocean
     P->>U: glass reflections, composited over the image
+    Note over U: Ray Reconstruction here in Native AA, outside the cockpit: the upscale event below, its output back in the image
     Note over U: image effects (TUFX, Scatterer, EVE)
     UI->>P: upscale event: the 3D view, its depth and motion vectors
     P->>UI: upscaled image, drawn before the UI
@@ -289,9 +337,15 @@ sequenceDiagram
   drawn before the UI.
   For DLSS and XeSS, the pixels something nearer has just moved off get a motion off the screen (`UncoveredMotion.cpp`):
   they would otherwise keep copies of a craft over a dark sky.
-- **Ray Reconstruction**: the same place and image, noisy, turned back to linear, with guides made from the ray traced
-  views' textures (`RayReconstructionInputs.hlsl`): albedo, specular albedo, normals and roughness, view depth and the
-  reflection rays' hit distance, the IVA camera's over the flight camera's.
+- **Ray Reconstruction**: the noisy image, turned to linear, with guides made from the ray traced views' textures
+  (`RayReconstructionInputs.hlsl`): albedo, specular albedo, normals and roughness, view depth and the reflection rays'
+  hit distance, the IVA camera's over the flight camera's; and the image copied before the transparent pass
+  (`TransparentLayers.cs`).
+  - In Native AA without the IVA camera, it runs in the flight camera, after the transparent pass: its input is the raw
+    HDR image, its output replaces it, and the image effects come after.
+  - Otherwise it runs at the upscalers' place, on the final image: the flight camera's own image is smaller than the
+    screen, or the cockpit is still to be drawn over it. The copy from before the transparent pass hasn't gone through the
+    image effects there, so it differs from the final image by what they change.
 
 More detail on the interop: [docs/D3D12Interop.md](docs/D3D12Interop.md).
 

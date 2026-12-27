@@ -46,7 +46,7 @@ namespace Upscaling
         if (!m_objects)
         {
             m_objects = std::make_unique<Objects>();
-            if (!m_objects->passes.Create(device, ConstantCount, 7, 1, 1) ||
+            if (!m_objects->passes.Create(device, ConstantCount, 8, 1, 1) ||
                 !m_objects->passes.CreatePipeline(device, g_UpscaleInputsViewCS, sizeof(g_UpscaleInputsViewCS), m_objects->pipeline))
             {
                 Log("upscale inputs' view: its pass can't be created");
@@ -67,6 +67,7 @@ namespace Upscaling
             passes.Srv(device, table, 4, guides->specularAlbedo);
             passes.Srv(device, table, 5, guides->normalRoughness);
             passes.Srv(device, table, 6, guides->specularHitDistance);
+            passes.Srv(device, table, 7, guides->beforeLayers);
         }
         passes.Uav(device, table, 0, output);
 

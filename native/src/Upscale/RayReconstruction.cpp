@@ -18,8 +18,8 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-    constexpr uint32_t InputSrvs = 10;  // RayReconstructionInputs.hlsl: t0 to t9
-    constexpr uint32_t InputUavs = 8;   // u0 to u7
+    constexpr uint32_t InputSrvs = 12;  // RayReconstructionInputs.hlsl: t0 to t11
+    constexpr uint32_t InputUavs = 9;   // u0 to u8
     constexpr uint32_t ConstantCount = 12;
 
     // RayReconstructionInputs.hlsl
@@ -33,7 +33,16 @@ namespace
         float cameraNear, cameraFar;
     };
     static_assert(sizeof(InputConstants) == ConstantCount * 4, "RayReconstructionInputs.hlsl's Constants");
-    constexpr uint32_t ViewValid = 1, ViewRays = 2;
+    constexpr uint32_t ViewValid = 1, ViewRays = 2, ViewLayers = 4, ViewRaw = 8;
+
+    // RayReconstructionOutput.hlsl
+    struct OutputConstants
+    {
+        uint32_t width, height, renderWidth, renderHeight;
+        float jitter[2];
+        uint32_t flags; // 1: a distortion, 2: raw
+    };
+    static_assert(sizeof(OutputConstants) <= ConstantCount * 4, "the root signature's constants");
 
     // HighlightGlow.hlsl
     struct GlowConstants
@@ -41,16 +50,19 @@ namespace
         uint32_t width, height, renderWidth, renderHeight;
         float jitter[2];
         float falloff;
-        uint32_t padding;
+        uint32_t raw;
         float cameraPos[3];
     };
     static_assert(sizeof(GlowConstants) <= ConstantCount * 4, "the root signature's constants");
 
-    // What the inputs' pass writes, in its UAVs' order
-    enum Target { LinearColor, DiffuseAlbedo, SpecularAlbedo, NormalRoughness, LinearDepth, HitDistance, InputTargets, LinearOutput = InputTargets, TargetCount };
+    // What the inputs' pass writes, and the UAVs it does in (u6 and u7 are the views' rays, read)
+    enum Target { LinearColor, DiffuseAlbedo, SpecularAlbedo, NormalRoughness, LinearDepth, HitDistance, BeforeLayers, InputTargets, LinearOutput = InputTargets, TargetCount };
+    constexpr uint32_t TargetUavs[InputTargets] = { 0, 1, 2, 3, 4, 5, 8 };
+    constexpr uint32_t RaysUav = 6;
+    // BeforeLayers in LinearColor's format, NVIDIA's guide: a difference between the two is taken for a transparent object
     constexpr DXGI_FORMAT TargetFormats[TargetCount] = {
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
+        DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
 }
 
 namespace Upscaling
@@ -70,6 +82,22 @@ namespace Upscaling
                    passes.CreatePipeline(device, g_HighlightGlowCS, sizeof(g_HighlightGlowCS), glow);
         }
 
+        static bool CreateTexture(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, D3D12_RESOURCE_STATES state,
+                                  ComPtr<ID3D12Resource>& texture)
+        {
+            D3D12_HEAP_PROPERTIES properties = {};
+            properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = width;
+            desc.Height = height;
+            desc.DepthOrArraySize = desc.MipLevels = 1;
+            desc.Format = format;
+            desc.SampleDesc.Count = 1;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            return SUCCEEDED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&texture)));
+        }
+
         // The size changed: the upscale's context too, the GPU was waited for (Upscaler::EnsureContext)
         bool CreateTargets(ID3D12Device* device, const Size& newSize)
         {
@@ -79,18 +107,9 @@ namespace Upscaling
             size = newSize;
             for (int i = 0; i < TargetCount; i++)
             {
-                D3D12_HEAP_PROPERTIES properties = {};
-                properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-                D3D12_RESOURCE_DESC desc = {};
-                desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                desc.Width = i == LinearOutput ? size.displayW : size.renderW;
-                desc.Height = i == LinearOutput ? size.displayH : size.renderH;
-                desc.DepthOrArraySize = desc.MipLevels = 1;
-                desc.Format = TargetFormats[i];
-                desc.SampleDesc.Count = 1;
-                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                const D3D12_RESOURCE_STATES state = i == LinearOutput ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                if (FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&targets[i]))))
+                const bool display = i == LinearOutput;
+                if (!CreateTexture(device, display ? size.displayW : size.renderW, display ? size.displayH : size.renderH, TargetFormats[i],
+                                   display ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, targets[i]))
                 {
                     for (auto& target : targets) target.Reset();
                     return false;
@@ -138,14 +157,20 @@ namespace Upscaling
             o.passes.Srv(device, table, 4 + i, views[i]->guide);
             o.passes.Srv(device, table, 6 + i, views[i]->albedo);
             o.passes.Srv(device, table, 8 + i, views[i]->specular);
-            o.passes.Uav(device, table, InputTargets + i, views[i]->reflectionRays);
+            o.passes.Uav(device, table, RaysUav + i, views[i]->reflectionRays);
         }
-        for (uint32_t i = 0; i < InputTargets; i++) o.passes.Uav(device, table, i, o.targets[i].Get());
+        const bool layers = frame.layers && resources[Slot::BeforeLayers] && resources[Slot::AfterLayers];
+        if (layers)
+        {
+            o.passes.Srv(device, table, 10, resources[Slot::BeforeLayers]);
+            o.passes.Srv(device, table, 11, resources[Slot::AfterLayers]);
+        }
+        for (uint32_t i = 0; i < InputTargets; i++) o.passes.Uav(device, table, TargetUavs[i], o.targets[i].Get());
 
         InputConstants constants = {};
         memcpy(constants.cameraPos0, main.cameraPos, sizeof(constants.cameraPos0));
         memcpy(constants.cameraPos1, views[1]->cameraPos, sizeof(constants.cameraPos1));
-        constants.flags0 = ViewValid | (main.reflectionRays ? ViewRays : 0);
+        constants.flags0 = ViewValid | (main.reflectionRays ? ViewRays : 0) | (layers ? ViewLayers : 0) | (frame.raw ? ViewRaw : 0);
         constants.flags1 = iva ? ViewValid | (iva->reflectionRays ? ViewRays : 0) : 0;
         constants.width = size.renderW;
         constants.height = size.renderH;
@@ -165,6 +190,7 @@ namespace Upscaling
         m_guides.normalRoughness = o.targets[NormalRoughness].Get();
         m_guides.linearDepth = o.targets[LinearDepth].Get();
         m_guides.specularHitDistance = o.targets[HitDistance].Get();
+        m_guides.beforeLayers = layers ? o.targets[BeforeLayers].Get() : nullptr;
         // The camera of the nearest surfaces, the ones whose reflections move the most
         const GuideView& camera = iva ? *iva : main;
         memcpy(m_guides.worldToView, camera.worldToView, sizeof(m_guides.worldToView));
@@ -176,17 +202,18 @@ namespace Upscaling
     }
 
     void RayReconstructionPasses::Resolve(ID3D12Device* device, ID3D12GraphicsCommandList* list, uint32_t frameIndex, const Size& size,
-                                          ID3D12Resource* output)
+                                          const Frame& frame, ID3D12Resource* distortion, ID3D12Resource* output)
     {
         Objects& o = *m_objects;
         const uint32_t table = o.passes.Table(device, frameIndex, 1);
         o.passes.Srv(device, table, 0, o.targets[LinearOutput].Get());
+        o.passes.Srv(device, table, 1, distortion);
         o.passes.Uav(device, table, 0, output);
 
         D3D12_RESOURCE_BARRIER barrier = Transition(o.targets[LinearOutput].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &barrier);
-        const uint32_t constants[2] = { size.displayW, size.displayH };
-        o.passes.Run(list, table, o.output.Get(), constants, 2, size.displayW, size.displayH);
+        const OutputConstants constants = { size.displayW, size.displayH, size.renderW, size.renderH, { frame.jitterX, frame.jitterY }, (distortion ? 1u : 0u) | (frame.raw ? 2u : 0u) };
+        o.passes.Run(list, table, o.output.Get(), &constants, sizeof(constants) / 4, size.displayW, size.displayH);
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list->ResourceBarrier(1, &barrier);
     }
@@ -204,7 +231,7 @@ namespace Upscaling
         o.passes.Srv(device, table, 4, depth);
         o.passes.Uav(device, table, 0, output);
 
-        GlowConstants constants = { size.displayW, size.displayH, size.renderW, size.renderH, { frame.jitterX, frame.jitterY }, frame.glowFalloff };
+        GlowConstants constants = { size.displayW, size.displayH, size.renderW, size.renderH, { frame.jitterX, frame.jitterY }, frame.glowFalloff, frame.raw ? 1u : 0u };
         memcpy(constants.cameraPos, view.cameraPos, sizeof(constants.cameraPos));
 
         // After the resolve

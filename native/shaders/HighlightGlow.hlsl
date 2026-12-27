@@ -18,7 +18,7 @@ struct Constants
     uint renderHeight;
     float2 jitter; // render pixels: the image is moved by it
     float falloff;
-    uint padding;
+    uint raw; // the output is before the image effects: beyond white too
     float3 cameraPos;
 };
 
@@ -52,5 +52,8 @@ void main(uint3 id : SV_DispatchThreadID)
     const float3 glow = lerp(lerp(GlowAt(corner), GlowAt(corner + int2(1, 0)), f.x),
                              lerp(GlowAt(corner + int2(0, 1)), GlowAt(corner + int2(1, 1)), f.x), f.y);
     if (any(glow > 0.0))
-        Output[id.xy] = float4(saturate(Output[id.xy].rgb + glow), 1.0);
+    {
+        const float3 color = Output[id.xy].rgb + glow;
+        Output[id.xy] = float4(g_Constants.raw != 0 ? color : saturate(color), 1.0);
+    }
 }

@@ -7,7 +7,7 @@
 // recommends: pixels whose normal (the guide, FlagGuide) faces away from the sun are fully shadowed (occluder at 0),
 // and the random pattern loops over 8 frames (SIGMA's history is short: a long sequence shimmers).
 
-#include "AlphaTest.hlsli"
+#include "Helpers.hlsli"
 #include "NRD.hlsli"
 
 Texture2D<float4> Input : register(t0);
@@ -39,7 +39,7 @@ struct Constants
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
-uint RayMask() { return g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF; }
+uint RayMask() { return g_Constants.rayMask != 0 ? g_Constants.rayMask : SceneRayMask; }
 
 // Orthonormal basis around n (Duff et al. 2017)
 void Basis(float3 n, out float3 t, out float3 b)
@@ -111,6 +111,7 @@ void main(uint3 id : SV_DispatchThreadID)
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
         query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RayMask(), ray);
         PROCEED_WITH_ALPHA_TEST(query)
+        APPLY_DEPTH_MASKS(query, Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RayMask(), ray, false)
 
         bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
         float penumbra = SIGMA_FrontEnd_PackPenumbra(hit ? query.CommittedRayT() : NRD_FP16_MAX, tanSunRadius);
@@ -136,6 +137,7 @@ void main(uint3 id : SV_DispatchThreadID)
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
         query.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RayMask(), ray);
         PROCEED_WITH_ALPHA_TEST(query)
+        APPLY_DEPTH_MASKS_ANY_HIT(query, Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RayMask(), ray)
 
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) lit++;
         if (!soft) break; // every sample would be the same ray

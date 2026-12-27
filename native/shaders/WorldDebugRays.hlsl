@@ -11,6 +11,8 @@
 Texture2D<float4> Input : register(t0); // the shadow pass's ray origins (ShadowRays.hlsl), for the shadow caster pick
 RaytracingAccelerationStructure Scene : register(t1);
 #include "Lights.hlsli"
+#include "HitLighting.hlsli" // t7: the environment
+#include "Overlays.hlsli"
 #include "Ocean.hlsli"
 RWTexture2D<float4> Output : register(u0);
 
@@ -32,12 +34,13 @@ struct Constants
     uint2 padding;          // explicit: the float4 below starts a new row anyway (Plugin.cpp's DebugConstants)
     float4 ocean;           // Ocean.hlsli: the body's center, the sea level radius (0: no ocean)
     float4 oceanColor;      // rgb: the water's albedo
+    float4 sunColor;        // rgb: the sun light's color * intensity, w: 1 with an environment at t7
 };
 
 ConstantBuffer<Constants> g_Constants : register(b0);
 
 // The surface modes (Lit to Smoothness) write a color in z, the others the hit's category or instance
-static const uint ModeLit = 0;           // albedo lit by the sun and the point and spot lights with the smooth normals and ray traced shadows, plus emission
+static const uint ModeLit = 0;           // what the GI and reflection rays bring back from it (HitLighting.hlsli), plus emission
 static const uint ModeAlbedo = 1;        // the material's main texture * color, unlit
 static const uint ModeSmoothNormals = 2; // interpolated vertex normals, world space
 static const uint ModeEmissive = 3;      // the material's emitted color
@@ -54,6 +57,8 @@ static const uint PickPrimitiveFlag = 512;
 static const uint GlassSeeThroughFlag = 1024;
 // Or'd into mode: EON diffuse (HitBrdf, s_eonDiffuse), else Lambert
 static const uint EonFlag = 2048;
+// Or'd into mode: specular at the hits (IndirectRays.hlsl's FlagSpecular)
+static const uint SpecularFlag = 4096;
 
 // RGB8 in a float's exact integer range (24 bits), r in the low byte (WorldDebug.shader unpacks it)
 float PackColor(float3 color)
@@ -71,7 +76,7 @@ float PickCode(uint instance, uint geometry)
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF;
+    s_rayMask = g_Constants.rayMask != 0 ? g_Constants.rayMask : SceneRayMask;
     s_eonDiffuse = (g_Constants.mode & EonFlag) != 0;
     if (id.x >= g_Constants.width || id.y >= g_Constants.height)
         return;
@@ -94,6 +99,7 @@ void main(uint3 id : SV_DispatchThreadID)
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pickQuery;
         pickQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, pickRay);
         PROCEED_WITH_ALPHA_TEST(pickQuery)
+        APPLY_DEPTH_MASKS(pickQuery, Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, pickRay, false)
 
         bool hit = input.w > 0.0 && pickQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
         float distance = hit ? pickQuery.CommittedRayT() * (pickQuery.CommittedTriangleFrontFace() ? 1.0 : -1.0) : 0.0;
@@ -113,13 +119,14 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMax = g_Constants.maxDistance;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, SceneRayMask, ray);
     const bool glassSolid = (g_Constants.mode & GlassSeeThroughFlag) == 0;
     while (query.Proceed())
     {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && CANDIDATE_PASSES_GLASS(query, glassSolid))
             query.CommitNonOpaqueTriangleHit();
     }
+    APPLY_DEPTH_MASKS(query, Scene, RAY_FLAG_NONE, SceneRayMask, ray, glassSolid)
 
     const bool sceneHit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     float oceanT;
@@ -132,30 +139,23 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // The ocean (Ocean.hlsli): no instance, category 0
     float t = oceanHit ? oceanT : query.CommittedRayT();
-    uint category = oceanHit ? 0u : query.CommittedInstanceID();
+    uint category = oceanHit ? 0u : query.CommittedInstanceID() & 0xFF;
     uint instance = oceanHit ? 0xFFFFFFFFu : query.CommittedInstanceIndex();
 
     Surface surface;
     if (oceanHit)
         surface = OceanSurface(g_Constants.ocean, g_Constants.oceanColor.rgb, ray.Origin + ray.Direction * t);
     else
+    {
+        const float footprint = t * 2.0 / (p.y * g_Constants.height); // a pixel's cone: its angle (from the vertical fov) times the distance
         surface = GetSurface(instance, query.CommittedInstanceContributionToHitGroupIndex(), query.CommittedGeometryIndex(),
                              query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
                              (float3x3)query.CommittedWorldToObject3x4(), ray.Direction,
-                             query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t,
-                             t * 2.0 / (p.y * g_Constants.height)); // a pixel's cone: its angle (from the vertical fov) times the distance
+                             query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * t, footprint);
+        ApplyOverlays(Scene, query.CommittedInstanceID(), ray.Origin + ray.Direction * t, footprint, surface);
+    }
 
-    // Sun visibility from the hit point, pulled slightly back towards the camera
-    RayDesc shadowRay;
-    shadowRay.Origin = ray.Origin + ray.Direction * 0.98*t + surface.normal * 0.01;
-    shadowRay.Direction = g_Constants.lightDir;
-    shadowRay.TMin = 0.01;
-    shadowRay.TMax = g_Constants.shadowMaxDistance;
-
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> shadowQuery;
-    shadowQuery.TraceRayInline(Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, s_rayMask, shadowRay); // as ShadowRays
-    PROCEED_WITH_ALPHA_TEST(shadowQuery)
-    float visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
+    float visibility = HitSunVisible(surface, ray.Origin, ray.Direction, t, g_Constants.lightDir, g_Constants.shadowMaxDistance) ? 1.0 : 0.0;
 
     uint mode = g_Constants.mode & 0xFF;
     float info = mode == ModeInstanceIds ? (float)(instance + 1) : (float)category;
@@ -174,9 +174,19 @@ void main(uint3 id : SV_DispatchThreadID)
             color = surface.smoothness;
         else
         {
-            float3 lights = g_Constants.lightCount > 0 ? AllLights(shadowRay.Origin, surface, -ray.Direction, g_Constants.lightCount) : 0.0;
-            color = surface.albedo * 0.2 + 0.8 * saturate(dot(surface.normal, g_Constants.lightDir)) * visibility *
-                    HitBrdf(surface, -ray.Direction, g_Constants.lightDir, true, DebugMinRoughness) + lights + surface.emissive;
+            // As IndirectRays.hlsl's ShadeHit, with all the lights (what its random pick averages to)
+            HitLightInputs inputs;
+            inputs.lightDir = g_Constants.lightDir;
+            inputs.sunColor = g_Constants.sunColor.rgb;
+            inputs.shadowMaxDistance = g_Constants.shadowMaxDistance;
+            inputs.lightCount = g_Constants.lightCount;
+            inputs.allLights = true;
+            inputs.pick = 0.0;
+            inputs.specularOn = (g_Constants.mode & SpecularFlag) != 0;
+            inputs.minRoughness = GIMinRoughness;
+            HitLight light = LightHit(surface, ray.Origin, ray.Direction, t, inputs);
+            if (g_Constants.sunColor.w == 0.0) light.ambient = surface.albedo * 0.2; // no environment
+            color = light.sun + light.lights + surface.emissive + light.ambient;
         }
         // Invalid values (NaN, infinite, negative) in magenta: they would show as black
         if (any(!isfinite(color)) || any(color < 0.0))

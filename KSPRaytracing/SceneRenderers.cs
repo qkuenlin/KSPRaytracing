@@ -15,6 +15,8 @@ namespace KSPRaytracing
     // - terrain: the leaf quads of every PQS quadtree, walked on every scan (managed fields only, cheap)
     // - everything else (KSC buildings, scenery): a full snapshot at scene load, again a bit later, and when cities
     //   or KSC buildings change
+    // - objects that appear on their own in between (KSP Tethers' ropes): the scene's new root objects, looked for on every
+    //   scan
     // One cached group is also refreshed per scan in turn, in case an event was missed. CheckAgainstFullScan logs the
     // valid renderers this collection misses.
     //
@@ -28,6 +30,7 @@ namespace KSPRaytracing
             public List<Part> parts; // each part's own transforms (vessels, editor ship)
             public readonly List<MeshRenderer> meshes = new List<MeshRenderer>();
             public readonly List<SkinnedMeshRenderer> skinned = new List<SkinnedMeshRenderer>();
+            public readonly List<MeshRenderer> haze = new List<MeshRenderer>(); // the engines' (of meshes)
             public bool dirty = true;
         }
 
@@ -47,6 +50,13 @@ namespace KSPRaytracing
         static readonly List<MeshRenderer> snapshotMeshes = new List<MeshRenderer>();
         static readonly List<SkinnedMeshRenderer> snapshotSkinned = new List<SkinnedMeshRenderer>();
         static readonly List<int> snapshotFrames = new List<int>();
+
+        // Objects made since the last snapshot, not under another one of the scene's
+        static readonly List<MeshRenderer> strays = new List<MeshRenderer>();
+        static readonly List<MeshRenderer> strayScratch = new List<MeshRenderer>();
+        static readonly List<GameObject> rootScratch = new List<GameObject>();
+        static HashSet<int> knownRoots = new HashSet<int>(), currentRoots = new HashSet<int>(); // by instance id
+        static bool rootsKnown; // false: the next scan's are all in the snapshot
 
         // Scans requested by events (new vessels, EVA, flags, decoupling...): the next frame, and again a bit later for
         // renderers that spawn after the event
@@ -185,6 +195,8 @@ namespace KSPRaytracing
             snapshotMeshes.Clear();
             snapshotSkinned.Clear();
             snapshotFrames.Clear();
+            strays.Clear();
+            rootsKnown = false;
             scanFrames.Clear();
             spheres = new PQS[0];
         }
@@ -280,6 +292,7 @@ namespace KSPRaytracing
             skinned.Clear();
 
             TakeDueSnapshots();
+            FindStrays();
 
             // Cached groups for what exists now (first: what changes, new objects are checked in a scan's first frame)
             groupSeen.Clear();
@@ -330,6 +343,7 @@ namespace KSPRaytracing
             }
 
             meshes.AddRange(snapshotMeshes);
+            meshes.AddRange(strays);
             if (includeSkinned) skinned.AddRange(snapshotSkinned);
 
             // Terrain
@@ -346,6 +360,31 @@ namespace KSPRaytracing
             {
                 checkFrame = -1;
                 CheckAgainstFullScan(meshes, skinned, includeSkinned);
+            }
+        }
+
+        // The parts' heat haze (TransparentLayers), by its shader: Waterfall's effects, on or off
+        const string HazeShader = "Waterfall/Distortion (Dynamic)";
+        static readonly Dictionary<Shader, bool> hazeShaders = new Dictionary<Shader, bool>();
+
+        public static void CollectHaze(List<MeshRenderer> result)
+        {
+            result.Clear();
+            foreach (Group group in groups.Values) result.AddRange(group.haze);
+        }
+
+        static void FindHaze(Group group)
+        {
+            group.haze.Clear();
+            foreach (MeshRenderer renderer in group.meshes)
+            {
+                if (renderer == null) continue;
+                Material material = renderer.sharedMaterial;
+                Shader shader = material != null ? material.shader : null;
+                if (shader == null) continue;
+                // Its name once: each time a new string
+                if (!hazeShaders.TryGetValue(shader, out bool haze)) hazeShaders[shader] = haze = shader.name == HazeShader;
+                if (haze) group.haze.Add(renderer);
             }
         }
 
@@ -385,6 +424,7 @@ namespace KSPRaytracing
 
                 foreach (Part part in group.parts)
                     if (part != null) AddPartRenderers(part.transform, group);
+                FindHaze(group);
             }
         }
 
@@ -449,7 +489,39 @@ namespace KSPRaytracing
             foreach (var renderer in Object.FindObjectsOfType<SkinnedMeshRenderer>())
                 if (KeepInSnapshot(renderer)) snapshotSkinned.Add(renderer);
             spheres = Object.FindObjectsOfType<PQS>();
+            strays.Clear(); // in it now
+            rootsKnown = false;
             LastSnapshotMs = stopwatch.Elapsed.TotalMilliseconds;
+        }
+
+        static void FindStrays()
+        {
+            for (int i = strays.Count - 1; i >= 0; i--)
+                if (strays[i] == null) strays.RemoveAt(i);
+
+            var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) return;
+            scene.GetRootGameObjects(rootScratch);
+            currentRoots.Clear();
+            foreach (GameObject root in rootScratch)
+            {
+                int id = root.GetInstanceID();
+                currentRoots.Add(id);
+                if (!rootsKnown || knownRoots.Contains(id) || root.GetComponent<Part>() != null) continue;
+                root.GetComponentsInChildren(true, strayScratch);
+                foreach (MeshRenderer renderer in strayScratch)
+                {
+                    if (!KeepInSnapshot(renderer)) continue;
+                    strays.Add(renderer);
+                    RequestScan(3); // whether it changes shape (NativeScene.Deforming.cs)
+                }
+            }
+            rootsKnown = true;
+            var previous = knownRoots;
+            knownRoots = currentRoots;
+            currentRoots = previous;
+            rootScratch.Clear();
+            strayScratch.Clear();
         }
 
         // The snapshot only keeps what no other source covers and that can ever be used: terrain comes from the quadtree
