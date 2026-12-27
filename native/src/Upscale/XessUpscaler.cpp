@@ -71,6 +71,7 @@ namespace
     public:
         const char* Name() const override { return "XeSS"; }
         std::string Version() const override { return m_version; }
+        bool WantsUncoveredMotion() const override { return true; }
 
         bool Load(ID3D12Device* device) override
         {

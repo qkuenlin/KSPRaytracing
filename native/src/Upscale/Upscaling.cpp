@@ -3,6 +3,7 @@
 
 #include "Upscaling.h"
 #include "InputsView.h"
+#include "UncoveredMotion.h"
 #include "Upscaler.h"
 
 #include "../Bridge/Bridge.h"
@@ -57,6 +58,7 @@ namespace
     RayReconstructionPasses g_rayReconstruction;
     std::atomic<int> g_inputsViewMode { 0 }; // KSPRT_SetUpscaleInputsView
     InputsView g_inputsView;
+    UncoveredMotion g_uncoveredMotion;
     std::string g_rayReconstructionErrors[TypeCount]; // g_versionMutex: why it can't, once loaded
     std::atomic<bool> g_rayReconstructed { false };   // the last upscale
     std::atomic<uint32_t> g_dispatches { 0 };
@@ -257,6 +259,7 @@ namespace Upscaling
         g_timerReadback.Reset();
         g_rayReconstruction.Release();
         g_inputsView.Release();
+        g_uncoveredMotion.Release();
         g_rayReconstructed.store(false);
     }
 
@@ -296,6 +299,7 @@ namespace Upscaling
         g_timerReadback.Reset();
         g_rayReconstruction.Release();
         g_inputsView.Release();
+        g_uncoveredMotion.Release();
         g_deviceGeneration = generation;
         std::lock_guard<std::mutex> lock(g_versionMutex);
         for (std::string& error : g_errors) error.clear();
@@ -430,6 +434,11 @@ namespace Upscaling
                 rayReconstruct = g_rayReconstruction.Prepare(device, g_list.Get(), index, size, frame, mainGuides,
                                                              usable(frame.ivaView, ivaGuides) ? &ivaGuides : nullptr, resources);
         }
+
+        if (!rayReconstruct && g_upscaler->WantsUncoveredMotion())
+            g_uncoveredMotion.Prepare(device, g_list.Get(), index, size, frame, resources);
+        else
+            g_uncoveredMotion.Skip();
 
         const int result = g_upscaler->Dispatch(g_list.Get(), resources, frame);
         if (rayReconstruct) g_rayReconstruction.Resolve(device, g_list.Get(), index, size, Get(Slot::Output).own.Get());

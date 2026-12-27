@@ -57,7 +57,7 @@ set(SHADERS
     "Guides:Guides:-" "SigmaResolve:SigmaResolve:-" "GIDownsample:GIDownsample:-" "GIUpsample:GIUpsample:-"
     "NrdValidation:NrdValidation:-"
     "RayReconstructionInputs:RayReconstructionInputs:-" "RayReconstructionOutput:RayReconstructionOutput:-"
-    "UpscaleToLinear:UpscaleToLinear:-"
+    "UpscaleToLinear:UpscaleToLinear:-" "UpscaleUncovered:UpscaleUncovered:-"
     "UpscaleInputsView:UpscaleInputsView:-" "HighlightGlow:HighlightGlow:-"
     # The RTGI (DIFFUSE) and the RT reflections (SPECULAR), with their GI debug views (DEBUG)
     "IndirectRaysDiffuse:IndirectRays:DIFFUSE" "IndirectRaysDiffuseDebug:IndirectRays:DIFFUSE,DEBUG=1"
@@ -109,6 +109,8 @@ add_library(KSPRaytracingNative SHARED
     src/Upscale/RayReconstruction.h
     src/Upscale/InputsView.cpp
     src/Upscale/InputsView.h
+    src/Upscale/UncoveredMotion.cpp
+    src/Upscale/UncoveredMotion.h
     src/Upscale/ComputePass.h
     src/Upscale/FsrUpscaler.cpp
     src/Upscale/DlssUpscaler.cpp

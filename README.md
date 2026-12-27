@@ -287,6 +287,8 @@ sequenceDiagram
   (`Camera.rect`) with a jittered projection, so other mods' effects run at that size with no changes on their side.
   The UI camera copies that corner, the upscaler (FSR, DLSS or XeSS) upscales it on the D3D12 device, and the output is
   drawn before the UI.
+  For DLSS and XeSS, the pixels something nearer has just moved off get a motion off the screen (`UncoveredMotion.cpp`):
+  they would otherwise keep copies of a craft over a dark sky.
 - **Ray Reconstruction**: the same place and image, noisy, turned back to linear, with guides made from the ray traced
   views' textures (`RayReconstructionInputs.hlsl`): albedo, specular albedo, normals and roughness, view depth and the
   reflection rays' hit distance, the IVA camera's over the flight camera's.

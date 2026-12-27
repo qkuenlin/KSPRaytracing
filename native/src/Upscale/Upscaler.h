@@ -125,6 +125,8 @@ namespace Upscaling
         virtual std::string Offered() const { return ""; }
         // The render size it wants for a display size, once loaded; false: the C# side's ratios. From any thread
         virtual bool RenderSize(Scaling, uint32_t /*displayW*/, uint32_t /*displayH*/, uint32_t& /*renderW*/, uint32_t& /*renderH*/) { return false; }
+        // The pixels just uncovered given a motion without a history (UncoveredMotion.h): it ghosts there otherwise
+        virtual bool WantsUncoveredMotion() const { return false; }
         // Why it can't ray reconstruct (Resources::guides), empty when it can; once loaded
         virtual std::string RayReconstructionError() const { return "not a feature of this upscaler"; }
         // Why Load or EnsureContext failed, for the settings window
