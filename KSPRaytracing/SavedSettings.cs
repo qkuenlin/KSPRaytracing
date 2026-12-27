@@ -144,6 +144,7 @@ namespace KSPRaytracing
             Add("upscalerSharpness", () => Upscaling.Sharpness, v => Upscaling.Sharpness = v);
             Add("upscalerMipBias", () => Upscaling.MipBias, v => Upscaling.MipBias = v);
             Add("upscalerMipBiasOffset", () => Upscaling.MipBiasOffset, v => Upscaling.MipBiasOffset = v);
+            Add("xessMipBiasOffset", () => XessUpscaler.SelectedMipBiasOffset, v => XessUpscaler.SelectedMipBiasOffset = v);
         }
 
         // At start, once KSPRaytracing.cfg's values are in (and the native plugin up, for the settings it's sent):

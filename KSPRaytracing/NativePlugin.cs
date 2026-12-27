@@ -173,6 +173,7 @@ namespace KSPRaytracing
         delegate int GetUpscaleErrorFn(int type, System.Text.StringBuilder buffer, int size);
         delegate void PrepareUpscalerFn(int type);
         delegate int GetUpscalerStateFn(int type);
+        delegate int GetUpscaleRenderSizeFn(int type, int scaling, int displayWidth, int displayHeight, out int renderWidth, out int renderHeight);
         delegate void SetRayReconstructionFn(int enabled, int model, int mainView, int ivaView);
         delegate void SetUpscaleInputsViewFn(int view);
         delegate void SetHighlightGlowFn(float falloff);
@@ -260,6 +261,7 @@ namespace KSPRaytracing
         static GetUpscaleErrorFn getUpscaleError;
         static PrepareUpscalerFn prepareUpscaler;
         static GetUpscalerStateFn getUpscalerState;
+        static GetUpscaleRenderSizeFn getUpscaleRenderSize;
         static SetRayReconstructionFn setRayReconstruction;
         static SetUpscaleInputsViewFn setUpscaleInputsView;
         static SetHighlightGlowFn setHighlightGlow;
@@ -378,6 +380,7 @@ namespace KSPRaytracing
             getUpscaleError = GetExport<GetUpscaleErrorFn>(module, "KSPRT_GetUpscaleError");
             prepareUpscaler = GetExport<PrepareUpscalerFn>(module, "KSPRT_PrepareUpscaler");
             getUpscalerState = GetExport<GetUpscalerStateFn>(module, "KSPRT_GetUpscalerState");
+            getUpscaleRenderSize = GetExport<GetUpscaleRenderSizeFn>(module, "KSPRT_GetUpscaleRenderSize");
             setRayReconstruction = GetExport<SetRayReconstructionFn>(module, "KSPRT_SetRayReconstruction");
             setUpscaleInputsView = GetExport<SetUpscaleInputsViewFn>(module, "KSPRT_SetUpscaleInputsView");
             setHighlightGlow = GetExport<SetHighlightGlowFn>(module, "KSPRT_SetHighlightGlow");
@@ -634,6 +637,16 @@ namespace KSPRaytracing
             if (!UpscaleAvailable) return;
             prepareUpscaler((int)type);
             GL.IssuePluginEvent(RenderEventFunc, RenderEventPrepareUpscaler);
+        }
+
+        // The render size an upscaler, once ready, wants for a scaling and a display size; false: it has none of its own
+        public static bool UpscaleRenderSize(UpscalerType type, UpscalerScaling scaling, int displayWidth, int displayHeight, out Vector2Int size)
+        {
+            size = Vector2Int.zero;
+            if (!Initialized || getUpscaleRenderSize == null ||
+                getUpscaleRenderSize((int)type, (int)scaling, displayWidth, displayHeight, out int width, out int height) == 0) return false;
+            size = new Vector2Int(width, height);
+            return true;
         }
 
         public static void SetUpscaleFrame(UpscalerType type, UpscalerScaling scaling, int model, float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,

@@ -4,7 +4,7 @@ using UnityEngine.Rendering;
 
 namespace KSPRaytracing
 {
-    // Upscaling (FSR, ...: the Upscaler classes; native, Upscaling.cpp, on the plugin's D3D12 device), with Unity's own
+    // Upscaling (FSR, DLSS, XeSS: the Upscaler classes; native, Upscaling.cpp, on the plugin's D3D12 device), with Unity's own
     // render scale. The common part of every upscaler: while on, every
     // 3D camera (the ones drawing to the screen before KSP's UI: galaxy, scaled space, local, markers, the IVA, mods')
     // renders into the screen's lower left corner at the render resolution (its viewport, Camera.rect, scaled while it
@@ -23,8 +23,10 @@ namespace KSPRaytracing
         public static UpscalerType Mode = UpscalerType.None;
         public static UpscalerScaling ScalingMode = UpscalerScaling.Quality;
         public static Upscaler Current => Upscaler.Get(Mode); // null: none
+        UpscalerScaling scaling; // this frame's: ScalingMode, or the upscaler's in its place
         public static float Sharpness = 0.3f;
-        // Textures' mip bias while upscaling (AMD's recommendation: log2(render / display size) - 1, the offset the -1)
+        // Textures' mip bias while upscaling (AMD's and NVIDIA's recommendation: log2(render / display size) - 1, the offset the -1;
+        // XeSS has its own offset, Upscaler.MipBiasOffset)
         public static bool MipBias = true;
         public static float MipBiasOffset = -1f;
         public static float AppliedMipBias { get; private set; }
@@ -163,8 +165,9 @@ namespace KSPRaytracing
                 reset = true;
             }
             int displayWidth = Screen.width, displayHeight = Screen.height;
-            float ratio = upscaler.Ratio(ScalingMode);
-            int renderWidth = Mathf.Max(1, Mathf.RoundToInt(displayWidth / ratio)), renderHeight = Mathf.Max(1, Mathf.RoundToInt(displayHeight / ratio));
+            scaling = upscaler.Supported(ScalingMode);
+            Vector2Int renderSize = upscaler.RenderSize(scaling, displayWidth, displayHeight);
+            int renderWidth = renderSize.x, renderHeight = renderSize.y;
             if (!EnsureTextures(renderWidth, renderHeight, displayWidth, displayHeight))
             {
                 Deactivate();
@@ -361,7 +364,7 @@ namespace KSPRaytracing
             RemoveInputsBuffer(); // recorded with the previous textures
             DetachPresentBuffer();
             reset = true;
-            Debug.Log($"[KSPRaytracing] Upscaling, {upscaler.Name} {ScalingMode}: {renderWidth}x{renderHeight} -> {displayWidth}x{displayHeight}");
+            Debug.Log($"[KSPRaytracing] Upscaling, {upscaler.Name} {scaling}: {renderWidth}x{renderHeight} -> {displayWidth}x{displayHeight}");
             return true;
         }
 
@@ -496,7 +499,7 @@ namespace KSPRaytracing
                 RestoreMipBias();
                 return;
             }
-            float bias = Mathf.Log(RenderSize.x / (float)DisplaySize.x, 2f) + MipBiasOffset;
+            float bias = Mathf.Log(RenderSize.x / (float)DisplaySize.x, 2f) + upscaler.MipBiasOffset;
             ulong count = Texture.nonStreamingTextureCount;
             bool scan = count != mipBiasTextureCount && Time.realtimeSinceStartup - mipBiasScanTime >= 1f;
             if (!scan && bias == mipBiasApplied) return;
@@ -562,7 +565,7 @@ namespace KSPRaytracing
             // The frame's parameters: Unity's motion vectors are current minus previous in UV, the upscaler's previous minus
             // current in pixels (both with y along the texture's rows on D3D)
             float fovY = mainCamera.fieldOfView * Mathf.Deg2Rad;
-            NativePlugin.SetUpscaleFrame(upscaler.Type, ScalingMode, upscaler.Model, jitter.x, jitter.y, -RenderSize.x, -RenderSize.y,
+            NativePlugin.SetUpscaleFrame(upscaler.Type, scaling, upscaler.Model, jitter.x, jitter.y, -RenderSize.x, -RenderSize.y,
                                      mainCamera.nearClipPlane, mainCamera.farClipPlane, fovY, Time.unscaledDeltaTime * 1000f,
                                      upscaler.HasSharpening ? Sharpness : 0f, reset, upscaler.HasDebugView && DebugView);
             reset = false;

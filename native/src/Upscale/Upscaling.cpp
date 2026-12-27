@@ -99,6 +99,7 @@ namespace
         {
         case Type::Fsr: return CreateFsrUpscaler();
         case Type::Dlss: return CreateDlssUpscaler();
+        case Type::Xess: return CreateXessUpscaler();
         default: return nullptr;
         }
     }
@@ -615,6 +616,18 @@ KSPRT_EXPORT int KSPRT_GetUpscaleError(int type, char* buffer, int size)
 KSPRT_EXPORT void KSPRT_PrepareUpscaler(int type)
 {
     g_prepare.store(type);
+}
+
+// The render size an upscaler (ready) wants for a scaling (Upscaler.h's) and a display size; 0: it has none of its own
+KSPRT_EXPORT int KSPRT_GetUpscaleRenderSize(int type, int scaling, int displayW, int displayH, int* renderW, int* renderH)
+{
+    if (type <= 0 || type >= TypeCount || displayW <= 0 || displayH <= 0 || g_states[type].load() != State::Ready) return 0;
+    uint32_t width = 0, height = 0;
+    if (!g_upscalers[type]->RenderSize(static_cast<Scaling>(scaling), static_cast<uint32_t>(displayW), static_cast<uint32_t>(displayH), width, height))
+        return 0;
+    *renderW = static_cast<int>(width);
+    *renderH = static_cast<int>(height);
+    return 1;
 }
 
 // 0: not loaded, 1: loading, 2: ready, 3: can't run here (KSPRT_GetUpscaleError)

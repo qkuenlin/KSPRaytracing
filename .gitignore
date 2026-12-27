@@ -30,5 +30,6 @@ shaders/KSPRaytracingShaders/*.sln
 shaders/KSPRaytracingShaders/.vs/
 shaders/KSPRaytracingShaders/.idea/
 
-# NVIDIA DLLs, not redistributed here (see the README)
+# NVIDIA's and Intel's DLLs, not redistributed here (see the README)
 native/external/Streamline/bin/
+native/external/XeSS/bin/

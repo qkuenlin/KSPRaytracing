@@ -3,17 +3,18 @@ using UnityEngine;
 namespace KSPRaytracing
 {
     // The upscalers, the same values as the native plugin's (Upscaler.h, Type); saved by name (upscaler)
-    public enum UpscalerType { None = 0, FSR = 1, DLSS = 2 }
+    public enum UpscalerType { None = 0, FSR = 1, DLSS = 2, XeSS = 3 }
 
-    // Display over render size (Upscaler.Ratio), the same values as the native plugin's (Upscaler.h, Scaling)
-    public enum UpscalerScaling { NativeAA, Quality, Balanced, Performance, UltraPerformance }
+    // Display over render size (Upscaler.Ratio), the same values as the native plugin's (Upscaler.h, Scaling); the last two
+    // are XeSS's only (Upscaler.Scalings)
+    public enum UpscalerScaling { NativeAA, Quality, Balanced, Performance, UltraPerformance, UltraQualityPlus, UltraQuality }
 
     // The base of the upscalers: what differs between them on this side, for Upscaling (the cameras, jitter, textures and
     // the upscale itself, common to all) and the settings window. Their SDKs are in the native plugin (Upscaler.h).
     // To add one: a class deriving from this one, its UpscalerType and its line in All
     public abstract class Upscaler
     {
-        static readonly Upscaler[] All = { new FsrUpscaler(), new DlssUpscaler() };
+        static readonly Upscaler[] All = { new FsrUpscaler(), new DlssUpscaler(), new XessUpscaler() };
 
         // Null for None
         public static Upscaler Get(UpscalerType type)
@@ -32,6 +33,14 @@ namespace KSPRaytracing
         public bool Ready => NativePlugin.UpscalerStateOf(Type) == NativePlugin.UpscalerState.Ready;
         public bool Loading => NativePlugin.UpscalerStateOf(Type) == NativePlugin.UpscalerState.Loading;
 
+        // The scalings it has, in the settings window's order, and the one it uses for the chosen one: Quality for one it
+        // doesn't have
+        static readonly UpscalerScaling[] CommonScalings =
+            { UpscalerScaling.NativeAA, UpscalerScaling.Quality, UpscalerScaling.Balanced, UpscalerScaling.Performance, UpscalerScaling.UltraPerformance };
+        public virtual UpscalerScaling[] Scalings => CommonScalings;
+        public UpscalerScaling Supported(UpscalerScaling scaling) =>
+            System.Array.IndexOf(Scalings, scaling) >= 0 ? scaling : UpscalerScaling.Quality;
+
         // Display over render size, per dimension
         public virtual float Ratio(UpscalerScaling scaling)
         {
@@ -43,6 +52,12 @@ namespace KSPRaytracing
                 case UpscalerScaling.UltraPerformance: return 3f;
                 default: return 1f;
             }
+        }
+
+        public virtual Vector2Int RenderSize(UpscalerScaling scaling, int displayWidth, int displayHeight)
+        {
+            float ratio = Ratio(scaling);
+            return new Vector2Int(Mathf.Max(1, Mathf.RoundToInt(displayWidth / ratio)), Mathf.Max(1, Mathf.RoundToInt(displayHeight / ratio)));
         }
 
         // Whether it has a ray reconstruction (Upscaling.RayReconstruction), and why it can't run here: empty when it can,
@@ -57,6 +72,10 @@ namespace KSPRaytracing
 
         // The length of the jitter's Halton sequence
         public virtual int JitterPhases(float ratio) => Mathf.Max(1, (int)(8f * ratio * ratio));
+
+        // The textures' mip bias over log2(render / display size): its vendor's recommendation, and the chosen one
+        public virtual float RecommendedMipBiasOffset => -1f;
+        public virtual float MipBiasOffset { get => Upscaling.MipBiasOffset; set => Upscaling.MipBiasOffset = value; }
 
         // The settings window: whose texture mip bias recommendation, and the settings it has
         public abstract string Vendor { get; }

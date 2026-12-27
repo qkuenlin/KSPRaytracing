@@ -57,6 +57,7 @@ set(SHADERS
     "Guides:Guides:-" "SigmaResolve:SigmaResolve:-" "GIDownsample:GIDownsample:-" "GIUpsample:GIUpsample:-"
     "NrdValidation:NrdValidation:-"
     "RayReconstructionInputs:RayReconstructionInputs:-" "RayReconstructionOutput:RayReconstructionOutput:-"
+    "UpscaleToLinear:UpscaleToLinear:-"
     "UpscaleInputsView:UpscaleInputsView:-" "HighlightGlow:HighlightGlow:-"
     # The RTGI (DIFFUSE) and the RT reflections (SPECULAR), with their GI debug views (DEBUG)
     "IndirectRaysDiffuse:IndirectRays:DIFFUSE" "IndirectRaysDiffuseDebug:IndirectRays:DIFFUSE,DEBUG=1"
@@ -111,6 +112,7 @@ add_library(KSPRaytracingNative SHARED
     src/Upscale/ComputePass.h
     src/Upscale/FsrUpscaler.cpp
     src/Upscale/DlssUpscaler.cpp
+    src/Upscale/XessUpscaler.cpp
     ${SHADER_HEADERS}
 )
 
@@ -152,10 +154,17 @@ foreach(DLL sl.interposer sl.common sl.dlss nvngx_dlss sl.dlss_d nvngx_dlssd)
     endif()
 endforeach()
 
+# Intel's signed XeSS DLL (not in the repository either), loaded the same way (XessUpscaler.cpp). Optional too
+set(XESS_DLL "${CMAKE_CURRENT_SOURCE_DIR}/external/XeSS/bin/libxess.dll")
+if(NOT EXISTS "${XESS_DLL}")
+    message(STATUS "libxess.dll not in external/XeSS/bin: no XeSS")
+    set(XESS_DLL)
+endif()
+
 add_custom_command(TARGET KSPRaytracingNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${REPO_PLUGINS}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${REPO_PLUGINS}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} "${REPO_PLUGINS}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} ${XESS_DLL} "${REPO_PLUGINS}"
 )
 
 # Shaders also as .cso files in PluginData/Shaders: the plugin prefers them over its embedded copy, and reloads them
@@ -176,7 +185,7 @@ add_custom_target(KSPRaytracingShaders ALL ${SHADER_COPY_COMMANDS} DEPENDS ${SHA
 if(KSP_DIR)
     add_custom_command(TARGET KSPRaytracingNative POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} ${XESS_DLL} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
     )
 endif()

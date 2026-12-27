@@ -653,9 +653,10 @@ namespace KSPRaytracing
         static bool Toggle(string label, bool value) => GUILayout.Toggle(value, " " + label);
 
         // An enum setting: its value between previous / next arrows
-        static T Cycle<T>(string label, T value) where T : struct
+        static T Cycle<T>(string label, T value) where T : struct => Cycle(label, value, (T[])Enum.GetValues(typeof(T)));
+
+        static T Cycle<T>(string label, T value, T[] values) where T : struct
         {
-            var values = (T[])Enum.GetValues(typeof(T));
             int index = Array.IndexOf(values, value);
             GUILayout.BeginHorizontal();
             GUILayout.Label($"{label}: {value}");
@@ -1034,7 +1035,9 @@ namespace KSPRaytracing
                 return;
             }
             if (upscaler.Loading) GUILayout.Label($"{upscaler.Name} is starting...");
-            Upscaling.ScalingMode = Cycle($"Scaling (x{upscaler.Ratio(Upscaling.ScalingMode):0.0#} per axis)", Upscaling.ScalingMode);
+            UpscalerScaling scaling = upscaler.Supported(Upscaling.ScalingMode);
+            UpscalerScaling chosen = Cycle($"Scaling (x{upscaler.Ratio(scaling):0.0#} per axis)", scaling, upscaler.Scalings);
+            if (chosen != scaling) Upscaling.ScalingMode = scaling = chosen; // one it doesn't have is kept for the others
             string rayReconstructionError = upscaler.Ready ? upscaler.RayReconstructionError : "";
             if (upscaler.HasRayReconstruction)
             {
@@ -1052,7 +1055,7 @@ namespace KSPRaytracing
             if (upscaler.Models != null && !(Upscaling.RayReconstructing && rayReconstructionError.Length == 0)) // Super Resolution's
             {
                 upscaler.ModelIndex = CycleIndex("Model", upscaler.Models, upscaler.ModelIndex);
-                GUILayout.Label(upscaler.ModelInfo(Upscaling.ScalingMode));
+                GUILayout.Label(upscaler.ModelInfo(scaling));
             }
             GUILayout.Label(Upscaling.Active
                 ? $"Cost: {NativePlugin.UpscaleGpuMs:F2} ms GPU (upscale)   {Upscaling.RenderSize.x}x{Upscaling.RenderSize.y} -> {Upscaling.DisplaySize.x}x{Upscaling.DisplaySize.y}"
@@ -1066,7 +1069,7 @@ namespace KSPRaytracing
             Upscaling.MipBias = Toggle($"Texture mip bias (sharper textures, as {upscaler.Vendor} recommends)", Upscaling.MipBias);
             if (Upscaling.MipBias)
             {
-                Upscaling.MipBiasOffset = Stepper($"Mip bias offset ({upscaler.Vendor}: -1)", Upscaling.MipBiasOffset, 0.25f, -2f, 1f, "{0:F2}");
+                upscaler.MipBiasOffset = Stepper($"Mip bias offset ({upscaler.Vendor}: {upscaler.RecommendedMipBiasOffset:0})", upscaler.MipBiasOffset, 0.25f, -2f, 1f, "{0:F2}");
                 GUILayout.Label($"Mip bias: {Upscaling.AppliedMipBias:F2} on {Upscaling.BiasedTextures} textures");
             }
 

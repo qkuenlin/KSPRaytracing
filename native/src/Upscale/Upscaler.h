@@ -1,4 +1,4 @@
-// The base of the upscalers (FSR, DLSS): what differs between them, behind the common part (Upscaling.cpp: Unity's
+// The base of the upscalers (FSR, DLSS, XeSS): what differs between them, behind the common part (Upscaling.cpp: Unity's
 // textures shared with D3D12, the command list, the timings, the frame's parameters). An upscaler only has its SDK to
 // load, a context for a render and display size to create and destroy, and an upscale to record.
 //
@@ -23,8 +23,9 @@ namespace Upscaling
         None = 0,
         Fsr = 1,
         Dlss = 2,
+        Xess = 3,
     };
-    constexpr int TypeCount = 3;
+    constexpr int TypeCount = 4;
 
     // The C# side's UpscalerScaling
     enum class Scaling : int
@@ -34,6 +35,9 @@ namespace Upscaling
         Balanced,
         Performance,
         UltraPerformance,
+        // XeSS's only, between NativeAA and Quality
+        UltraQualityPlus,
+        UltraQuality,
     };
 
     struct Size
@@ -98,6 +102,7 @@ namespace Upscaling
     {
         ID3D12Resource* textures[SlotCount] = {};
         const Guides* guides = nullptr;
+
         ID3D12Resource* operator[](Slot slot) const { return textures[static_cast<int>(slot)]; }
     };
 
@@ -118,6 +123,8 @@ namespace Upscaling
         // The active version, and the versions offered (empty: only that one)
         virtual std::string Version() const { return ""; }
         virtual std::string Offered() const { return ""; }
+        // The render size it wants for a display size, once loaded; false: the C# side's ratios. From any thread
+        virtual bool RenderSize(Scaling, uint32_t /*displayW*/, uint32_t /*displayH*/, uint32_t& /*renderW*/, uint32_t& /*renderH*/) { return false; }
         // Why it can't ray reconstruct (Resources::guides), empty when it can; once loaded
         virtual std::string RayReconstructionError() const { return "not a feature of this upscaler"; }
         // Why Load or EnsureContext failed, for the settings window
@@ -154,6 +161,7 @@ namespace Upscaling
 
     std::unique_ptr<Upscaler> CreateFsrUpscaler();
     std::unique_ptr<Upscaler> CreateDlssUpscaler();
+    std::unique_ptr<Upscaler> CreateXessUpscaler();
 
     // Upscaling.cpp, for the upscalers
     void Log(const std::string& text);
