@@ -149,6 +149,7 @@ well, they weren't tested.
 | Waterfall | 0.11.0 (Stock Waterfall Effects 0.8.0) |
 | Firefly | 1.0.6 |
 | [Emberwake](https://github.com/Tatara-Works/Emberwake) | 0.15.0 (tested without Firefly) |
+| [KSP Tethers](https://github.com/CritZitGaming/KSP-Tethers) | 1.1.0 |
 | Conformal Decals | 0.4.2 |
 | Distant Object Enhancement | 2.2.1.8 |
 | Singularity | 0.994 |
@@ -220,6 +221,9 @@ happens without them.
   - In both, it changes the tiles' albedo, and takes away their specular and smoothness (soot is matt) 2.5 times faster
     than their color. The mod's textures, placement and strength are used as they are.
   - The tiles' glow is left to KSP, and doesn't light the GI.
+- **KSP Tethers**: its ropes are objects of their own that appear in flight, with a mesh rebuilt every frame. New objects
+  are looked for on every scan of the scene, and meshes that keep changing shape are followed every frame, as the skinned
+  ones are (no change for this mod alone: other mods' are too).
 - **BurstPQS**: its terrain quads are created empty and filled later: they're looked at again once they have a mesh.
 - **ReStock, SystemHeat**: modules driving an emissive color (ReStock's radiators' heat glow, SystemHeat's color
   animator) light the GI like the stock cockpit lights.

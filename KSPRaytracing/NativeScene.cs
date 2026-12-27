@@ -382,6 +382,7 @@ namespace KSPRaytracing
             public SkinnedEntry skin;
             public Transform[] bones;
             public int skinnedId = -1;
+            public Deforming deforming; // a mesh changing shape all the time (NativeScene.Deforming.cs): skinnedId too, no entry
             public bool posed; // a pose was sent
             public float[] pose;
         }
@@ -538,7 +539,7 @@ namespace KSPRaytracing
             foreach (var entry in skinnedMeshes.Values)
                 NativePlugin.ReleaseMesh(entry.id);
             foreach (var source in sources.Values)
-                if (source.skinnedId >= 0) NativePlugin.ReleaseMesh(source.skinnedId);
+                ReleaseOwnMeshes(source);
             foreach (var entry in textures.Values)
                 NativePlugin.ReleaseMesh(entry.id);
             foreach (var entry in materialSets.Values)
@@ -552,6 +553,8 @@ namespace KSPRaytracing
             sources.Clear();
             Overlays.Clear();
             unsupportedMeshes.Clear();
+            deformingMeshes.Clear();
+            meshChanges.Clear();
             NativePlugin.SetInstances(instances, 0);
             lastUpdateFrame = -1;
             lastScanFrame = -1000;
@@ -615,6 +618,8 @@ namespace KSPRaytracing
                     }
                     skinnedIndex++;
                 }
+                else if (source.deforming != null && !SendDeformed(source))
+                    continue;
                 if (source.ownerId < 0)
                     source.ownerId = OwnerIdOf(renderer);
                 Color emissive;
@@ -637,7 +642,7 @@ namespace KSPRaytracing
                     m00 = m.m00, m01 = m.m01, m02 = m.m02, m03 = m.m03,
                     m10 = m.m10, m11 = m.m11, m12 = m.m12, m13 = m.m13,
                     m20 = m.m20, m21 = m.m21, m22 = m.m22, m23 = m.m23,
-                    meshId = source.skinned != null ? source.skinnedId : source.entry.id,
+                    meshId = source.skinned != null || source.deforming != null ? source.skinnedId : source.entry.id,
                     mask = source.mask,
                     materialSet = source.materialSet,
                     key = renderer.GetInstanceID(),
@@ -1196,7 +1201,7 @@ namespace KSPRaytracing
                 if (!scanKeep.Contains(renderer)) scanRemove.Add(renderer);
             foreach (var renderer in scanRemove)
             {
-                if (sources[renderer].skinnedId >= 0) NativePlugin.ReleaseMesh(sources[renderer].skinnedId);
+                ReleaseOwnMeshes(sources[renderer]);
                 sources.Remove(renderer);
             }
             FlagHelpedSources();
@@ -1287,6 +1292,7 @@ namespace KSPRaytracing
             MeshEntry entry;
             EmissiveSetup emissive;
             float overlayChecked = 0f;
+            bool deforming = false;
 
             HashSet<int> shadowless = SceneSources.ShadowlessSubmeshes(mesh);
             Material[] materials = renderer.sharedMaterials;
@@ -1329,10 +1335,11 @@ namespace KSPRaytracing
                 // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
                 // change of vertex or index count: their edge state is part of what the registration depends on
                 PQ quad = SceneSources.GetQuad(renderer);
-                entry = GetMeshEntry(mesh, NeedsVertexData(materialSet), ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
+                deforming = !SceneSources.IsTerrain(renderer) && IsDeforming(mesh);
+                entry = deforming ? null : GetMeshEntry(mesh, NeedsVertexData(materialSet), ref scanRegistered, quad != null ? (int)quad.edgeState : -1);
             }
-            if (entry == null) return;
-            entry.lastUsedTime = Time.unscaledTime;
+            if (entry == null && !deforming) return;
+            if (entry != null) entry.lastUsedTime = Time.unscaledTime;
 
             if (!known)
             {
@@ -1346,6 +1353,17 @@ namespace KSPRaytracing
                 };
                 sources[renderer] = source;
             }
+
+            if (deforming)
+            {
+                SetDeforming(source, mesh);
+                source.materialSet = materialSet;
+                source.emissive = materialSet >= 0 ? emissive : default;
+                source.parallaxTerrain = source.parallaxGround = false;
+                scanKeep.Add(renderer);
+                return;
+            }
+            if (source.deforming != null) ReleaseOwnMeshes(source); // another mesh since
 
             source.entry = entry;
             if (helper == SceneSources.Helper.Overlay)
@@ -2165,20 +2183,39 @@ namespace KSPRaytracing
                 return null;
             }
 
-            var positions = new float[vertices.Length * 3];
             var boneIndices = new int[vertices.Length * 4];
             var boneWeights = new float[vertices.Length * 4];
             for (int v = 0; v < vertices.Length; v++)
             {
-                positions[v * 3] = vertices[v].x;
-                positions[v * 3 + 1] = vertices[v].y;
-                positions[v * 3 + 2] = vertices[v].z;
-
                 BoneWeight w = weights[v];
                 boneIndices[v * 4] = w.boneIndex0; boneWeights[v * 4] = w.weight0;
                 boneIndices[v * 4 + 1] = w.boneIndex1; boneWeights[v * 4 + 1] = w.weight1;
                 boneIndices[v * 4 + 2] = w.boneIndex2; boneWeights[v * 4 + 2] = w.weight2;
                 boneIndices[v * 4 + 3] = w.boneIndex3; boneWeights[v * 4 + 3] = w.weight3;
+            }
+
+            entry = new SkinnedEntry
+            {
+                mesh = mesh,
+                id = nextMeshId++,
+                signature = SceneSources.MeshSignature.From(mesh),
+                bindposes = bindposes,
+            };
+            RegisterSkinnedData(entry.id, mesh, vertices, boneIndices, boneWeights);
+            skinnedMeshes[key] = entry;
+            registered++;
+            return entry;
+        }
+
+        // A mesh for the plugin to skin, from its CPU copy: 4 bones and weights per vertex
+        static void RegisterSkinnedData(int id, Mesh mesh, Vector3[] vertices, int[] boneIndices, float[] boneWeights)
+        {
+            var positions = new float[vertices.Length * 3];
+            for (int v = 0; v < vertices.Length; v++)
+            {
+                positions[v * 3] = vertices[v].x;
+                positions[v * 3 + 1] = vertices[v].y;
+                positions[v * 3 + 2] = vertices[v].z;
             }
 
             var indices = new List<int>();
@@ -2230,19 +2267,8 @@ namespace KSPRaytracing
                 }
             }
 
-            entry = new SkinnedEntry
-            {
-                mesh = mesh,
-                id = nextMeshId++,
-                signature = SceneSources.MeshSignature.From(mesh),
-                bindposes = bindposes,
-            };
-
-            NativePlugin.RegisterSkinnedMesh(entry.id, positions, boneIndices, boneWeights, vertices.Length, indices.ToArray(),
+            NativePlugin.RegisterSkinnedMesh(id, positions, boneIndices, boneWeights, vertices.Length, indices.ToArray(),
                                              submeshIndexCounts, normals, uv0, uv1, colors);
-            skinnedMeshes[key] = entry;
-            registered++;
-            return entry;
         }
 
         // The registered mesh, registering it (again, with a new id, when it was rebuilt in place) if needed.

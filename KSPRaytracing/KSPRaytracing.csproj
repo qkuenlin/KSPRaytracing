@@ -72,6 +72,7 @@
     <Compile Include="NativePlugin.cs" />
     <Compile Include="SkyCapture.cs" />
     <Compile Include="NativeScene.cs" />
+    <Compile Include="NativeScene.Deforming.cs" />
     <Compile Include="NativeScene.Parallax.cs" />
     <Compile Include="SceneRenderers.cs" />
   </ItemGroup>
