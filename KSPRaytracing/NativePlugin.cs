@@ -165,11 +165,20 @@ namespace KSPRaytracing
         delegate void SetGICheckerboardFn(int mask);
         delegate void SetScreenTraceFn(int kind, int enabled, int steps, float maxDistance, float thickness, int emission);
         delegate void SetScreenMaterialFn(int view, IntPtr albedoTexture, IntPtr specularTexture);
-        delegate void SetFsrTexturesFn(IntPtr color, IntPtr depth, IntPtr motion, IntPtr output);
-        delegate void SetFsrFrameFn(float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,
+        delegate void SetUpscaleTexturesFn(IntPtr[] textures, int count);
+        delegate void SetUpscaleFrameFn(int type, int scaling, int model, float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,
                                     float cameraFar, float fovY, float frameTimeMs, float sharpness, int reset, int debugView);
-        delegate float GetFsrGpuMsFn();
-        delegate int GetFsrInfoFn(System.Text.StringBuilder buffer, int size);
+        delegate float GetUpscaleGpuMsFn();
+        delegate int GetUpscaleInfoFn(System.Text.StringBuilder buffer, int size);
+        delegate int GetUpscaleErrorFn(int type, System.Text.StringBuilder buffer, int size);
+        delegate void PrepareUpscalerFn(int type);
+        delegate int GetUpscalerStateFn(int type);
+        delegate int GetUpscaleRenderSizeFn(int type, int scaling, int displayWidth, int displayHeight, out int renderWidth, out int renderHeight);
+        delegate void SetRayReconstructionFn(int enabled, int model, int mainView, int ivaView);
+        delegate void SetUpscaleInputsViewFn(int view);
+        delegate void SetHighlightGlowFn(float falloff);
+        delegate int GetRayReconstructionErrorFn(int type, System.Text.StringBuilder buffer, int size);
+        delegate int GetRayReconstructedFn();
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void SetRelaxAntilagFn(int gi, int reflections);
@@ -245,10 +254,19 @@ namespace KSPRaytracing
         static SetSplitIndirectFn setSplitIndirect;
         static SetGICheckerboardFn setGICheckerboard;
         static SetScreenTraceFn setScreenTrace;
-        static SetFsrTexturesFn setFsrTextures;
-        static SetFsrFrameFn setFsrFrame;
-        static GetFsrGpuMsFn getFsrGpuMs;
-        static GetFsrInfoFn getFsrInfo;
+        static SetUpscaleTexturesFn setUpscaleTextures;
+        static SetUpscaleFrameFn setUpscaleFrame;
+        static GetUpscaleGpuMsFn getUpscaleGpuMs;
+        static GetUpscaleInfoFn getUpscaleInfo;
+        static GetUpscaleErrorFn getUpscaleError;
+        static PrepareUpscalerFn prepareUpscaler;
+        static GetUpscalerStateFn getUpscalerState;
+        static GetUpscaleRenderSizeFn getUpscaleRenderSize;
+        static SetRayReconstructionFn setRayReconstruction;
+        static SetUpscaleInputsViewFn setUpscaleInputsView;
+        static SetHighlightGlowFn setHighlightGlow;
+        static GetRayReconstructionErrorFn getRayReconstructionError;
+        static GetRayReconstructedFn getRayReconstructed;
         static SetScreenMaterialFn setScreenMaterial;
         static SetGIScaleFn setGIScale;
         static SetGILightsFn setGILights;
@@ -263,7 +281,8 @@ namespace KSPRaytracing
         public const int RenderEventShutdown = 3;
         public const int RenderEventReloadShaders = 4;
         public const int RenderEventGlass = 5; // with data: view index (after its shadow event)
-        public const int RenderEventFsr = 6;   // the FSR upscale (FsrUpscaler), after the main camera
+        public const int RenderEventUpscale = 6; // the upscale (Upscaling), after the main camera
+        public const int RenderEventPrepareUpscaler = 7;
 
         // Reads the native shaders again (PluginData/Shaders/*.cso, embedded copies otherwise) on the render thread
         public static void ReloadShaders()
@@ -354,10 +373,19 @@ namespace KSPRaytracing
             setSplitIndirect = GetExport<SetSplitIndirectFn>(module, "KSPRT_SetSplitIndirect");
             setGICheckerboard = GetExport<SetGICheckerboardFn>(module, "KSPRT_SetGICheckerboard");
             setScreenTrace = GetExport<SetScreenTraceFn>(module, "KSPRT_SetScreenTrace");
-            setFsrTextures = GetExport<SetFsrTexturesFn>(module, "KSPRT_SetFsrTextures");
-            setFsrFrame = GetExport<SetFsrFrameFn>(module, "KSPRT_SetFsrFrame");
-            getFsrGpuMs = GetExport<GetFsrGpuMsFn>(module, "KSPRT_GetFsrGpuMs");
-            getFsrInfo = GetExport<GetFsrInfoFn>(module, "KSPRT_GetFsrInfo");
+            setUpscaleTextures = GetExport<SetUpscaleTexturesFn>(module, "KSPRT_SetUpscaleTextures");
+            setUpscaleFrame = GetExport<SetUpscaleFrameFn>(module, "KSPRT_SetUpscaleFrame");
+            getUpscaleGpuMs = GetExport<GetUpscaleGpuMsFn>(module, "KSPRT_GetUpscaleGpuMs");
+            getUpscaleInfo = GetExport<GetUpscaleInfoFn>(module, "KSPRT_GetUpscaleInfo");
+            getUpscaleError = GetExport<GetUpscaleErrorFn>(module, "KSPRT_GetUpscaleError");
+            prepareUpscaler = GetExport<PrepareUpscalerFn>(module, "KSPRT_PrepareUpscaler");
+            getUpscalerState = GetExport<GetUpscalerStateFn>(module, "KSPRT_GetUpscalerState");
+            getUpscaleRenderSize = GetExport<GetUpscaleRenderSizeFn>(module, "KSPRT_GetUpscaleRenderSize");
+            setRayReconstruction = GetExport<SetRayReconstructionFn>(module, "KSPRT_SetRayReconstruction");
+            setUpscaleInputsView = GetExport<SetUpscaleInputsViewFn>(module, "KSPRT_SetUpscaleInputsView");
+            setHighlightGlow = GetExport<SetHighlightGlowFn>(module, "KSPRT_SetHighlightGlow");
+            getRayReconstructionError = GetExport<GetRayReconstructionErrorFn>(module, "KSPRT_GetRayReconstructionError");
+            getRayReconstructed = GetExport<GetRayReconstructedFn>(module, "KSPRT_GetRayReconstructed");
             setScreenMaterial = GetExport<SetScreenMaterialFn>(module, "KSPRT_SetScreenMaterial");
             setGIScale = GetExport<SetGIScaleFn>(module, "KSPRT_SetGIScale");
             setGILights = GetExport<SetGILightsFn>(module, "KSPRT_SetGILights");
@@ -585,31 +613,101 @@ namespace KSPRaytracing
                                rays.ScreenTraceThickness, rays.ScreenTraceEmission ? 1 : 0);
         }
 
-        // FSR (FsrUpscaler): Unity's color, depth, motion vectors (render resolution) and output (display resolution);
-        // all zero releases them
-        public static void SetFsrTextures(IntPtr color, IntPtr depth, IntPtr motion, IntPtr output)
+        // Upscaling: Unity's color, depth, motion vectors (render resolution) and output (display resolution), in
+        // Upscaler.h's order (Slot)
+        public static void SetUpscaleTextures(IntPtr[] textures)
         {
-            if (Initialized && setFsrTextures != null) setFsrTextures(color, depth, motion, output);
+            if (Initialized && setUpscaleTextures != null) setUpscaleTextures(textures, textures.Length);
         }
 
-        public static bool FsrAvailable => Initialized && setFsrTextures != null && setFsrFrame != null;
+        public static void ReleaseUpscaleTextures()
+        {
+            if (Initialized && setUpscaleTextures != null) setUpscaleTextures(new IntPtr[0], 0);
+        }
 
-        public static void SetFsrFrame(float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,
+        public static bool UpscaleAvailable => Initialized && setUpscaleTextures != null && setUpscaleFrame != null &&
+                                               prepareUpscaler != null && getUpscalerState != null;
+
+        // Loads an upscaler in the background, until UpscalerStateOf is Ready or Failed (asked for each frame until then)
+        public enum UpscalerState { None, Loading, Ready, Failed }
+        public static UpscalerState UpscalerStateOf(UpscalerType type) =>
+            UpscaleAvailable ? (UpscalerState)getUpscalerState((int)type) : UpscalerState.None;
+        public static void PrepareUpscaler(UpscalerType type)
+        {
+            if (!UpscaleAvailable) return;
+            prepareUpscaler((int)type);
+            GL.IssuePluginEvent(RenderEventFunc, RenderEventPrepareUpscaler);
+        }
+
+        // The render size an upscaler, once ready, wants for a scaling and a display size; false: it has none of its own
+        public static bool UpscaleRenderSize(UpscalerType type, UpscalerScaling scaling, int displayWidth, int displayHeight, out Vector2Int size)
+        {
+            size = Vector2Int.zero;
+            if (!Initialized || getUpscaleRenderSize == null ||
+                getUpscaleRenderSize((int)type, (int)scaling, displayWidth, displayHeight, out int width, out int height) == 0) return false;
+            size = new Vector2Int(width, height);
+            return true;
+        }
+
+        public static void SetUpscaleFrame(UpscalerType type, UpscalerScaling scaling, int model, float jitterX, float jitterY, float motionScaleX, float motionScaleY, float cameraNear,
                                        float cameraFar, float fovY, float frameTimeMs, float sharpness, bool reset, bool debugView)
         {
-            if (Initialized && setFsrFrame != null)
-                setFsrFrame(jitterX, jitterY, motionScaleX, motionScaleY, cameraNear, cameraFar, fovY, frameTimeMs, sharpness, reset ? 1 : 0, debugView ? 1 : 0);
+            if (Initialized && setUpscaleFrame != null)
+                setUpscaleFrame((int)type, (int)scaling, model, jitterX, jitterY, motionScaleX, motionScaleY, cameraNear, cameraFar, fovY, frameTimeMs, sharpness, reset ? 1 : 0, debugView ? 1 : 0);
         }
 
         // The last upscale's GPU time (ms)
-        public static float FsrGpuMs => Initialized && getFsrGpuMs != null ? getFsrGpuMs() : 0f;
+        public static float UpscaleGpuMs => Initialized && getUpscaleGpuMs != null ? getUpscaleGpuMs() : 0f;
+
+        // Why an upscaler can't run here, empty when it can or wasn't tried yet
+        public static string UpscaleError(UpscalerType type)
+        {
+            if (!Initialized || getUpscaleError == null) return "";
+            if (getUpscaleError((int)type, null, 0) == 0) return "";
+            var buffer = new System.Text.StringBuilder(1024);
+            getUpscaleError((int)type, buffer, buffer.Capacity);
+            return buffer.ToString();
+        }
+
+        // Ray reconstruction (DLSS RR) in the upscaler's place, from the ray traced views of the main and IVA cameras (-1:
+        // none; without the main one the frame is upscaled): their denoisers off and one ray per pixel meanwhile. model:
+        // the upscaler's number for it, 0 its choice
+        public static void SetRayReconstruction(bool enabled, int model, int mainView, int ivaView)
+        {
+            if (Initialized && setRayReconstruction != null) setRayReconstruction(enabled ? 1 : 0, model, mainView, ivaView);
+        }
+
+        // KSP's glow on the highlighted parts, over Ray Reconstruction's output (PartGlow): its falloff, 0: none this frame
+        public static void SetHighlightGlow(float falloff)
+        {
+            if (Initialized && setHighlightGlow != null) setHighlightGlow(falloff);
+        }
+
+        // The upscale's inputs on the screen in place of its output (Upscaling.InputView)
+        public static void SetUpscaleInputsView(int view)
+        {
+            if (Initialized && setUpscaleInputsView != null) setUpscaleInputsView(view);
+        }
+
+        // Why an upscaler, once loaded, can't ray reconstruct, empty when it can
+        public static string RayReconstructionError(UpscalerType type)
+        {
+            if (!Initialized || setRayReconstruction == null || getRayReconstructionError == null) return "plugin without it";
+            if (getRayReconstructionError((int)type, null, 0) == 0) return "";
+            var buffer = new System.Text.StringBuilder(1024);
+            getRayReconstructionError((int)type, buffer, buffer.Capacity);
+            return buffer.ToString();
+        }
+
+        // Whether the last upscale was one
+        public static bool RayReconstructed => Initialized && getRayReconstructed != null && getRayReconstructed() != 0;
 
         // The active upscaler ("FSR 4.1.2"...), the versions offered, the upscales dispatched and the last result
-        public static string[] FsrInfo()
+        public static string[] UpscaleInfo()
         {
-            if (!Initialized || getFsrInfo == null) return new[] { "plugin without FSR", "", "0", "-1" };
+            if (!Initialized || getUpscaleInfo == null) return new[] { "plugin without upscaling", "", "0", "-1" };
             var buffer = new System.Text.StringBuilder(1024);
-            getFsrInfo(buffer, buffer.Capacity);
+            getUpscaleInfo(buffer, buffer.Capacity);
             string[] parts = buffer.ToString().Split('|');
             return parts.Length == 4 ? parts : new[] { buffer.ToString(), "", "0", "-1" };
         }

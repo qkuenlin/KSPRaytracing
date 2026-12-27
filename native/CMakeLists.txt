@@ -56,6 +56,9 @@ set(SHADERS
     "ShadowRays:ShadowRays:-" "WorldDebugRays:WorldDebugRays:-" "Skinning:Skinning:-"
     "Guides:Guides:-" "SigmaResolve:SigmaResolve:-" "GIDownsample:GIDownsample:-" "GIUpsample:GIUpsample:-"
     "NrdValidation:NrdValidation:-"
+    "RayReconstructionInputs:RayReconstructionInputs:-" "RayReconstructionOutput:RayReconstructionOutput:-"
+    "UpscaleToLinear:UpscaleToLinear:-" "UpscaleUncovered:UpscaleUncovered:-"
+    "UpscaleInputsView:UpscaleInputsView:-" "HighlightGlow:HighlightGlow:-"
     # The RTGI (DIFFUSE) and the RT reflections (SPECULAR), with their GI debug views (DEBUG)
     "IndirectRaysDiffuse:IndirectRays:DIFFUSE" "IndirectRaysDiffuseDebug:IndirectRays:DIFFUSE,DEBUG=1"
     "IndirectRaysSpecular:IndirectRays:SPECULAR" "IndirectRaysSpecularDebug:IndirectRays:SPECULAR,DEBUG=1"
@@ -98,8 +101,20 @@ add_library(KSPRaytracingNative SHARED
     src/BlueNoise.h
     src/Denoiser/Denoiser.cpp
     src/Denoiser/Denoiser.h
-    src/Fsr/Fsr.cpp
-    src/Fsr/Fsr.h
+    src/Upscale/Upscaling.cpp
+    src/Upscale/Upscaling.h
+    src/Upscale/Upscaler.cpp
+    src/Upscale/Upscaler.h
+    src/Upscale/RayReconstruction.cpp
+    src/Upscale/RayReconstruction.h
+    src/Upscale/InputsView.cpp
+    src/Upscale/InputsView.h
+    src/Upscale/UncoveredMotion.cpp
+    src/Upscale/UncoveredMotion.h
+    src/Upscale/ComputePass.h
+    src/Upscale/FsrUpscaler.cpp
+    src/Upscale/DlssUpscaler.cpp
+    src/Upscale/XessUpscaler.cpp
     ${SHADER_HEADERS}
 )
 
@@ -118,21 +133,40 @@ target_link_options(KSPRaytracingNative PRIVATE "/MAP:$<TARGET_FILE_DIR:KSPRaytr
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(REPO_PLUGINS "${REPO_ROOT}/GameData/KSPRaytracing/PluginData")
 
-if(EXISTS "${REPO_ROOT}/KSPDir.props")
+option(KSP_DEPLOY "Copy the build into the KSP install of KSPDir.props" ON)
+if(KSP_DEPLOY AND EXISTS "${REPO_ROOT}/KSPDir.props")
     file(READ "${REPO_ROOT}/KSPDir.props" KSP_PROPS)
     string(REGEX MATCH "<KSPDir>([^<]*)</KSPDir>" _ "${KSP_PROPS}")
     set(KSP_DIR "${CMAKE_MATCH_1}")
 endif()
 
-# AMD's signed FidelityFX DLLs (FSR), loaded at run time from PluginData next to the plugin (Fsr.cpp)
+# AMD's signed FidelityFX DLLs (FSR), loaded at run time from PluginData next to the plugin (FsrUpscaler.cpp)
 set(FFX_DLLS
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll"
     "${CMAKE_CURRENT_SOURCE_DIR}/external/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll")
 
+# NVIDIA's signed Streamline and DLSS DLLs (not in the repository, see the README), loaded the same way
+# (DlssUpscaler.cpp). Optional: without them the build has no DLSS, without the last two no Ray Reconstruction
+set(SL_DLLS)
+foreach(DLL sl.interposer sl.common sl.dlss nvngx_dlss sl.dlss_d nvngx_dlssd)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/Streamline/bin/${DLL}.dll")
+        list(APPEND SL_DLLS "${CMAKE_CURRENT_SOURCE_DIR}/external/Streamline/bin/${DLL}.dll")
+    else()
+        message(STATUS "${DLL}.dll not in external/Streamline/bin: no DLSS or Ray Reconstruction")
+    endif()
+endforeach()
+
+# Intel's signed XeSS DLL (not in the repository either), loaded the same way (XessUpscaler.cpp). Optional too
+set(XESS_DLL "${CMAKE_CURRENT_SOURCE_DIR}/external/XeSS/bin/libxess.dll")
+if(NOT EXISTS "${XESS_DLL}")
+    message(STATUS "libxess.dll not in external/XeSS/bin: no XeSS")
+    set(XESS_DLL)
+endif()
+
 add_custom_command(TARGET KSPRaytracingNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${REPO_PLUGINS}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${REPO_PLUGINS}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} "${REPO_PLUGINS}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} ${XESS_DLL} "${REPO_PLUGINS}"
 )
 
 # Shaders also as .cso files in PluginData/Shaders: the plugin prefers them over its embedded copy, and reloads them
@@ -153,7 +187,7 @@ add_custom_target(KSPRaytracingShaders ALL ${SHADER_COPY_COMMANDS} DEPENDS ${SHA
 if(KSP_DIR)
     add_custom_command(TARGET KSPRaytracingNative POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFX_DLLS} ${SL_DLLS} ${XESS_DLL} "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:KSPRaytracingNative>" "${KSP_DIR}/GameData/KSPRaytracing/PluginData"
     )
 endif()

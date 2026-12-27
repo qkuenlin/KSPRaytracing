@@ -253,6 +253,7 @@ namespace KSPRaytracing
         // of the scene's parts when the editor changes (on layer 1 meanwhile, so not in the snapshot either); the part
         // list icons (UI layers) aren't parts of the scene.
         static readonly List<Part> detachedParts = new List<Part>();
+        internal static List<Part> DetachedParts => detachedParts;
         static bool detachedDirty = true;
 
         static void FindDetachedParts(ShipConstruct ship, Part held)

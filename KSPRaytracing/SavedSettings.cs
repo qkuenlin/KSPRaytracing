@@ -136,11 +136,15 @@ namespace KSPRaytracing
             Add("skinnedRefreshFrames", () => RaytracingScene.SkinnedRefreshFrames, v => RaytracingScene.SkinnedRefreshFrames = v);
 
             // Upscaling
-            Add("upscaler", () => FsrUpscaler.Mode, v => FsrUpscaler.Mode = v);
-            Add("upscalerScaling", () => FsrUpscaler.ScalingMode, v => FsrUpscaler.ScalingMode = v);
-            Add("upscalerSharpness", () => FsrUpscaler.Sharpness, v => FsrUpscaler.Sharpness = v);
-            Add("upscalerMipBias", () => FsrUpscaler.MipBias, v => FsrUpscaler.MipBias = v);
-            Add("upscalerMipBiasOffset", () => FsrUpscaler.MipBiasOffset, v => FsrUpscaler.MipBiasOffset = v);
+            Add("upscaler", () => Upscaling.Mode, v => Upscaling.Mode = v);
+            Add("upscalerScaling", () => Upscaling.ScalingMode, v => Upscaling.ScalingMode = v);
+            Add("dlssModel", () => DlssUpscaler.SelectedModel, v => DlssUpscaler.SelectedModel = v);
+            Add("dlssRayReconstruction", () => Upscaling.RayReconstruction, v => Upscaling.RayReconstruction = v);
+            Add("dlssRayReconstructionModel", () => DlssUpscaler.SelectedRayReconstructionModel, v => DlssUpscaler.SelectedRayReconstructionModel = v);
+            Add("upscalerSharpness", () => Upscaling.Sharpness, v => Upscaling.Sharpness = v);
+            Add("upscalerMipBias", () => Upscaling.MipBias, v => Upscaling.MipBias = v);
+            Add("upscalerMipBiasOffset", () => Upscaling.MipBiasOffset, v => Upscaling.MipBiasOffset = v);
+            Add("xessMipBiasOffset", () => XessUpscaler.SelectedMipBiasOffset, v => XessUpscaler.SelectedMipBiasOffset = v);
         }
 
         // At start, once KSPRaytracing.cfg's values are in (and the native plugin up, for the settings it's sent):

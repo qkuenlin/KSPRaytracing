@@ -3,7 +3,7 @@
 # KSPRaytracing
 
 Hardware ray tracing for Kerbal Space Program 1.12: ray traced sun shadows, global illumination, reflections, glass and
-water reflections, and AMD FSR upscaling.
+water reflections, and AMD FSR, NVIDIA DLSS or Intel XeSS upscaling.
 
 KSP keeps running on D3D11, its default API, which every mod supports. The ray tracing runs on a separate D3D12 device
 on the same GPU, created by a native plugin that shares textures and a fence with Unity's D3D11 device (see
@@ -35,6 +35,9 @@ Download the release zip and merge its `GameData` folder into your KSP install's
   but forward rendering is much slower, and the GI, reflections and shading need Deferred's G-buffer. A message is
   shown at startup when Deferred is missing (`warnWithoutDeferred` in the config).
 - For FSR: AMD's signed FidelityFX upscaler DLL: in the release zip, not in this repository (see [FSR DLL](#fsr-dll)).
+- For DLSS: an NVIDIA RTX GPU, and NVIDIA's signed Streamline and DLSS DLLs (see [DLSS DLLs](#dlss-dlls)).
+- For XeSS: any GPU with shader model 6.4 (every one with hardware ray tracing), Intel's signed XeSS DLL (see
+  [XeSS DLL](#xess-dll)), and the Microsoft Visual C++ Redistributable (x64) 14.40 or newer.
 
 ## Features
 
@@ -97,18 +100,29 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
 - Kept in sync incrementally: KSP's events, plus scans spread over frames with a time budget.
 - Can skip the outside behind the cockpit while in IVA.
 
-### FSR upscaling
+### Upscaling (FSR, DLSS, XeSS)
 - AMD FSR (FidelityFX SDK, FSR 4 where the GPU supports it, else FSR 3) for the whole 3D view: galaxy, scaled space,
   local scene, IVA and other mods' effects, all rendered at the lower resolution; the UI stays at the display
   resolution.
 - Native AA (no scaling), Quality, Balanced, Performance and Ultra Performance modes, sharpening, and texture mip bias.
 - Works in flight, IVA, map view, the tracking station and the editors.
+- NVIDIA DLSS Super Resolution (through Streamline) on RTX GPUs, over the same 3D view: DLAA (NativeAA), Quality,
+  Balanced, Performance, Ultra Performance. Its model can be chosen (J, K, L, M, or NVIDIA's choice for the scaling).
+- Intel XeSS Super Resolution on any GPU, over the same 3D view: Native AA, Ultra Quality Plus, Ultra Quality, Quality,
+  Balanced, Performance, Ultra Performance. The same mode renders at a lower resolution than FSR's or DLSS's (Quality:
+  1.7x per axis, not 1.5x).
+- NVIDIA DLSS Ray Reconstruction (Upscaling tab, with DLSS selected; off by default): one network denoises the ray
+  tracing and upscales. While it's on, the shadows', GI's and reflections' own denoisers are off, and each of the three
+  traces one ray per pixel at the render resolution, whatever their settings. It needs Deferred; the map view and the
+  tracking station are only upscaled. It has its own models (D, E, F, or NVIDIA's choice). KSP's outline and
+  glow on the selected parts are drawn after it (not in IVA).
 
 ### Debug and diagnostics
 - Per-pass GPU timings and memory (Timings and Memory tabs).
 - Debug views: the ray tracing world (lit, albedo, normals, emissive, distance, sun shadow, object categories, instance
   ids, with a pick tool), the GI alone, the reflections alone, glass and water alone, the raw shadow mask, NRD's
-  validation overlay, FSR's debug view.
+  validation overlay, FSR's debug view, the upscaler's inputs (color, depth, motion vectors, and Ray Reconstruction's
+  albedos, normals, roughness and hit distance), one by one or all in a grid.
 - An on/off switch and an A/B bypass to compare with the game's own rendering.
 
 ## Mods
@@ -136,7 +150,7 @@ happens without them.
     reflections pass (where the GI and the RT reflections replace the ambient and the probe's specular) and lighting
     pass (GGX, EON), and gives Deferred's back when they're off.
   - Deferred's SSR is turned off on the flight camera while the RT reflections replace it, and back on afterwards.
-  - Deferred's SMAA is turned off while FSR is on.
+  - Deferred's SMAA is turned off while upscaling.
   - Its terrain shaders' stencil value marks the ground (smoothness remapping for the ground).
 - **Scatterer**
   - The ray traced shadows go into the sun's screen-space shadow mask before Scatterer reads it: its copy of the mask
@@ -145,23 +159,23 @@ happens without them.
   - RT water reflections read Scatterer's ocean G-buffer (depth, waves' normals). While they're on, Scatterer's own
     ocean sky reflections and its ocean SSR are turned off (in memory only, its settings aren't saved), and given back
     after.
-  - With FSR, the ocean surface gives FSR its depth and motion (Unity's would be the sea floor's under it).
-  - Scatterer's TAA and SMAA are turned off while FSR is on.
+  - With upscaling, the ocean surface gives the upscaler its depth and motion (Unity's would be the sea floor's under it).
+  - Scatterer's TAA and SMAA are turned off while upscaling.
   - Its sky is in KSP's reflection probes: the GI's sky is captured from there when Scatterer is installed.
 - **EVE Redux**
   - Cloud shadows and eclipses multiply into the screen-space shadow mask after the ray traced shadows.
   - Its wet surfaces' command buffer runs before the ray tracing, so the puddles' smoothness and normals are
     reflected.
-  - Volumetric clouds with FSR: they're rendered at the render resolution and jittered with the rest of the frame
-    (EVE's own reprojection follows FSR's jitter), and remade when the render size changes.
+  - Volumetric clouds with upscaling: they're rendered at the render resolution and jittered with the rest of the frame
+    (EVE's own reprojection follows the jitter), and remade when the render size changes.
   - Its screen-space cloud quad is never put in the ray tracing world.
 - **Parallax Continued**
   - Its terrain shading (textures by slope and altitude) and its KSC ground are reproduced in the ray tracing world's
     materials.
   - Its scatters (drawn with GPU instancing, with no renderers) are read from Parallax's GPU buffers and added as
     instances: trees and rocks up to a distance, ground clutter near the camera, tinted by the terrain's color.
-- **TUFX (Unity's post-processing stack)**: its anti-aliasing (FXAA, SMAA, TAA) is turned off while FSR is on, and
-  given back after. FSR's jitter is applied after TUFX resets the camera's projection.
+- **TUFX (Unity's post-processing stack)**: its anti-aliasing (FXAA, SMAA, TAA) is turned off while upscaling, and
+  given back after. The jitter is applied after TUFX resets the camera's projection.
 - **TexturesUnlimited**: its editor reflection probe (8 bit, rendered once) is passed over for Deferred's HDR VAB/SPH
   probe as the GI's sky in the editors.
 - **ReStock, SystemHeat**: modules driving an emissive color (ReStock's radiators' heat glow, SystemHeat's color
@@ -175,6 +189,21 @@ zip has it). To build from source, get it from AMD's
 put it in `native/external/FidelityFX/signedbin/`, next to `amd_fidelityfx_loader_dx12.dll`. The native build copies
 both into `GameData/KSPRaytracing/PluginData`. Without it, everything else works and the Upscaling tab offers no FSR.
 
+## DLSS DLLs
+
+DLLs of NVIDIA's, **not in this repository**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll`,
+and for Ray Reconstruction `sl.dlss_d.dll` and `nvngx_dlssd.dll`. To build with DLSS, get them from the [Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases)
+2.14.16 (`bin/x64/`, not `bin/x64/development/`) and put them in `native/external/Streamline/bin/`. The native build
+copies them into `GameData/KSPRaytracing/PluginData`. Without them, everything else works and selecting DLSS says what
+is missing.
+
+## XeSS DLL
+
+`libxess.dll` (about 78 MB) is Intel's, **not in this repository**. To build with XeSS, get it from the
+[XeSS SDK](https://github.com/intel/xess/releases) 3.0.2 (`bin/`) and put it in `native/external/XeSS/bin/`. The native
+build copies it into `GameData/KSPRaytracing/PluginData`. Without it, everything else works and selecting XeSS says what
+is missing.
+
 ## How it works
 
 ### Overview
@@ -183,14 +212,14 @@ both into `GameData/KSPRaytracing/PluginData`. Without it, everything else works
 flowchart LR
     subgraph KSP["KSP process"]
         subgraph Unity["Unity 2019.4, D3D11"]
-            Managed["KSPRaytracing.dll (C#)<br/>RaytracingCamera, NativeScene,<br/>ShadowMaskInjector, FsrUpscaler"]
+            Managed["KSPRaytracing.dll (C#)<br/>RaytracingCamera, NativeScene,<br/>ShadowMaskInjector, Upscaling"]
             Deferred["Deferred / KSP<br/>G-buffer, lighting"]
             D3D11["D3D11 device<br/>Unity's RenderTextures"]
         end
         subgraph Native["KSPRaytracingNative.dll (PluginData)"]
             Plugin["Plugin.cpp<br/>scene, BLAS/TLAS, passes"]
             NRD["NRD<br/>SIGMA, ReBLUR, ReLAX"]
-            FSR["Fsr.cpp<br/>FidelityFX SDK"]
+            FSR["Upscaling.cpp<br/>FsrUpscaler.cpp (FidelityFX SDK),<br/>DlssUpscaler.cpp (Streamline),<br/>XessUpscaler.cpp (XeSS SDK),<br/>RayReconstruction.cpp (its guides)"]
             Bridge["Bridge<br/>D3D12 device on the same adapter,<br/>shared textures, shared fence"]
         end
         D3D12["D3D12 device<br/>NVRHI, inline RayQuery (SM 6.5)"]
@@ -230,7 +259,7 @@ sequenceDiagram
     participant D as Deferred / KSP passes
     participant UI as UI camera
 
-    Note over U: G-buffer and depth (at the render size with FSR)
+    Note over U: G-buffer and depth (at the render size with upscaling)
     U->>U: RayInputs: ray origins, NRD guides, IVA and ground masks
     U->>P: plugin event (the camera's view)
     P->>P: copy the inputs in (shared textures), fence
@@ -245,7 +274,7 @@ sequenceDiagram
     U->>P: glass event: mirror rays for visors, windows and the ocean
     P->>U: glass reflections, composited over the image
     Note over U: image effects (TUFX, Scatterer, EVE)
-    UI->>P: FSR event: the 3D view, its depth and motion vectors
+    UI->>P: upscale event: the 3D view, its depth and motion vectors
     P->>UI: upscaled image, drawn before the UI
 ```
 
@@ -254,9 +283,15 @@ sequenceDiagram
   (after the G-buffer), or after the depth texture in forward rendering.
 - **Shadows into KSP's pipeline**: the result goes into the sun's screen-space shadow mask (`LightEvent.AfterScreenspaceMask`),
   so KSP's and other mods' shaders see it as the sun's shadows. KSP's cascade shadow map itself is left as it is.
-- **FSR**: while on, every 3D camera renders into the screen's lower left corner at the render resolution
+- **Upscaling**: while on, every 3D camera renders into the screen's lower left corner at the render resolution
   (`Camera.rect`) with a jittered projection, so other mods' effects run at that size with no changes on their side.
-  The UI camera copies that corner, FSR upscales it on the D3D12 device, and the output is drawn before the UI.
+  The UI camera copies that corner, the upscaler (FSR, DLSS or XeSS) upscales it on the D3D12 device, and the output is
+  drawn before the UI.
+  For DLSS and XeSS, the pixels something nearer has just moved off get a motion off the screen (`UncoveredMotion.cpp`):
+  they would otherwise keep copies of a craft over a dark sky.
+- **Ray Reconstruction**: the same place and image, noisy, turned back to linear, with guides made from the ray traced
+  views' textures (`RayReconstructionInputs.hlsl`): albedo, specular albedo, normals and roughness, view depth and the
+  reflection rays' hit distance, the IVA camera's over the flight camera's.
 
 More detail on the interop: [docs/D3D12Interop.md](docs/D3D12Interop.md).
 
@@ -274,7 +309,8 @@ Parallax scatter distances and budgets, glass materials, the window's keys). Not
 1. Copy `KSPDir.props.example` to `KSPDir.props` and set your KSP install path.
 2. **Native plugin**: Visual Studio Build Tools with the *Desktop development with C++* workload (MSVC, CMake, the
    Windows SDK with `dxc`). Run `git submodule update --init` (NVRHI, NRD, NRI), put the FSR DLL in place (see
-   [FSR DLL](#fsr-dll)), configure `native/` with CMake and build `KSPRaytracingNative` in Release. The DLL, its PDB and
+   [FSR DLL](#fsr-dll)), configure `native/` with CMake and build `KSPRaytracingNative` in Release. `-DKSP_DEPLOY=OFF` leaves
+   your KSP install alone. The DLL, its PDB and
    the FidelityFX DLLs are copied into `GameData/KSPRaytracing/PluginData` of the repo and of your install.
 3. **C# plugin**: build `KSPRaytracing.sln` (Rider: the `KSP (DX11)` run configuration builds, then starts KSP). The build copies
    `KSPRaytracing.dll` and the default config into `GameData/KSPRaytracing` of your install.
@@ -288,8 +324,9 @@ is the one to use.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs license), the FidelityFX
-SDK and its signed DLLs (AMD, MIT), Unity's built-in deferred shaders (MIT); see [Licenses](Licenses).
+MIT, see [LICENSE](LICENSE). Third party: NVRHI and NRI (NVIDIA, MIT), NRD (NVIDIA RTX SDKs license),
+Streamline (NVIDIA, MIT), DLSS (NVIDIA RTX SDKs license), XeSS (Intel Simplified Software License), the FidelityFX SDK and its signed DLLs (AMD, MIT), Unity's
+built-in deferred shaders (MIT); see [Licenses](Licenses).
 
-KSPRaytracing uses NVIDIA® Real-time Denoisers (NRD), © NVIDIA Corporation. It is not sponsored or endorsed by NVIDIA,
+KSPRaytracing uses NVIDIA® Real-time Denoisers (NRD) and NVIDIA® DLSS, © NVIDIA Corporation. It is not sponsored or endorsed by NVIDIA,
 AMD or Unity Technologies.
