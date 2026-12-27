@@ -138,6 +138,7 @@ Tested in one install, all loaded together:
 - [TUFX](https://github.com/KSPModStewards/TUFX)
 - [BurstPQS](https://github.com/Phantomical/BurstPQS)
 - [Procedural Tiled Heatshields](https://github.com/timduebi/Procedural-Tiled-Heatshields)
+- [Reforged Materials Redux](https://github.com/J4COB1534/Reforged-Materials)
 - Kopernicus, ReStock / ReStock+, TexturesUnlimited, Waterfall, Firefly, Conformal Decals, Distant Object Enhancement,
   Singularity, Shabby, Kerbal Konstructs, OPM, and a large set of part mods (Near Future, Far Future, Kerbal Atomics,
   Cryo Engines, SystemHeat, Kerbalism, Tantares, Wild Blue Industries...)
