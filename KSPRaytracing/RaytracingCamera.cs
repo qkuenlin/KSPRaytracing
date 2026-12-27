@@ -277,6 +277,7 @@ namespace KSPRaytracing
         const int PickPrimitiveFlag = 512; // WorldDebugRays.hlsl: the center pixel's z is the triangle hit
         const int GlassSeeThroughFlag = 1024; // WorldDebugRays.hlsl: the camera rays through the glass panes
         const int EonFlag = 2048; // WorldDebugRays.hlsl: EON diffuse (DeferredLighting.EonDiffuse)
+        const int SpecularFlag = 4096; // WorldDebugRays.hlsl: specular at the hits (GISpecular)
         // The RT world view's camera rays see the glass panes as the shadow rays do (through), or as the GI and reflection
         // rays do (solid, glowing)
         public static bool DebugGlassSeeThrough = false;
@@ -417,7 +418,7 @@ namespace KSPRaytracing
         // Native mode: this camera's shadow view in the native plugin, and the textures it was given
         int nativeView = -1;
         int nativeGeneration = -1; // NativePlugin.DeviceGeneration the textures were registered with
-        RenderTexture nativeInput, nativeMask, nativeDebug;
+        RenderTexture nativeInput, nativeMask, nativeDebug, nativeDebugEnvironment;
 
         Light mainLight, sunLight;
         int lastLightSearchFrame = -1000;
@@ -519,6 +520,7 @@ namespace KSPRaytracing
             }
 
             inputsMaterial = new Material(ShaderLoader.Find("KSPRaytracing/RayInputs"));
+            if (NativeMode) SurfaceLayers.FindFade();
 
             rayCommandBuffer = new CommandBuffer { name = "KSPRaytracing rays" };
             debugCommandBuffer = new CommandBuffer { name = "KSPRaytracing world debug view" };
@@ -642,16 +644,40 @@ namespace KSPRaytracing
             Light[] directional = FindObjectsOfType<Light>().Where(l => l.type == LightType.Directional && l.isActiveAndEnabled).ToArray();
 
             Light previous = mainLight;
-            mainLight = directional.Where(l => (l.cullingMask & cameraMask) != 0).OrderByDescending(l => l.intensity).FirstOrDefault();
-            sunLight = internalSpace
-                ? directional.Where(l => (l.cullingMask & 1) != 0).OrderByDescending(l => l.intensity).FirstOrDefault()
-                : mainLight;
+            mainLight = internalSpace ? Brightest(directional, cameraMask) : FindSun(directional);
+            sunLight = internalSpace ? FindSun(directional) : mainLight;
 
             if (internalSpace && mainLight != previous)
                 Debug.Log($"[KSPRaytracing] {targetCamera.name}: shadow mask on light {(mainLight != null ? mainLight.name : "none")} " +
                           $"(culling mask 0x{(mainLight != null ? mainLight.cullingMask : 0):X}), sun {(sunLight != null ? sunLight.name : "none")}");
             return mainLight;
         }
+
+        static Light Brightest(Light[] directional, int cullingMask) =>
+            directional.Where(l => (l.cullingMask & cullingMask) != 0).OrderByDescending(l => l.intensity).FirstOrDefault();
+
+        // The sun lighting the world: KSP's own light for it where there's one (flight, space center, tracking station), and
+        // not only the brightest directional light, which could be an effect's (AerodynamicsFX.fxLight). The editors have
+        // their own: the brightest.
+        static Light FindSun(Light[] directional)
+        {
+            Light brightest = Brightest(directional, 1);
+            Light sun = !HighLogic.LoadedSceneIsEditor && Sun.Instance != null ? Sun.Instance.sunLight : null;
+            if (sun == null || !directional.Contains(sun) || (sun.cullingMask & 1) == 0)
+                sun = brightest;
+            if (sun != brightest && brightest != loggedBrighter)
+            {
+                loggedBrighter = brightest;
+                Debug.Log($"[KSPRaytracing] Sun: {DescribeLight(sun)}, brighter but not the sun: {DescribeLight(brightest)}");
+            }
+            return sun;
+        }
+
+        static Light loggedBrighter;
+
+        static string DescribeLight(Light light) =>
+            light == null ? "none" : $"{light.name} (parent {(light.transform.parent != null ? light.transform.parent.name : "none")}, intensity {light.intensity:F2}, " +
+                                     $"color {light.color}, shadows {light.shadows}, culling mask 0x{light.cullingMask:X}, towards it {(-light.transform.forward).ToString("F3")})";
 
         // Picks up new shader instances after ShaderLoader.Load() (debug window "Reload shaders")
         void RefreshShaders()
@@ -689,6 +715,19 @@ namespace KSPRaytracing
             else if (material.shader != shader) material.shader = shader;
         }
 
+        readonly SurfaceLayers surfaceLayers = new SurfaceLayers();
+
+        void OnPreCull()
+        {
+            if (rayCommandBuffer == null) return;
+            surfaceLayers.Take(targetCamera, Active && NativeMode && !internalSpace && targetCamera.actualRenderingPath == RenderingPath.DeferredShading);
+        }
+
+        void OnDisable()
+        {
+            surfaceLayers.Restore();
+        }
+
         void OnPreRender()
         {
             if (rayCommandBuffer == null) return;
@@ -721,7 +760,7 @@ namespace KSPRaytracing
             if (NativeMode && nativeGeneration != NativePlugin.DeviceGeneration)
             {
                 nativeGeneration = NativePlugin.DeviceGeneration;
-                nativeInput = nativeMask = nativeDebug = nativeGI = nativeReflection = nativeGlassOutput = nativeGlassEnvironment = null;
+                nativeInput = nativeMask = nativeDebug = nativeDebugEnvironment = nativeGI = nativeReflection = nativeGlassOutput = nativeGlassEnvironment = null;
                 nativeAlbedo = null;
                 nativeAlbedoSet = false;
             }
@@ -861,6 +900,8 @@ namespace KSPRaytracing
                               glassCompositeMaterial != null && (glassVisible || oceanWanted);
                 bool giApplied = RecordGI(internalSpace ? sunLight : light, deferred, out bool reflectionsApplied);
                 RecordGlass(internalSpace ? sunLight : light, spaceToWorld, cameraPosition);
+                // The RT world view lights its hits with it: rendered before the event even without GI and reflections
+                if (WorldDebugView && !internalSpace && giMaterial != null) UpdateEnvironment(reflectionEnvironment != null);
                 rayCommandBuffer.IssuePluginEventAndData(NativePlugin.RenderEventAndDataFunc, NativePlugin.RenderEventView, NativePlugin.CommitViewFrame(nativeView));
                 if (giApplied)
                 {
@@ -903,9 +944,9 @@ namespace KSPRaytracing
             bool ivaShadowPick = internalSpace && PickShadowRequested && NativeMode && debugMaterial != null;
             if (internalSpace && NativeMode) ivaViewFrame = Time.frameCount;
             if ((WorldDebugView && debugMaterial != null && !internalSpace) || ivaShadowPick)
-                RecordWorldDebugView(lightDir, ivaShadowPick);
+                RecordWorldDebugView(lightDir, light.color * light.intensity, ivaShadowPick);
             else if (NativeMode)
-                NativePlugin.SetDebugParams(nativeView, false, 0, Vector4.zero, Vector4.zero, Matrix4x4.identity, Vector3.zero, 0f, 0f);
+                NativePlugin.SetDebugParams(nativeView, false, 0, Vector4.zero, Vector4.zero, Matrix4x4.identity, Vector3.zero, Color.black, 0f, 0f);
         }
 
         // RTGI (native mode), for the GI debug view and the final render: the environment for the misses rendered before
@@ -1312,9 +1353,45 @@ namespace KSPRaytracing
             return ReflectionProbe.defaultTexture;
         }
 
-        // ray: the center pixel's camera ray (the hit point of a pick is along it at x meters)
-        static void OnPickReadback(AsyncGPUReadbackRequest request, bool shadow, Ray ray)
+        // The shadow pass's ray at the picked pixel, for the shadow caster pick
+        public class ShadowPick
         {
+            public Vector4 origin;        // the ray's (world space), w = view depth
+            public Vector4 normal;        // the pixel's, as the denoisers get it
+            public Vector3 towardsLight, cameraPosition;
+            public string lights;         // the one used, then every other directional light
+        }
+
+        static readonly System.Collections.Generic.List<string> pickLights = new System.Collections.Generic.List<string>();
+
+        ShadowPick BeginShadowPick(Vector3 lightDir, Vector3 cameraPosition)
+        {
+            Light used = internalSpace ? sunLight : mainLight;
+            pickLights.Clear();
+            foreach (Light light in FindObjectsOfType<Light>())
+                if (light.type == LightType.Directional && light.isActiveAndEnabled && light != used)
+                    pickLights.Add(DescribeLight(light));
+
+            var pick = new ShadowPick
+            {
+                towardsLight = lightDir,
+                cameraPosition = cameraPosition,
+                lights = $"\nlight used: {DescribeLight(used)}\nother directional lights: {(pickLights.Count > 0 ? string.Join("; ", pickLights) : "none")}",
+            };
+            // The same pixel as WorldDebugRays.hlsl's pick. Requested before the pick's own readback: here when it completes
+            if (inputTexture != null)
+                debugCommandBuffer.RequestAsyncReadback(inputTexture, 0, inputTexture.width / 2, 1, inputTexture.height / 2, 1, 0, 1,
+                                                        r => { if (!r.hasError) pick.origin = r.GetData<Vector4>()[0]; });
+            if (guideTexture != null)
+                debugCommandBuffer.RequestAsyncReadback(guideTexture, 0, guideTexture.width / 2, 1, guideTexture.height / 2, 1, 0, 1, TextureFormat.RGBAFloat,
+                                                        r => { if (!r.hasError) pick.normal = r.GetData<Vector4>()[0]; });
+            return pick;
+        }
+
+        // ray: the center pixel's camera ray (the hit point of a pick is along it at x meters), shadowPick: null for a pick
+        static void OnPickReadback(AsyncGPUReadbackRequest request, ShadowPick shadowPick, Ray ray)
+        {
+            bool shadow = shadowPick != null;
             string prefix = shadow ? "Shadow caster: " : "Pick: ";
             if (request.hasError)
             {
@@ -1326,8 +1403,8 @@ namespace KSPRaytracing
             float hit = data.w;
             if (hit < 0.5f)
             {
-                LastPick = prefix + (shadow ? (data.z <= 0f ? "no shadow ray at the center (sky)" : "none, lit at the center") : "nothing at the center");
-                Debug.Log("[KSPRaytracing] " + LastPick);
+                LastPick = prefix + (shadow ? (data.z <= 0f ? "no shadow ray at the center (sky)" : "none, lit at the center") + shadowPick.lights : "nothing at the center");
+                Debug.Log("[KSPRaytracing] " + LastPick.Replace("\n", " | "));
                 return;
             }
 
@@ -1340,7 +1417,8 @@ namespace KSPRaytracing
             int geometry = code / 262144, instance = code % 262144 - 1;
             int input = NativePlugin.GetTlasInput(instance, out long generation);
             LastPick = prefix + (input < 0 ? "instance no longer known, pick again" : NativeScene.DescribeInstance(generation, input, geometry, Mathf.RoundToInt(data.z),
-                                                                                                                     shadow ? (Vector3?)null : ray.GetPoint(data.x)));
+                                                                                                                     shadow ? (Vector3?)null : ray.GetPoint(data.x), shadowPick));
+            if (shadow) LastPick += shadowPick.lights;
             Debug.Log("[KSPRaytracing] " + LastPick.Replace("\n", " | "));
         }
 
@@ -1348,6 +1426,7 @@ namespace KSPRaytracing
         {
             // Other cameras (scaled space, IVA, reflection probes) keep their regular shadows
             ShadowMaskInjector.Deactivate();
+            surfaceLayers.Restore();
         }
 
         // The skinned-only structure is bound to its own slot, or the static one again when there is none
@@ -1361,9 +1440,11 @@ namespace KSPRaytracing
         }
 
         // pickOnly: the IVA camera's shadow caster pick (not shown)
-        void RecordWorldDebugView(Vector3 lightDir, bool pickOnly = false)
+        void RecordWorldDebugView(Vector3 lightDir, Color sun, bool pickOnly = false)
         {
             Utils.GetCameraRenderDimensions(targetCamera, out int width, out int height);
+            bool environment = NativeMode && giMaterial != null;
+            if (environment) UpdateEnvironment(reflectionEnvironment != null); // keeps the reflections' as they are
 
             if (debugTexture == null || debugTexture.width != width || debugTexture.height != height)
             {
@@ -1381,14 +1462,16 @@ namespace KSPRaytracing
             if (NativeMode)
             {
                 // Traced by the plugin at this camera's shadow event (issued above), right after the shadow rays
-                if (nativeDebug != debugTexture)
+                RenderTexture lit = !environment ? null : reflectionEnvironment != null ? reflectionEnvironment : giEnvironment;
+                if (nativeDebug != debugTexture || nativeDebugEnvironment != lit)
                 {
-                    NativePlugin.SetDebugView(nativeView, debugTexture);
+                    NativePlugin.SetDebugView(nativeView, debugTexture, lit);
                     nativeDebug = debugTexture;
+                    nativeDebugEnvironment = lit;
                 }
 
                 pickingShadow = PickShadowRequested && NativeMode && (internalSpace || Time.frameCount - ivaViewFrame > 1);
-                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0) | (DebugGlassSeeThrough ? GlassSeeThroughFlag : 0) | (DeferredLighting.EonDiffuse ? EonFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, DebugMaxDistance, maxDistance);
+                NativePlugin.SetDebugParams(nativeView, true, (int)EffectiveDebugMode | (pickingShadow ? PickShadowCasterFlag : 0) | (PickRequested || pickingShadow ? PickPrimitiveFlag : 0) | (DebugGlassSeeThrough ? GlassSeeThroughFlag : 0) | (DeferredLighting.EonDiffuse ? EonFlag : 0) | (GISpecular ? SpecularFlag : 0), projParams, camPosParam, cameraToWorld, lightDir, sun, DebugMaxDistance, maxDistance);
             }
             else
             {
@@ -1409,8 +1492,6 @@ namespace KSPRaytracing
             debugMaterial.SetMatrix(RTDebugCameraToWorldProperty, cameraToWorld);
             debugMaterial.SetVector(RTDebugCameraPosProperty, camPosParam);
             debugMaterial.SetInt(RTDebugModeProperty, (int)EffectiveDebugMode);
-            bool environment = NativeMode && giMaterial != null;
-            if (environment) UpdateEnvironment(reflectionEnvironment != null); // keeps the reflections' as they are
             debugMaterial.SetTexture(RTGIEnvironmentProperty, environment ? (Texture)giEnvironment : Texture2D.blackTexture);
             bool cube = environment && environmentCube != null;
             debugMaterial.SetFloat(RTDebugHasEnvironmentProperty, environment ? (cube ? 2f : 1f) : 0f);
@@ -1424,11 +1505,13 @@ namespace KSPRaytracing
             // The debug texture's w is the TLAS instance index + 1 of the hit (native backend)
             if ((PickRequested || pickingShadow) && NativeMode)
             {
-                bool shadow = pickingShadow;
+                ShadowPick shadowPick = pickingShadow ? BeginShadowPick(lightDir, camPos) : null;
                 PickRequested = PickShadowRequested = pickingShadow = false;
+                // From the camera, as the traced ray (ViewportPointToRay starts on the near plane)
                 Ray ray = targetCamera.ViewportPointToRay(new Vector3((width / 2 + 0.5f) / width, (height / 2 + 0.5f) / height, 0f));
+                ray.origin = targetCamera.transform.position;
                 debugCommandBuffer.RequestAsyncReadback(debugTexture, 0, width / 2, 1, height / 2, 1, 0, 1,
-                                                        r => OnPickReadback(r, shadow, ray));
+                                                        r => OnPickReadback(r, shadowPick, ray));
             }
 
             if (pickOnly) return;
@@ -1438,6 +1521,7 @@ namespace KSPRaytracing
 
         void OnDestroy()
         {
+            surfaceLayers.Release();
             if (rayCommandBuffer == null) return; // destroyed in Start (unsupported)
 
             ShadowMaskInjector.Deactivate();

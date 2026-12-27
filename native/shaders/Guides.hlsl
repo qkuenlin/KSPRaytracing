@@ -11,7 +11,7 @@
 // previous pose (GeometryData.hlsli), in object space before the previous transform.
 // DebugMode > 0 replaces the shadow mask with a view of the guides (1 motion, 2 normals, 3 depth, 4 primary ray hit).
 
-#include "AlphaTest.hlsli"
+#include "Helpers.hlsli"
 #include "NRD.hlsli"
 
 Texture2D<float4> Input : register(t0);                 // ray origins, w = linear view depth (0 on sky)
@@ -84,7 +84,7 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMax = distance * 1.02 + 0.1;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(Scene, RAY_FLAG_NONE, g_Constants.rayMask != 0 ? g_Constants.rayMask : 0xFF, ray);
+    query.TraceRayInline(Scene, RAY_FLAG_NONE, g_Constants.rayMask != 0 ? g_Constants.rayMask : SceneRayMask, ray);
     PROCEED_WITH_ALPHA_TEST_SOLID_WATER(query) // the water Unity drew, not what the semi transparent RT water lets through
 
     bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;

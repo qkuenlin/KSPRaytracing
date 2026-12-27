@@ -143,6 +143,7 @@ namespace KSPRaytracing
             public readonly List<TextureEntry> textures = new List<TextureEntry>(); // kept alive while the set is used
             public bool needsUv1; // a material samples a texture with UV1 (the KSC ground's blend mask)
             public int textureSignature; // its materials' textures when built (TextureSignature)
+            public int colorSignature;   // and their colors (ColorSignature)
             public MaterialEntry[] entries; // as registered (pick tool)
             public float checkedTime;    // when that was last compared
         }
@@ -342,7 +343,9 @@ namespace KSPRaytracing
             public float lastUsedTime;
             public int vertexData; // VertexData* registered with: alpha testing, RTGI
             public bool alphaData => vertexData != 0;
-            public int edgeState = -1; // terrain: the quad's edge state it was read with (its triangles depend on it)
+            // What else than its signature it was read with: terrain, the quad's edge state (its triangles depend on it);
+            // layers over parts, their UVs (OverlayUvState)
+            public int contentState = -1;
             public int[] subset; // the submeshes registered, by geometry index (null: every submesh)
         }
 
@@ -366,6 +369,8 @@ namespace KSPRaytracing
             public int ownerId = -1;       // OwnerIdOf, -1: not looked up yet
             public string label; // pick tool, for instances without a renderer (Parallax scatter groups)
             public Material labelMaterial; // pick tool: a scatter group's material
+            public int uvState;            // a layer over a part: OverlayUvState, and when it was last compared
+            public float uvCheckedTime = float.NegativeInfinity;
             public bool staticBatch; // a static batch's combined mesh (renderer: one of its members), vertices in world space
             public bool parallaxTerrain; // Parallax terrain (MaterialParallaxTerrain): its instance carries the planet (InstancePlanetOf)
             public bool parallaxGround;  // Parallax's KSC ground (MaterialParallaxInfluence): its instance carries its terrain color (InstanceTerrainColorOf)
@@ -405,6 +410,9 @@ namespace KSPRaytracing
         // terrain: static batches are building shells, shadow rays starting a hair under their floors (depth precision,
         // grazing light) hit them from behind otherwise. Keep in sync with OneSidedFlag in Plugin.cpp.
         const uint OneSidedFlag = 1u << 24;
+
+        // Above the category too. Keep in sync with Helpers.hlsli and HelperMask in Plugin.cpp
+        const uint DepthMaskFlag = 1u << 8, BehindDepthMaskFlag = 1u << 9, OverlayFlag = 1u << 10, OverlaidFlag = 1u << 11;
 
         // Scenery and props (closed meshes: buildings, crates, vehicles) are one sided too, like static batches; parts,
         // kerbals, skinned meshes and IVA stay two sided (thin parts such as solar panels shadow from behind as well)
@@ -542,6 +550,7 @@ namespace KSPRaytracing
             textures.Clear();
             materialSets.Clear();
             sources.Clear();
+            Overlays.Clear();
             unsupportedMeshes.Clear();
             NativePlugin.SetInstances(instances, 0);
             lastUpdateFrame = -1;
@@ -649,7 +658,9 @@ namespace KSPRaytracing
         // Pick tool: what the instance at this index of that generation's list is
         // geometry: the BLAS geometry hit (a submesh, in order: exact unless a submesh had no usable triangles)
         // hitPoint: where the pick ray hit (world space), the textures are sampled there
-        public static string DescribeInstance(long generation, int index, int geometry = -1, int primitive = -1, Vector3? hitPoint = null)
+        // shadowPick: the shadow ray that hit it (the shadow caster pick), compared with the triangle
+        public static string DescribeInstance(long generation, int index, int geometry = -1, int primitive = -1, Vector3? hitPoint = null,
+                                              RaytracingCamera.ShadowPick shadowPick = null)
         {
             int slot = (int)(generation % PickHistory);
             if (generation < 0 || historyGenerations[slot] != generation || historySources[slot] == null || index < 0 || index >= historySources[slot].Count)
@@ -686,7 +697,7 @@ namespace KSPRaytracing
                 submesh = $"\nhit submesh {geometry}: " + (hitMaterial == null ? "no material" :
                           $"{hitMaterial.name} ({(hitMaterial.shader != null ? hitMaterial.shader.name : "no shader")}, queue {hitMaterial.renderQueue}), " +
                           $"alpha tested {(source.materialSet >= 0 && IsAlphaTested(hitMaterial) ? (IsGlass(hitMaterial) ? "yes (glass mask)" : "yes") : "no")}");
-                submesh += DescribeTriangle(renderer, mesh, geometry, primitive, hitMaterial, hitPoint);
+                submesh += DescribeTriangle(renderer, mesh, geometry, primitive, hitMaterial, hitPoint, shadowPick);
             }
             else if (geometry >= 0)
                 submesh = $"\nhit geometry {geometry}" + (source.staticBatch ? " of the static batch" : "");
@@ -772,7 +783,8 @@ namespace KSPRaytracing
         }
 
         // Pick tool: the triangle hit, its UVs and texel (to tell glass apart from what shares its submesh and material)
-        static string DescribeTriangle(Renderer renderer, Mesh mesh, int submesh, int primitive, Material material, Vector3? hitPoint)
+        static string DescribeTriangle(Renderer renderer, Mesh mesh, int submesh, int primitive, Material material, Vector3? hitPoint,
+                                       RaytracingCamera.ShadowPick shadowPick)
         {
             if (mesh == null || primitive < 0 || submesh >= mesh.subMeshCount) return "";
             if (!mesh.isReadable) return $"\ntriangle {primitive} (mesh not readable)";
@@ -792,7 +804,19 @@ namespace KSPRaytracing
                 Vector3 pa = toWorld.MultiplyPoint3x4(vertices[a]), pb = toWorld.MultiplyPoint3x4(vertices[b]), pc = toWorld.MultiplyPoint3x4(vertices[c]);
                 Vector3 normal = Vector3.Cross(pb - pa, pc - pa);
                 string text = $"\ntriangle {primitive} of {triangles} (vertices {a}, {b}, {c}), area {normal.magnitude * 0.5f:F2} m², " +
-                              $"normal {normal.normalized:F2}, local center {(vertices[a] + vertices[b] + vertices[c]) / 3f:F2}";
+                              $"normal {normal.normalized:F2}, local center {(vertices[a] + vertices[b] + vertices[c]) / 3f:F2}" +
+                              (toWorld.determinant < 0f ? ", mirrored" : "");
+                if (shadowPick != null)
+                {
+                    // Out of the front face (mirrored: the winding turns with it). Exact while paused: the craft as it is now
+                    Vector3 front = toWorld.determinant < 0f ? -normal.normalized : normal.normalized;
+                    Vector3 origin = shadowPick.origin, pixelNormal = shadowPick.normal;
+                    text += $"\nshadow ray from {origin.ToString("F3")}, {Vector3.Dot(origin - pa, front):F4} m in front of the triangle's plane, " +
+                            $"view depth {shadowPick.origin.w:F3}, {(origin - shadowPick.cameraPosition).magnitude:F3} m from the camera, " +
+                            $"camera {Vector3.Dot(shadowPick.cameraPosition - pa, front):F3} m in front of the plane | towards the light {shadowPick.towardsLight.ToString("F3")}, " +
+                            $"facing it: triangle {Vector3.Dot(front, shadowPick.towardsLight):F3}, pixel {Vector3.Dot(pixelNormal, shadowPick.towardsLight):F3} " +
+                            $"(pixel normal {pixelNormal.ToString("F3")}, triangle {front.ToString("F3")})";
+                }
 
                 var uvs = new List<Vector2>();
                 for (int channel = 0; channel < 2; channel++)
@@ -1114,6 +1138,55 @@ namespace KSPRaytracing
             return done;
         }
 
+        // What the helpers (SceneSources.Helper) concern: the renderers near a part with a depth mask that are drawn after
+        // the mask, and the ones with layers over them. The rays that hit those look for the helpers.
+        static readonly List<(Bounds bounds, int queue)> depthMasks = new List<(Bounds, int)>();
+
+        // The layers over parts in the scene (SceneSources.Helper.Overlay), as of the last scan
+        public static readonly List<Renderer> Overlays = new List<Renderer>();
+
+        static void FlagHelpedSources()
+        {
+            depthMasks.Clear();
+            Overlays.Clear();
+            foreach (var source in sources.Values)
+            {
+                source.mask &= ~(BehindDepthMaskFlag | OverlaidFlag);
+                if ((source.mask & DepthMaskFlag) == 0 || source.renderer == null) continue;
+                Part part = SceneSources.MaskedPart(source.renderer);
+                if (part == null || source.renderer.sharedMaterial == null) continue;
+
+                Bounds bounds = source.renderer.bounds;
+                foreach (Renderer renderer in part.FindModelComponents<Renderer>())
+                    if (renderer is MeshRenderer && renderer.enabled) bounds.Encapsulate(renderer.bounds);
+                depthMasks.Add((bounds, source.renderer.sharedMaterial.renderQueue));
+            }
+
+            foreach (var source in sources.Values)
+            {
+                if (source.renderer == null) continue;
+                if ((source.mask & OverlayFlag) != 0)
+                {
+                    Overlays.Add(source.renderer);
+                    Renderer overlaid = SceneSources.OverlaidBase(source.renderer);
+                    if (overlaid != null && sources.TryGetValue(overlaid, out Source below)) below.mask |= OverlaidFlag;
+                    continue;
+                }
+                if (depthMasks.Count == 0 || source.staticBatch || source.isInternal ||
+                    (source.mask & (DepthMaskFlag | RaytracingScene.MaskTerrain | RaytracingScene.MaskWater)) != 0) continue;
+
+                Material material = source.renderer.sharedMaterial;
+                if (material == null) continue;
+                Bounds bounds = source.renderer.bounds;
+                foreach (var mask in depthMasks)
+                {
+                    if (material.renderQueue <= mask.queue || !mask.bounds.Intersects(bounds)) continue;
+                    source.mask |= BehindDepthMaskFlag;
+                    break;
+                }
+            }
+        }
+
         static void FinishScan()
         {
             ProcessStaticBatches();
@@ -1126,6 +1199,7 @@ namespace KSPRaytracing
                 if (sources[renderer].skinnedId >= 0) NativePlugin.ReleaseMesh(sources[renderer].skinnedId);
                 sources.Remove(renderer);
             }
+            FlagHelpedSources();
 
             // Meshes destroyed, or without instances for a while
             scanReleased = 0;
@@ -1203,26 +1277,39 @@ namespace KSPRaytracing
             }
 
             bool known = sources.TryGetValue(renderer, out Source source);
-            if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known)) return;
+            if (!SceneSources.IsValidSource(renderer, layerMask, terrainDistance, known, helpers: true)) return;
+
+            SceneSources.Helper helper = SceneSources.HelperOf(renderer);
+            if (helper == SceneSources.Helper.Overlay && !VertexDataForAll) return; // no materials: nothing to blend
 
             Mesh mesh = SceneSources.GetSourceMesh(renderer, out _);
             int materialSet;
             MeshEntry entry;
             EmissiveSetup emissive;
+            float overlayChecked = 0f;
 
             HashSet<int> shadowless = SceneSources.ShadowlessSubmeshes(mesh);
-            if (shadowless != null)
+            Material[] materials = renderer.sharedMaterials;
+            if (helper != SceneSources.Helper.None)
             {
-                // Some submeshes cast no shadow (settings): registered without them, the material set in the same order
-                Material[] materials = renderer.sharedMaterials;
+                emissive = default;
+                materialSet = helper == SceneSources.Helper.Overlay ? GetMaterialSet(materials, mesh) : -1;
+                entry = helper == SceneSources.Helper.Overlay
+                    ? GetMeshEntry(mesh, NeedsVertexData(materialSet), ref scanRegistered, OverlayUvState(mesh, known ? source : null, out overlayChecked))
+                    : GetMeshEntry(mesh, 0, ref scanRegistered);
+            }
+            else if (shadowless != null || HasUntracedSubmesh(materials, mesh.subMeshCount))
+            {
+                // Some submeshes cast no shadow (settings), aren't drawn or are blended over the others: registered without
+                // them, the material set in the same order
                 var subset = new List<int>();
                 var subsetMaterials = new List<Material>();
                 int hash = mesh.GetInstanceID();
                 for (int i = 0; i < mesh.subMeshCount; i++)
                 {
-                    if (shadowless.Contains(i)) continue;
+                    if (shadowless != null && shadowless.Contains(i) || IsUntracedSubmesh(materials, i)) continue;
                     subset.Add(i);
-                    subsetMaterials.Add(i < materials.Length ? materials[i] : null);
+                    subsetMaterials.Add(materials[i]);
                     hash = hash * 31 + i;
                 }
                 if (subset.Count == 0) return;
@@ -1235,9 +1322,9 @@ namespace KSPRaytracing
             }
             else
             {
-                emissive = EmissiveSetupOf(renderer, renderer.sharedMaterials);
+                emissive = EmissiveSetupOf(renderer, materials);
                 currentEmissive = emissive;
-                try { materialSet = GetMaterialSet(renderer, mesh); }
+                try { materialSet = GetMaterialSet(materials, mesh); }
                 finally { currentEmissive = default; }
                 // Terrain quads swap their triangle list when a neighbour's subdivision changes (edge stitching), without a
                 // change of vertex or index count: their edge state is part of what the registration depends on
@@ -1254,17 +1341,55 @@ namespace KSPRaytracing
                 {
                     renderer = renderer,
                     isInternal = isInternal,
-                    mask = OneSided(SceneSources.CategoryMask(isInternal, SceneSources.IsTerrain(renderer), false, SceneSources.EffectiveLayer(renderer))),
+                    mask = OneSided(SceneSources.CategoryMask(isInternal, SceneSources.IsTerrain(renderer), false, SceneSources.EffectiveLayer(renderer))) |
+                           (helper == SceneSources.Helper.DepthMask ? DepthMaskFlag : helper == SceneSources.Helper.Overlay ? OverlayFlag : 0),
                 };
                 sources[renderer] = source;
             }
 
             source.entry = entry;
+            if (helper == SceneSources.Helper.Overlay)
+            {
+                source.uvState = entry.contentState;
+                source.uvCheckedTime = overlayChecked;
+            }
             source.materialSet = entry.alphaData ? materialSet : -1;
             source.emissive = source.materialSet >= 0 ? emissive : default;
             source.parallaxTerrain = source.materialSet >= 0 && IsParallaxTerrain(renderer.sharedMaterial);
             source.parallaxGround = source.materialSet >= 0 && IsParallaxGround(renderer.sharedMaterials);
             scanKeep.Add(renderer);
+        }
+
+        // The UVs of a layer over a part, hashed: mods project them again on the same mesh (the soot streaks of Procedural
+        // Tiled Heatshields, along the airflow), nothing in its signature changes. Compared every OverlayUvCheckSeconds.
+        const float OverlayUvCheckSeconds = 2f;
+        static readonly List<Vector2> uvScratch = new List<Vector2>();
+
+        static int OverlayUvState(Mesh mesh, Source source, out float checkedTime)
+        {
+            checkedTime = source != null ? source.uvCheckedTime : 0f;
+            if (source != null && Time.unscaledTime - checkedTime < OverlayUvCheckSeconds) return source.uvState;
+            checkedTime = Time.unscaledTime;
+            if (!mesh.isReadable) return -1;
+
+            mesh.GetUVs(0, uvScratch);
+            int hash = 17;
+            for (int i = 0; i < uvScratch.Count; i++)
+                hash = (hash * 31 + uvScratch[i].x.GetHashCode()) * 31 + uvScratch[i].y.GetHashCode();
+            // Out of the camera's view Unity hasn't sent them to the GPU yet, where they're read
+            if (source == null || hash != source.uvState) mesh.UploadMeshData(false);
+            return hash;
+        }
+
+        // Without a material Unity doesn't draw a submesh
+        static bool IsUntracedSubmesh(Material[] materials, int submesh) =>
+            submesh >= materials.Length || SceneSources.IsBlendedOverlay(materials[submesh]);
+
+        static bool HasUntracedSubmesh(Material[] materials, int subMeshCount)
+        {
+            for (int i = 0; i < subMeshCount; i++)
+                if (IsUntracedSubmesh(materials, i)) return true;
+            return false;
         }
 
         static bool IsParallaxTerrain(Material material) =>
@@ -1428,6 +1553,30 @@ namespace KSPRaytracing
             return hash;
         }
 
+        // The colors and factors of the materials that mods change at runtime (tiles charred by a reentry, soot building up),
+        // hashed in steps too small to see, so a slow change doesn't build the set again each time
+        static readonly int ColorProperty = Shader.PropertyToID("_Color");
+        static readonly int[] FactorProperties = { Shader.PropertyToID("_Metal"), Shader.PropertyToID("_Smoothness"), Shader.PropertyToID("_GlossMapScale") };
+
+        static int ColorSignature(Material[] materials, int count)
+        {
+            int hash = 17;
+            for (int i = 0; i < count && i < materials.Length; i++)
+            {
+                Material material = materials[i];
+                if (material == null) continue;
+                if (material.HasProperty(ColorProperty))
+                {
+                    Color color = material.GetColor(ColorProperty);
+                    hash = (((hash * 31 + Mathf.RoundToInt(color.r * 32f)) * 31 + Mathf.RoundToInt(color.g * 32f)) * 31 +
+                            Mathf.RoundToInt(color.b * 32f)) * 31 + Mathf.RoundToInt(color.a * 32f);
+                }
+                foreach (int property in FactorProperties)
+                    if (material.HasProperty(property)) hash = hash * 31 + Mathf.RoundToInt(material.GetFloat(property) * 32f);
+            }
+            return hash;
+        }
+
         static string MaterialNames(Material[] materials, int count)
         {
             var names = new List<string>();
@@ -1467,6 +1616,13 @@ namespace KSPRaytracing
                 // untextured (the plugin's no data geometry info: flat white looking KSC ground, square tree leaves)
                 set.checkedTime = Time.unscaledTime;
                 int signature = TextureSignature(materials, subMeshCount);
+                int colors = ColorSignature(materials, subMeshCount);
+                if (signature == set.textureSignature && colors != set.colorSignature)
+                {
+                    // Only its colors: replaced under the same id, nothing using it is without materials meanwhile
+                    set.colorSignature = colors;
+                    RegisterMaterials(set, materials, subMeshCount);
+                }
                 if (signature != set.textureSignature)
                 {
                     if (rebuiltSetsLogged < 20)
@@ -1482,16 +1638,9 @@ namespace KSPRaytracing
             }
             if (set == null)
             {
-                set = new MaterialSetEntry { id = nextMeshId++, checkedTime = Time.unscaledTime, textureSignature = TextureSignature(materials, subMeshCount) };
-                var entries = new MaterialEntry[subMeshCount];
-                for (int i = 0; i < subMeshCount; i++)
-                {
-                    Material material = i < materials.Length ? materials[i] : null;
-                    entries[i] = MaterialEntryOf(material, set);
-                }
-
-                NativePlugin.RegisterMaterialSet(set.id, entries);
-                set.entries = entries;
+                set = new MaterialSetEntry { id = nextMeshId++, checkedTime = Time.unscaledTime, textureSignature = TextureSignature(materials, subMeshCount),
+                                             colorSignature = ColorSignature(materials, subMeshCount) };
+                RegisterMaterials(set, materials, subMeshCount);
                 materialSets[key] = set;
                 if (set.needsUv1) uv1MaterialSets.Add(set.id);
             }
@@ -1502,6 +1651,20 @@ namespace KSPRaytracing
             foreach (TextureEntry texture in set.textures)
                 texture.lastUsedTime = Time.unscaledTime;
             return set.id;
+        }
+
+        static void RegisterMaterials(MaterialSetEntry set, Material[] materials, int subMeshCount)
+        {
+            set.textures.Clear();
+            var entries = new MaterialEntry[subMeshCount];
+            for (int i = 0; i < subMeshCount; i++)
+            {
+                Material material = i < materials.Length ? materials[i] : null;
+                entries[i] = MaterialEntryOf(material, set);
+            }
+
+            NativePlugin.RegisterMaterialSet(set.id, entries);
+            set.entries = entries;
         }
 
         // A submesh's material: its main texture and color (VertexDataForAll), and the alpha test texture of alpha cut
@@ -1789,6 +1952,18 @@ namespace KSPRaytracing
                 entry.specular = new Color(color.r, color.g, color.b, smoothness);
                 specularSource = map ? "_SpecGlossMap" : "_SpecColor";
             }
+            else if (material.HasProperty("_MetallicGlossMap") && material.HasProperty("_Metal") && material.HasProperty("_Smoothness"))
+            {
+                // TexturesUnlimited's TU/Metallic: as Unity's, both factors times the map (white without one). With its stock
+                // specular keyword the smoothness is in the main texture's alpha: the middle, for want of it
+                entry.flags |= MaterialMetallic;
+                entry.specularTextureId = TextureIdOf(material, "_MetallicGlossMap", set, out _);
+                bool map = entry.specularTextureId >= 0, stockSpecular = material.IsKeywordEnabled("TU_STOCK_SPEC");
+                if (map) entry.specularSt = mainSt;
+                if (map && !stockSpecular) entry.flags |= MaterialSmoothnessInSpecularAlpha;
+                entry.specular = new Color(material.GetFloat("_Metal"), 0f, 0f, material.GetFloat("_Smoothness") * (stockSpecular ? 0.5f : 1f));
+                specularSource = $"TU {(map ? "_MetallicGlossMap" : "without a map")}, _Metal {entry.specular.r:F2}, _Smoothness {entry.specular.a:F2}";
+            }
             else if (material.HasProperty("_Shininess") && (material.HasProperty("_SpecColor") || material.HasProperty("_SpecTint")))
             {
                 // KSP (Blinn-Phong, exponent _Shininess * 128): the smoothness of a GGX lobe of about the same width
@@ -2072,15 +2247,15 @@ namespace KSPRaytracing
 
         // The registered mesh, registering it (again, with a new id, when it was rebuilt in place) if needed.
         // Null if it can't be used, or isn't on the GPU yet (retried at the next scan).
-        static MeshEntry GetMeshEntry(Mesh mesh, int vertexData, ref int registered, int edgeState = -1)
+        static MeshEntry GetMeshEntry(Mesh mesh, int vertexData, ref int registered, int contentState = -1)
         {
             int key = mesh.GetInstanceID();
 
             if (meshes.TryGetValue(key, out MeshEntry entry))
             {
-                // Registered again with more vertex data when a renderer needs it (alpha cut materials, UV1), and when a
-                // terrain quad's triangles changed with its edge state
-                if (entry.signature.Matches(mesh) && (entry.vertexData & vertexData) == vertexData && entry.edgeState == edgeState)
+                // Registered again with more vertex data when a renderer needs it (alpha cut materials, UV1), and when its
+                // content changed (a terrain quad's triangles with its edge state, a layer's UVs)
+                if (entry.signature.Matches(mesh) && (entry.vertexData & vertexData) == vertexData && entry.contentState == contentState)
                     return entry;
 
                 vertexData |= entry.vertexData;
@@ -2095,7 +2270,7 @@ namespace KSPRaytracing
             }
 
             entry = Register(mesh, key, vertexData);
-            if (entry != null) entry.edgeState = edgeState;
+            if (entry != null) entry.contentState = contentState;
             if (entry != null)
             {
                 meshes[key] = entry;

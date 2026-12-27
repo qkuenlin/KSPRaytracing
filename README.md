@@ -57,8 +57,8 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
 ### Ray traced global illumination (RTGI)
 - One bounce of diffuse light per pixel from the G-buffer, replacing Deferred's ambient: light bouncing off the ground,
   parts and buildings, color bleeding, ambient occlusion from real geometry.
-- Lit by the sun (with its ray traced shadow at the hit), KSP's point and spot lights, emissive surfaces (cockpit
-  lights, engine glow), and the sky captured from KSP's (or Scatterer's) sky.
+- Lit by the sun (with its ray traced shadow at the hit), KSP's point and spot lights, its reentry light (on the active
+  vessel), emissive surfaces (cockpit lights, engine glow), and the sky captured from KSP's (or Scatterer's) sky.
 - Denoised by NRD ReBLUR in NRD's SH mode (spherical gaussians, keeps normal map detail) by default. The denoiser can be
   changed in the settings window (RTGI tab, *Denoiser*: Off, ReLAX, ReLAXSH, ReBLUR, ReBLURSH).
 - Traced and denoised at a quarter of the render resolution by default (half per axis), or at full or a sixteenth
@@ -136,6 +136,8 @@ Tested in one install, all loaded together:
 - [EVE Redux and its volumetric clouds](https://github.com/LGhassen/EnvironmentalVisualEnhancements)
 - [Parallax Continued](https://github.com/Gameslinx/Tessellation)
 - [TUFX](https://github.com/KSPModStewards/TUFX)
+- [BurstPQS](https://github.com/Phantomical/BurstPQS)
+- [Procedural Tiled Heatshields](https://github.com/timduebi/Procedural-Tiled-Heatshields)
 - Kopernicus, ReStock / ReStock+, TexturesUnlimited, Waterfall, Firefly, Conformal Decals, Distant Object Enhancement,
   Singularity, Shabby, Kerbal Konstructs, OPM, and a large set of part mods (Near Future, Far Future, Kerbal Atomics,
   Cryo Engines, SystemHeat, Kerbalism, Tantares, Wild Blue Industries...)
@@ -178,6 +180,20 @@ happens without them.
   given back after. The jitter is applied after TUFX resets the camera's projection.
 - **TexturesUnlimited**: its editor reflection probe (8 bit, rendered once) is passed over for Deferred's HDR VAB/SPH
   probe as the GI's sky in the editors.
+- **ReStock**: its depth masks (invisible surfaces closing the mouths of intakes and jet engines, hiding the parts they're
+  sunk in) hide the same things from the rays.
+- **Procedural Tiled Heatshields**: its weathering (soot and ash streaks) is a transparent layer over the tiles, drawn by
+  KSP over the lit image. KSPRaytracing makes it part of the tiles' surface instead:
+  - In the rays: the layer isn't hit itself, it's blended on the tiles where the rays hit them (GI, reflections, RT world
+    view), and follows the mod when it projects the streaks again along the airflow.
+  - In the normal view: it's blended into Deferred's G-buffer before the lighting, and KSP's own drawing of it is skipped
+    on the ray traced cameras. The streaks then get the ray traced shadows, GI and reflections of the tiles, and
+    Ray Reconstruction has them in its guides instead of taking them for light. On by default, can be turned off in the
+    settings window (*Weathering layers lit with the hull*).
+  - In both, it changes the tiles' albedo, and takes away their specular and smoothness (soot is matt) 2.5 times faster
+    than their color. The mod's textures, placement and strength are used as they are.
+  - The tiles' glow is left to KSP, and doesn't light the GI.
+- **BurstPQS**: its terrain quads are created empty and filled later: they're looked at again once they have a mesh.
 - **ReStock, SystemHeat**: modules driving an emissive color (ReStock's radiators' heat glow, SystemHeat's color
   animator) light the GI like the stock cockpit lights.
 

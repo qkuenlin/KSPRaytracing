@@ -122,7 +122,7 @@ bool WaterSurfaceAt(RaytracingAccelerationStructure scene, float3 cameraPos, flo
 
     bool water = false;
     RayQuery<RAY_FLAG_CULL_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, 0x7F, ray); // SceneRayMask (Helpers.hlsli)
     while (query.Proceed())
     {
         if ((query.CandidateInstanceID() & CategoryWater) != 0)
