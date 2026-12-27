@@ -67,6 +67,9 @@ namespace Upscaling
         int rayReconstructionModel = 0;                  // as model, the ray reconstruction's
         int mainView = -1, ivaView = -1;                 // the ray traced views (Plugin.cpp's) its guides come from, -1: none
         float glowFalloff = 0.0f;                        // KSP's glow over its output (Slot::Glow), 0: none this frame
+        bool layers = false;                             // Slot::BeforeLayers and AfterLayers are this frame's
+        bool distortion = false;                         // Slot::Distortion is
+        bool raw = false;                                // a ray reconstruction before the main camera's image effects: color and output HDR
     };
 
     // The textures an upscale reads and writes, in the C# side's order (Upscaling.TextureSlot). The first four are always
@@ -79,6 +82,9 @@ namespace Upscaling
         Output,    // display resolution
         Glow,      // optional, render resolution: the highlighted parts' rim color, over a ray reconstruction (HighlightGlow.hlsl)
         GlowDepth, // with it: those parts' own depth, as Depth
+        BeforeLayers, // optional, render resolution, for a ray reconstruction: the main camera's image (HDR, before its image
+        AfterLayers,  // effects) before and after its transparent objects (clouds, plumes, particles...)
+        Distortion,   // optional, render resolution: heat haze, the UV each pixel shows instead of its own (negative: its own)
         Count,
     };
     constexpr int SlotCount = static_cast<int>(Slot::Count);
@@ -92,6 +98,7 @@ namespace Upscaling
         ID3D12Resource* normalRoughness = nullptr;     // world normal, w = linear roughness
         ID3D12Resource* linearDepth = nullptr;         // view depth
         ID3D12Resource* specularHitDistance = nullptr; // world distance, 0: none
+        ID3D12Resource* beforeLayers = nullptr;        // the color without the transparent objects over it; null: not given
         // Row major, row vectors (v * M), without the jitter; the view's z forward, the clip space's y down the rows
         float worldToView[16] = {}, viewToClip[16] = {};
     };

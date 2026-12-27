@@ -177,6 +177,7 @@ namespace KSPRaytracing
         delegate void SetRayReconstructionFn(int enabled, int model, int mainView, int ivaView);
         delegate void SetUpscaleInputsViewFn(int view);
         delegate void SetHighlightGlowFn(float falloff);
+        delegate void SetUpscaleLayersFn(int layers, int distortion, int raw);
         delegate int GetRayReconstructionErrorFn(int type, System.Text.StringBuilder buffer, int size);
         delegate int GetRayReconstructedFn();
 
@@ -265,6 +266,7 @@ namespace KSPRaytracing
         static SetRayReconstructionFn setRayReconstruction;
         static SetUpscaleInputsViewFn setUpscaleInputsView;
         static SetHighlightGlowFn setHighlightGlow;
+        static SetUpscaleLayersFn setUpscaleLayers;
         static GetRayReconstructionErrorFn getRayReconstructionError;
         static GetRayReconstructedFn getRayReconstructed;
         static SetScreenMaterialFn setScreenMaterial;
@@ -384,6 +386,7 @@ namespace KSPRaytracing
             setRayReconstruction = GetExport<SetRayReconstructionFn>(module, "KSPRT_SetRayReconstruction");
             setUpscaleInputsView = GetExport<SetUpscaleInputsViewFn>(module, "KSPRT_SetUpscaleInputsView");
             setHighlightGlow = GetExport<SetHighlightGlowFn>(module, "KSPRT_SetHighlightGlow");
+            setUpscaleLayers = GetExport<SetUpscaleLayersFn>(module, "KSPRT_SetUpscaleLayers");
             getRayReconstructionError = GetExport<GetRayReconstructionErrorFn>(module, "KSPRT_GetRayReconstructionError");
             getRayReconstructed = GetExport<GetRayReconstructedFn>(module, "KSPRT_GetRayReconstructed");
             setScreenMaterial = GetExport<SetScreenMaterialFn>(module, "KSPRT_SetScreenMaterial");
@@ -682,6 +685,12 @@ namespace KSPRaytracing
         public static void SetHighlightGlow(float falloff)
         {
             if (Initialized && setHighlightGlow != null) setHighlightGlow(falloff);
+        }
+
+        // This frame's textures of the transparent objects, for Ray Reconstruction (TransparentLayers)
+        public static void SetUpscaleLayers(bool layers, bool distortion, bool raw)
+        {
+            if (Initialized && setUpscaleLayers != null) setUpscaleLayers(layers ? 1 : 0, distortion ? 1 : 0, raw ? 1 : 0);
         }
 
         // The upscale's inputs on the screen in place of its output (Upscaling.InputView)

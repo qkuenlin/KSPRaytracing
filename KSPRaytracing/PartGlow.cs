@@ -40,6 +40,21 @@ namespace KSPRaytracing
         public RenderTexture Color { get; private set; }
         public RenderTexture Depth { get; private set; }
 
+        // As Draw, before the main camera renders: its glow is kept off for it
+        public void DrawBefore()
+        {
+            Draw();
+            for (int i = 0; i < count; i++)
+            {
+                Entry entry = entries[i];
+                if (entry.renderer == null) continue;
+                Color rim = entry.block.GetColor(RimColorProperty);
+                entry.block.SetColor(RimColorProperty, UnityEngine.Color.clear);
+                entry.renderer.SetPropertyBlock(entry.block);
+                entry.block.SetColor(RimColorProperty, rim);
+            }
+        }
+
         // True when they were made (again): to be handed over
         public bool EnsureTextures(int width, int height)
         {

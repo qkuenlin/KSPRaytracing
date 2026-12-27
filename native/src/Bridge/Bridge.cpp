@@ -265,6 +265,8 @@ namespace
         case DXGI_FORMAT_R16G16_TYPELESS:
         case DXGI_FORMAT_R16G16_FLOAT:
             return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R11G11B10_FLOAT: // but not R32G32_FLOAT, which can't be shared
+            return DXGI_FORMAT_R11G11B10_FLOAT;
         default:
             return DXGI_FORMAT_UNKNOWN;
         }

@@ -9,6 +9,7 @@ Texture2D<float4> DiffuseAlbedo : register(t3);   // linear
 Texture2D<float4> SpecularAlbedo : register(t4);  // linear
 Texture2D<float4> NormalRoughness : register(t5);
 Texture2D<float> HitDistance : register(t6);
+Texture2D<float4> BeforeLayers : register(t7);    // linear, black when not given
 RWTexture2D<float4> Output : register(u0);
 
 struct Constants
@@ -37,6 +38,7 @@ static const uint ViewSpecularAlbedo = 6;
 static const uint ViewNormals = 7;
 static const uint ViewRoughness = 8;
 static const uint ViewHitDistance = 9;
+static const uint ViewBeforeLayers = 10;
 
 float3 ToGamma(float3 color) { return pow(saturate(color), 1.0 / 2.2); }
 
@@ -78,6 +80,7 @@ float3 Show(uint view, uint2 pixel)
         const float3 normal = NormalRoughness[pixel].xyz;
         value = any(normal != 0.0) ? normal * 0.5 + 0.5 : 0.0; // black: none (the sky)
     }
+    else if (view == ViewBeforeLayers) value = ToGamma(BeforeLayers[pixel].rgb);
     else if (view == ViewRoughness) value = NormalRoughness[pixel].w;
     else if (view == ViewHitDistance)
     {
@@ -104,7 +107,7 @@ void main(uint3 id : SV_DispatchThreadID)
         view = ViewColor + (cells - 1 - cell.y) * cells + cell.x;
         uv = scaled - cell;
         const float2 border = 1.5 * cells / float2(g_Constants.width, g_Constants.height);
-        if (any(uv < border) || any(uv > 1.0 - border) || view > (cells == 3 ? ViewHitDistance : ViewMotion))
+        if (any(uv < border) || any(uv > 1.0 - border) || view > (cells == 3 ? ViewBeforeLayers : ViewMotion))
         {
             Output[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
             return;

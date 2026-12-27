@@ -43,7 +43,7 @@ namespace KSPRaytracing
         // Debug: what the upscaler reads, on the screen in place of the upscaled image (native, InputsView.cpp). The same
         // values and order as UpscaleInputsView.hlsl: the grid of All has the ones after it, 3 x 3 (2 x 2 without Ray
         // Reconstruction: the first three)
-        public enum InputView { Off, All, Color, Depth, Motion, DiffuseAlbedo, SpecularAlbedo, Normals, Roughness, HitDistance }
+        public enum InputView { Off, All, Color, Depth, Motion, DiffuseAlbedo, SpecularAlbedo, Normals, Roughness, HitDistance, BeforeLayers }
         public static InputView ShownInput = InputView.Off;
 
         // This frame's: wanted, possible, and the main camera ray traced (not in map view, nor in forward rendering)
@@ -59,7 +59,7 @@ namespace KSPRaytracing
         static readonly string[] MainCameraNames = { "Camera 00", "Main Camera" };
 
         // The native plugin's textures, in its order (Upscaler.h, Slot)
-        enum TextureSlot { Color, Depth, Motion, Output, Glow, GlowDepth, Count }
+        enum TextureSlot { Color, Depth, Motion, Output, Glow, GlowDepth, BeforeLayers, AfterLayers, Distortion, Count }
 
         Upscaler upscaler;              // this frame's, null when off
         Camera mainCamera;
@@ -68,6 +68,12 @@ namespace KSPRaytracing
         RenderTexture presentBufferOutput;
         Camera ivaCamera;               // the IVA camera (the cockpit over the outside), this frame, else null
         CommandBuffer inputsBuffer, ivaBuffer, oceanBuffer;
+        // Ray Reconstruction on the main camera's HDR image, before its image effects (exposure, tones, bloom), which are then
+        // made of the clean one: when that image is at the display's size already, and no cockpit is drawn over it. Else on
+        // the final image, at the UI camera, as the upscalers
+        bool beforeEffects;
+        bool buffersBeforeEffects, presentBeforeEffects, presentInputs;
+        CameraEvent inputsEvent;
         Camera buffersMain, buffersIva; // the cameras the buffers are on
         RenderTexture buffersColor;     // the textures they were recorded with
         Material material;
@@ -198,7 +204,6 @@ namespace KSPRaytracing
 
             SetDepthModes(mainCamera, DepthTextureMode.Depth | DepthTextureMode.MotionVectors);
             if (ivaCamera != null) SetDepthModes(ivaCamera, DepthTextureMode.Depth);
-            AttachInputBuffers();
             uiDepth = ui.depth;
             // The UI camera through an intermediate texture (HDR), never straight into the back buffer, which the copy's
             // shader can't sample (white in installs where nothing else gives it one, e.g. MSAA turned off by a mod)
@@ -229,11 +234,27 @@ namespace KSPRaytracing
                 if (glowFalloff > 0f && partGlow.EnsureTextures(renderWidth, renderHeight)) SendTextures();
             }
             NativePlugin.SetHighlightGlow(glowFalloff);
+            // The transparent objects told apart, and the engines' heat haze after it
+            if (RayReconstructing)
+            {
+                if (layers.Update(mainCamera, RenderSize, DisplaySize, ivaCamera == null)) SendTextures();
+            }
+            else layers.Stop();
+            bool before = RayReconstructing && ivaCamera == null && layers.Whole(DisplaySize);
+            if (before != beforeEffects)
+            {
+                beforeEffects = before;
+                reset = true; // another image
+                Debug.Log("[KSPRaytracing] Upscaling: Ray Reconstruction " + (before ? "before" : "after") + " the image effects");
+            }
+            NativePlugin.SetUpscaleLayers(layers.HasLayers, layers.HasDistortion, beforeEffects);
+            AttachInputBuffers();
             AttachPresentBuffer(ui);
         }
 
         readonly SelectionOutline outline = new SelectionOutline();
         readonly PartGlow partGlow = new PartGlow();
+        readonly TransparentLayers layers = new TransparentLayers();
         Material presentBufferOutline; // the one recorded, null: without
 
         // Before the cameras' OnPreRender, where RaytracingCamera records what it reads (the G-buffer's material). Kept on
@@ -256,7 +277,8 @@ namespace KSPRaytracing
         static readonly string[] InputNames =
         {
             "", "", "Color (noisy with Ray Reconstruction)", "Depth (black near, blue, pink, white far)", "Motion vectors (grey: still, red: x, green: y)",
-            "Diffuse albedo", "Specular albedo", "Normals (world, black: none)", "Roughness (black: smooth)", "Reflections' hit distance (black: none or near, white: far)"
+            "Diffuse albedo", "Specular albedo", "Normals (world, black: none)", "Roughness (black: smooth)", "Reflections' hit distance (black: none or near, white: far)",
+            "Color without transparent objects"
         };
 
         // The shown inputs' names, over them
@@ -270,7 +292,7 @@ namespace KSPRaytracing
                 GUI.Box(new Rect(4f, Screen.height - height - 4f, 460f, height), InputNames[(int)ShownInput] + (missing ? ": only with Ray Reconstruction" : ""));
                 return;
             }
-            int cells = RayReconstructing ? 3 : 2, last = (int)(RayReconstructing ? InputView.HitDistance : InputView.Motion);
+            int cells = RayReconstructing ? 3 : 2, last = (int)(RayReconstructing ? InputView.BeforeLayers : InputView.Motion);
             float cellWidth = Screen.width / (float)cells, cellHeight = Screen.height / (float)cells;
             for (int input = (int)InputView.Color; input <= last; input++)
             {
@@ -380,6 +402,12 @@ namespace KSPRaytracing
                 textures[(int)TextureSlot.Glow] = partGlow.Color.GetNativeTexturePtr();
                 textures[(int)TextureSlot.GlowDepth] = partGlow.Depth.GetNativeTexturePtr();
             }
+            if (layers.Before != null)
+            {
+                textures[(int)TextureSlot.BeforeLayers] = layers.Before.GetNativeTexturePtr();
+                textures[(int)TextureSlot.AfterLayers] = layers.After.GetNativeTexturePtr();
+            }
+            if (layers.Distortion != null) textures[(int)TextureSlot.Distortion] = layers.Distortion.GetNativeTexturePtr();
             NativePlugin.SetUpscaleTextures(textures);
             texturesSent = true;
         }
@@ -396,19 +424,28 @@ namespace KSPRaytracing
                 }
             colorTexture = depthTexture = motionTexture = output = oceanDepthTexture = null;
             partGlow.ReleaseTextures();
+            layers.ReleaseTextures();
         }
 
         // After the main camera (its image effects included): its depth and motion vectors (its own textures, at its
         // viewport's size); after the IVA camera, its depth and motion vectors over them where it drew
         void AttachInputBuffers()
         {
-            if (buffersMain == mainCamera && buffersIva == ivaCamera && buffersColor == colorTexture) return;
+            if (buffersMain == mainCamera && buffersIva == ivaCamera && buffersColor == colorTexture && buffersBeforeEffects == beforeEffects) return;
             RemoveInputsBuffer();
+            buffersBeforeEffects = beforeEffects;
 
             inputsBuffer = new CommandBuffer { name = "KSPRaytracing upscaling" };
             inputsBuffer.Blit(null, depthTexture, material, 0);
             inputsBuffer.Blit(null, motionTexture, material, 1);
-            mainCamera.AddCommandBuffer(CameraEvent.AfterEverything, inputsBuffer);
+            if (beforeEffects)
+            {
+                inputsBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture);
+                inputsBuffer.IssuePluginEvent(NativePlugin.RenderEventFunc, NativePlugin.RenderEventUpscale);
+                inputsBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget);
+            }
+            inputsEvent = beforeEffects ? CameraEvent.AfterForwardAlpha : CameraEvent.AfterEverything;
+            mainCamera.AddCommandBuffer(inputsEvent, inputsBuffer);
             // Scatterer's ocean G-buffer depth, after the transparent pass (the ocean drawn, its temporary texture still there)
             oceanBuffer = new CommandBuffer { name = "KSPRaytracing upscaling (ocean depth)" };
             oceanBuffer.Blit(null, oceanDepthTexture, material, 5);
@@ -429,7 +466,7 @@ namespace KSPRaytracing
         void RemoveInputsBuffer()
         {
             if (buffersMain != null && inputsBuffer != null)
-                buffersMain.RemoveCommandBuffer(CameraEvent.AfterEverything, inputsBuffer);
+                buffersMain.RemoveCommandBuffer(inputsEvent, inputsBuffer);
             if (buffersMain != null && oceanBuffer != null)
                 buffersMain.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha, oceanBuffer);
             if (buffersIva != null && ivaBuffer != null)
@@ -475,6 +512,8 @@ namespace KSPRaytracing
             RemoveInputsBuffer();
             DetachPresentBuffer();
             outline.Stop();
+            layers.Stop();
+            beforeEffects = false;
             ReleaseTextures();
             RestoreDepthModes();
             RestoreMipBias();
@@ -582,6 +621,7 @@ namespace KSPRaytracing
         void RestoreCameras()
         {
             partGlow.Restore();
+            layers.Restore();
             foreach (var pair in scaled)
                 if (pair.Key != null)
                 {
@@ -635,7 +675,14 @@ namespace KSPRaytracing
         {
             if (Active && camera == outline.Camera) outline.Record(new Vector2(jitter.x / RenderSize.x, jitter.y / RenderSize.y));
             // Scatterer's ocean drawn by the main camera this frame (set in its culling, before the OnPreRenders)
-            if (camera == mainCamera && Active) partGlow.Record(camera);
+            if (camera == mainCamera && Active && !beforeEffects) partGlow.Record(camera);
+            if (camera == mainCamera && Active) layers.Record(camera);
+            if (camera == mainCamera && Active && beforeEffects && buffersMain == camera)
+            {
+                // After everything drawn there, the transparent objects' copies last
+                camera.RemoveCommandBuffer(inputsEvent, inputsBuffer);
+                camera.AddCommandBuffer(inputsEvent, inputsBuffer);
+            }
             if (camera == mainCamera)
                 Shader.SetGlobalFloat(FsrOceanOnProperty, Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1 ? 1f : 0f);
             if (!eveCleanProjections.TryGetValue(camera, out Matrix4x4 clean)) return;
@@ -698,7 +745,7 @@ namespace KSPRaytracing
         void OnCameraPreCull(Camera camera)
         {
             if (!Active || camera != uiCamera) return;
-            partGlow.Draw();
+            if (!beforeEffects) partGlow.Draw();
             RestoreCameras();
         }
 
@@ -752,6 +799,12 @@ namespace KSPRaytracing
                 mainPreviousViewProj = viewProj;
                 skyPreviousViewProj = skyViewProj;
                 mainPreviousFrame = Time.frameCount;
+
+                if (beforeEffects)
+                {
+                    partGlow.Record(camera);
+                    partGlow.DrawBefore();
+                }
             }
 
             if (eveCloudCameras.Contains(camera))
@@ -782,16 +835,33 @@ namespace KSPRaytracing
         void AttachPresentBuffer(Camera ui)
         {
             Material outlineMaterial = ShownInput == InputView.Off ? outline.Material : null; // not over the inputs' view
-            if (ui == uiCamera && presentBufferOutput == output && ReferenceEquals(presentBufferOutline, outlineMaterial)) return;
+            bool inputs = ShownInput != InputView.Off;
+            if (ui == uiCamera && presentBufferOutput == output && ReferenceEquals(presentBufferOutline, outlineMaterial) &&
+                presentBeforeEffects == beforeEffects && presentInputs == inputs) return;
             DetachPresentBuffer();
+            presentBeforeEffects = beforeEffects;
+            presentInputs = inputs;
             if (presentBuffer == null) presentBuffer = new CommandBuffer { name = "KSPRaytracing upscale" };
             presentBuffer.Clear();
             var corner = new Vector2(RenderSizeOf(output.width, colorTexture.width), RenderSizeOf(output.height, colorTexture.height));
             material.SetVector(FsrCornerProperty, new Vector4(corner.x, corner.y, 0f, 0f));
-            presentBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture, material, 2);
-            presentBuffer.IssuePluginEvent(NativePlugin.RenderEventFunc, NativePlugin.RenderEventUpscale);
-            if (outlineMaterial != null) presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget, outlineMaterial, 0);
-            else presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget);
+            if (beforeEffects)
+            {
+                // Upscaled in the main camera already, its image effects over it: only what goes over them
+                if (inputs) presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget);
+                else if (outlineMaterial != null)
+                {
+                    presentBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture, material, 2);
+                    presentBuffer.Blit(colorTexture, BuiltinRenderTextureType.CameraTarget, outlineMaterial, 0);
+                }
+            }
+            else
+            {
+                presentBuffer.Blit(BuiltinRenderTextureType.CameraTarget, colorTexture, material, 2);
+                presentBuffer.IssuePluginEvent(NativePlugin.RenderEventFunc, NativePlugin.RenderEventUpscale);
+                if (outlineMaterial != null) presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget, outlineMaterial, 0);
+                else presentBuffer.Blit(output, BuiltinRenderTextureType.CameraTarget);
+            }
             presentBufferOutline = outlineMaterial;
             ui.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, presentBuffer);
             uiCamera = ui;
@@ -882,6 +952,7 @@ namespace KSPRaytracing
 
         void OnCameraPostRender(Camera camera)
         {
+            if (Active && camera == mainCamera) layers.PostRender(camera);
             if (Active && camera == uiCamera && uiCamera != null)
                 PresentedFrames++;
         }

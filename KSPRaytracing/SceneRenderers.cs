@@ -28,6 +28,7 @@ namespace KSPRaytracing
             public List<Part> parts; // each part's own transforms (vessels, editor ship)
             public readonly List<MeshRenderer> meshes = new List<MeshRenderer>();
             public readonly List<SkinnedMeshRenderer> skinned = new List<SkinnedMeshRenderer>();
+            public readonly List<MeshRenderer> haze = new List<MeshRenderer>(); // the engines' (of meshes)
             public bool dirty = true;
         }
 
@@ -349,6 +350,31 @@ namespace KSPRaytracing
             }
         }
 
+        // The parts' heat haze (TransparentLayers), by its shader: Waterfall's effects, on or off
+        const string HazeShader = "Waterfall/Distortion (Dynamic)";
+        static readonly Dictionary<Shader, bool> hazeShaders = new Dictionary<Shader, bool>();
+
+        public static void CollectHaze(List<MeshRenderer> result)
+        {
+            result.Clear();
+            foreach (Group group in groups.Values) result.AddRange(group.haze);
+        }
+
+        static void FindHaze(Group group)
+        {
+            group.haze.Clear();
+            foreach (MeshRenderer renderer in group.meshes)
+            {
+                if (renderer == null) continue;
+                Material material = renderer.sharedMaterial;
+                Shader shader = material != null ? material.shader : null;
+                if (shader == null) continue;
+                // Its name once: each time a new string
+                if (!hazeShaders.TryGetValue(shader, out bool haze)) hazeShaders[shader] = haze = shader.name == HazeShader;
+                if (haze) group.haze.Add(renderer);
+            }
+        }
+
         static void UseGroup(object key, Transform root, List<Part> parts)
         {
             groupSeen.Add(key);
@@ -385,6 +411,7 @@ namespace KSPRaytracing
 
                 foreach (Part part in group.parts)
                     if (part != null) AddPartRenderers(part.transform, group);
+                FindHaze(group);
             }
         }
 

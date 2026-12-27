@@ -40,8 +40,10 @@ namespace Upscaling
         // and output replaced by the linear ones and its guides set. False when it can't (logged once)
         bool Prepare(ID3D12Device* device, ID3D12GraphicsCommandList* list, uint32_t frameIndex, const Size& size, const Frame& frame,
                      const GuideView& main, const GuideView* iva, Resources& resources);
-        // Records the output's pass after the evaluation, into output (UNORDERED_ACCESS)
-        void Resolve(ID3D12Device* device, ID3D12GraphicsCommandList* list, uint32_t frameIndex, const Size& size, ID3D12Resource* output);
+        // Records the output's pass after the evaluation, into output (UNORDERED_ACCESS); distortion: Slot::Distortion's, null
+        // without
+        void Resolve(ID3D12Device* device, ID3D12GraphicsCommandList* list, uint32_t frameIndex, const Size& size, const Frame& frame,
+                     ID3D12Resource* distortion, ID3D12Resource* output);
 
         // KSP's part glow over the resolved output (HighlightGlow.hlsl): glow, glowDepth and depth, their slots'; view: the
         // main camera's
