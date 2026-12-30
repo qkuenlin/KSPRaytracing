@@ -14,12 +14,16 @@ namespace KSPRaytracing
     //   OceanCommandBuffer's width cleared: rebuilt at its next frame, asking Deferred again, which now says no).
     // All given back when the RT water reflections are off. Nothing happens without Scatterer (or a version without these
     // members: logged once).
+    // Scatterer 0.0878 (the last public one) knows nothing of Deferred's SSR: only its sky reflections to turn off, and no
+    // ocean G-buffer, which is made for it (ScattererOceanSurface).
     public static class ScattererOcean
     {
         const string SkyOn = "SKY_REFLECTIONS_ON", SkyOff = "SKY_REFLECTIONS_OFF";
         const int ScanInterval = 30; // frames between looking for Scatterer's ocean command buffers (new cameras, scenes)
 
+        static readonly int ActiveProperty = Shader.PropertyToID("ScattererOceanActiveOnCurrentCamera");
         static bool resolved, available;
+        static bool hasSsr; // available, with Deferred's SSR on its ocean
         static Type oceanBufferType;
         static PropertyInfo handlerInstance;
         static FieldInfo ssrInstalledField, widthField, materialField, cameraField;
@@ -58,11 +62,25 @@ namespace KSPRaytracing
             cameraField = oceanBufferType?.GetField("targetCamera", instance);
             deferredUnregister = FindType("Deferred.ScreenSpaceReflections")?.GetMethod("UnregisterScattererOceanForCamera", BindingFlags.Static | BindingFlags.Public);
 
-            available = handlerInstance != null && ssrInstalledField != null && widthField != null && materialField != null && cameraField != null;
-            Debug.Log(available
-                ? "[KSPRaytracing] Scatterer's ocean reflections can be replaced by the RT water reflections"
-                : "[KSPRaytracing] Scatterer found, but not the members to turn its ocean reflections off: they add to the RT water reflections");
+            bool members = widthField != null && materialField != null && cameraField != null;
+            hasSsr = members && handlerInstance != null && ssrInstalledField != null;
+            if (handlerType == null) ScattererOceanSurface.Resolve(oceanBufferType);
+            available = hasSsr || members && ScattererOceanSurface.Available;
+            Debug.Log(hasSsr ? "[KSPRaytracing] Scatterer's ocean reflections can be replaced by the RT water reflections"
+                : available ? "[KSPRaytracing] Scatterer's ocean reflections can be replaced by the RT water reflections, its ocean surface made for them (this version doesn't give it)"
+                : "[KSPRaytracing] Scatterer found, but not the members the RT water reflections need: its ocean keeps its own");
         }
+
+        // Before the camera renders, after its culling (its OnPreRender): the ocean surface when Scatterer doesn't give it
+        public static void Prepare(Camera camera)
+        {
+            Resolve();
+            ScattererOceanSurface.Prepare(camera);
+        }
+
+        // Scatterer's ocean drawn by this camera this frame, its surface known (its OnPreRender, after Prepare)
+        public static bool DrawnBy(Camera camera) =>
+            ScattererOceanSurface.Available ? ScattererOceanSurface.DrawnBy(camera) : Shader.GetGlobalInt(ActiveProperty) == 1;
 
         static void Scan()
         {
@@ -105,8 +123,9 @@ namespace KSPRaytracing
             Resolve();
             if (!available) return;
 
-            object handler = handlerInstance.GetValue(null, null);
-            if (handler == null) return;
+            object handler = hasSsr ? handlerInstance.GetValue(null, null) : null;
+            if (hasSsr && handler == null) return;
+            if (!hasSsr) ssrOff = false; // none to turn off
 
             bool scanned = false;
             if (ssrOff != ssrReplaced || skyOff != skyReplaced || Time.frameCount - lastScan >= ScanInterval)
@@ -171,8 +190,9 @@ namespace KSPRaytracing
         // Everything given back (the mod going away)
         public static void Restore()
         {
+            ScattererOceanSurface.Release();
             if (!available) return;
-            object handler = handlerInstance.GetValue(null, null);
+            object handler = hasSsr ? handlerInstance.GetValue(null, null) : null;
             if (ssrReplaced && handler != null)
             {
                 ssrInstalledField.SetValue(handler, savedSsrInstalled);

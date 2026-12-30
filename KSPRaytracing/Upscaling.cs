@@ -59,7 +59,11 @@ namespace KSPRaytracing
         static readonly string[] MainCameraNames = { "Camera 00", "Main Camera" };
 
         // The native plugin's textures, in its order (Upscaler.h, Slot)
-        enum TextureSlot { Color, Depth, Motion, Output, Glow, GlowDepth, BeforeLayers, AfterLayers, Distortion, Count }
+        enum TextureSlot { Color, Depth, Motion, Output, Glow, GlowDepth, BeforeLayers, AfterLayers, Distortion, WaterReflections, Count }
+
+        // For the flight camera to draw what its water's reflections add to the image into (RaytracingCamera.RecordGlass),
+        // for Ray Reconstruction; null: not this frame
+        public static RenderTexture WaterReflections { get; private set; }
 
         Upscaler upscaler;              // this frame's, null when off
         Camera mainCamera;
@@ -247,7 +251,8 @@ namespace KSPRaytracing
                 reset = true; // another image
                 Debug.Log("[KSPRaytracing] Upscaling: Ray Reconstruction " + (before ? "before" : "after") + " the image effects");
             }
-            NativePlugin.SetUpscaleLayers(layers.HasLayers, layers.HasDistortion, beforeEffects);
+            WaterReflections = RayReconstructing && layers.HasLayers && RaytracingCamera.OceanReflections && RaytracingCamera.OceanInView ? layers.WaterReflections : null;
+            NativePlugin.SetUpscaleLayers(layers.HasLayers, layers.HasDistortion, beforeEffects, WaterReflections != null);
             AttachInputBuffers();
             AttachPresentBuffer(ui);
         }
@@ -406,6 +411,7 @@ namespace KSPRaytracing
             {
                 textures[(int)TextureSlot.BeforeLayers] = layers.Before.GetNativeTexturePtr();
                 textures[(int)TextureSlot.AfterLayers] = layers.After.GetNativeTexturePtr();
+                textures[(int)TextureSlot.WaterReflections] = layers.WaterReflections.GetNativeTexturePtr();
             }
             if (layers.Distortion != null) textures[(int)TextureSlot.Distortion] = layers.Distortion.GetNativeTexturePtr();
             NativePlugin.SetUpscaleTextures(textures);
@@ -425,6 +431,7 @@ namespace KSPRaytracing
             colorTexture = depthTexture = motionTexture = output = oceanDepthTexture = null;
             partGlow.ReleaseTextures();
             layers.ReleaseTextures();
+            WaterReflections = null;
         }
 
         // After the main camera (its image effects included): its depth and motion vectors (its own textures, at its
@@ -684,7 +691,10 @@ namespace KSPRaytracing
                 camera.AddCommandBuffer(inputsEvent, inputsBuffer);
             }
             if (camera == mainCamera)
-                Shader.SetGlobalFloat(FsrOceanOnProperty, Shader.GetGlobalInt(ScattererOceanActiveProperty) == 1 ? 1f : 0f);
+            {
+                ScattererOcean.Prepare(camera);
+                Shader.SetGlobalFloat(FsrOceanOnProperty, ScattererOcean.DrawnBy(camera) ? 1f : 0f);
+            }
             if (!eveCleanProjections.TryGetValue(camera, out Matrix4x4 clean)) return;
             camera.nonJitteredProjectionMatrix = clean;
             eveCleanProjections.Remove(camera);
@@ -821,7 +831,6 @@ namespace KSPRaytracing
         static readonly int FsrSkyPreviousViewProjProperty = Shader.PropertyToID("_FsrSkyPreviousViewProj");
         static readonly int FsrOceanDepthProperty = Shader.PropertyToID("_FsrOceanDepth");
         static readonly int FsrOceanOnProperty = Shader.PropertyToID("_FsrOceanOn");
-        static readonly int ScattererOceanActiveProperty = Shader.PropertyToID("ScattererOceanActiveOnCurrentCamera");
         Matrix4x4 mainPreviousViewProj, skyPreviousViewProj;
         int mainPreviousFrame = -10;
         bool motionReset = true;

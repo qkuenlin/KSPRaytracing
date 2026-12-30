@@ -9,6 +9,7 @@ namespace KSPRaytracing
     // particles), which have no depth, motion nor material in its inputs:
     // - the image before and after they're drawn, for the native side to make the one without them (NVIDIA's color before
     //   transparency, RayReconstructionInputs.hlsl);
+    // - what the ray traced reflections on the water added to the one before (RaytracingCamera draws it), its specular albedo;
     // - the engines' heat haze (Waterfall's distortion shader: the image behind it, read a bit further) isn't drawn into the
     //   noisy image, whose pixels it moves away from their surface's depth, motion and material. It is drawn with a ramp of
     //   the screen's UV as the image behind it: the UV each of its pixels shows, for the clean image (RayReconstructionOutput.hlsl)
@@ -34,6 +35,7 @@ namespace KSPRaytracing
         public RenderTexture Before { get; private set; }
         public RenderTexture After { get; private set; }
         public RenderTexture Distortion { get; private set; }
+        public RenderTexture WaterReflections { get; private set; }
 
         // This frame's
         public bool HasLayers { get; private set; }
@@ -66,7 +68,8 @@ namespace KSPRaytracing
             {
                 Before = Make(render, RenderTextureFormat.RGB111110Float, "KSPRaytracing before transparent");
                 After = Make(render, RenderTextureFormat.RGB111110Float, "KSPRaytracing after transparent");
-            }, Before, After);
+                WaterReflections = Make(render, RenderTextureFormat.ARGBHalf, "KSPRaytracing water reflections");
+            }, Before, After, WaterReflections);
             if (made) Debug.Log($"[KSPRaytracing] Upscaling: transparent objects told apart for Ray Reconstruction, the camera's target is {targetSize}");
 
             if (withHaze) SceneRenderers.CollectHaze(candidates);
@@ -195,8 +198,9 @@ namespace KSPRaytracing
             Release(Before);
             Release(After);
             Release(Distortion);
+            Release(WaterReflections);
             Release(target);
-            Before = After = Distortion = target = null;
+            Before = After = Distortion = WaterReflections = target = null;
             if (ramp != null) Object.Destroy(ramp);
             ramp = null;
             HasLayers = false;

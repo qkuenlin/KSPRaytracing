@@ -211,6 +211,12 @@ namespace KSPRaytracing
         static SetViewOceanFn setViewOcean;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetViewRayMaskFn(int view, int mask);
         static SetViewRayMaskFn setViewRayMask;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr CommitOceanSurfaceFn([In] OceanSurfaceFrame frame, int size);
+        static CommitOceanSurfaceFn commitOceanSurface;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetWaterViewFn(int view, IntPtr maskTexture);
+        static SetWaterViewFn setWaterView;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetWaterParamsFn(int view, int samples);
+        static SetWaterParamsFn setWaterParams;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int CommitViewFrameFn(int view);
         static CommitViewFrameFn commitViewFrame;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetShadowStabilizationFn(int view, int frames);
@@ -285,6 +291,26 @@ namespace KSPRaytracing
         public const int RenderEventGlass = 5; // with data: view index (after its shadow event)
         public const int RenderEventUpscale = 6; // the upscale (Upscaling), after the main camera
         public const int RenderEventPrepareUpscaler = 7;
+        public const int RenderEventOceanSurface = 8; // with data: CommitOceanSurface's
+
+        // Keep in sync with OceanSurface.h's Frame
+        public const int OceanSurfaceTextures = 9;
+        public const uint OceanSurfacePassShade = 1; // size[2]: the pass, the surface 0
+        // RenderEventGlass' data, with the view (Plugin.cpp): the water's G-buffer, its sun shadows traced, no mirrors
+        public const int GlassEventWater = 0x100, GlassEventWaterShadows = 0x200, GlassEventNoMirrors = 0x400;
+        [StructLayout(LayoutKind.Sequential)]
+        public class OceanSurfaceFrame
+        {
+            // Ocean depth, scene depth, the waves' maps 1 to 4, slope variance; outputs: depth, normals
+            // Shade: image, shadowed ocean, mask, positions; 7: output
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = OceanSurfaceTextures)] public IntPtr[] textures = new IntPtr[OceanSurfaceTextures];
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 44)] public float[] constants = new float[44];
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)] public uint[] size = new uint[4];
+        }
+
+        // The data of the frame's RenderEventOceanSurface, zero when it can't be made
+        public static IntPtr CommitOceanSurface(OceanSurfaceFrame frame) =>
+            Initialized && commitOceanSurface != null ? commitOceanSurface(frame, Marshal.SizeOf(typeof(OceanSurfaceFrame))) : IntPtr.Zero;
 
         // Reads the native shaders again (PluginData/Shaders/*.cso, embedded copies otherwise) on the render thread
         public static void ReloadShaders()
@@ -336,6 +362,9 @@ namespace KSPRaytracing
             setViewCamera = GetExport<SetViewCameraFn>(module, "KSPRT_SetViewCamera");
             setViewOcean = GetExport<SetViewOceanFn>(module, "KSPRT_SetViewOcean");
             setViewRayMask = GetExport<SetViewRayMaskFn>(module, "KSPRT_SetViewRayMask");
+            commitOceanSurface = GetExport<CommitOceanSurfaceFn>(module, "KSPRT_CommitOceanSurface");
+            setWaterView = GetExport<SetWaterViewFn>(module, "KSPRT_SetWaterView");
+            setWaterParams = GetExport<SetWaterParamsFn>(module, "KSPRT_SetWaterParams");
             commitViewFrame = GetExport<CommitViewFrameFn>(module, "KSPRT_CommitViewFrame");
             setShadowStabilization = GetExport<SetShadowStabilizationFn>(module, "KSPRT_SetShadowStabilization");
             setGuideDebugMode = GetExport<SetGuideDebugModeFn>(module, "KSPRT_SetGuideDebugMode");
@@ -544,6 +573,18 @@ namespace KSPRaytracing
                 setGlassView(view, NativeTexture(output), NativeTexture(environment), NativeTexture(positions), NativeTexture(normals));
         }
 
+        // The sun's shadows traced from the water of a glass view: their mask (R8, random write, the glass G-buffer's size),
+        // null: none
+        public static void SetWaterView(int view, RenderTexture mask)
+        {
+            if (Initialized && setWaterView != null) setWaterView(view, NativeTexture(mask));
+        }
+
+        public static void SetWaterParams(int view, int samples)
+        {
+            if (Initialized && setWaterParams != null) setWaterParams(view, samples);
+        }
+
         public static void SetGlassParams(int view, bool enabled, Color sun, float maxDistance, float shadowMaxDistance)
         {
             if (Initialized && setGlassParams != null) setGlassParams(view, enabled ? 1 : 0, sun.r, sun.g, sun.b, maxDistance, shadowMaxDistance);
@@ -688,9 +729,9 @@ namespace KSPRaytracing
         }
 
         // This frame's textures of the transparent objects, for Ray Reconstruction (TransparentLayers)
-        public static void SetUpscaleLayers(bool layers, bool distortion, bool raw)
+        public static void SetUpscaleLayers(bool layers, bool distortion, bool raw, bool waterReflections)
         {
-            if (Initialized && setUpscaleLayers != null) setUpscaleLayers(layers ? 1 : 0, distortion ? 1 : 0, raw ? 1 : 0);
+            if (Initialized && setUpscaleLayers != null) setUpscaleLayers((layers ? 1 : 0) | (waterReflections ? 2 : 0), distortion ? 1 : 0, raw ? 1 : 0);
         }
 
         // The upscale's inputs on the screen in place of its output (Upscaling.InputView)

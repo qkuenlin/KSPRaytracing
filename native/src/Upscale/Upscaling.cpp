@@ -28,7 +28,8 @@ namespace
     std::function<void(const std::string&)> g_log;
 
     const char* const SlotNames[SlotCount] = { "upscale color", "upscale depth", "upscale motion vectors", "upscale output", "upscale glow", "upscale glow depth",
-                                               "upscale before transparent", "upscale after transparent", "upscale distortion" };
+                                               "upscale before transparent", "upscale after transparent", "upscale distortion",
+                                               "upscale water reflections" };
 
     // Unity's textures (ID3D11Texture2D, AddRef'd), handed over by KSPRT_SetUpscaleTextures, adopted at the next event
     struct TextureRequest
@@ -406,6 +407,7 @@ namespace Upscaling
             case Slot::Glow: case Slot::GlowDepth: return frame.glowFalloff > 0.0f;
             case Slot::BeforeLayers: case Slot::AfterLayers: return frame.rayReconstruction && frame.layers;
             case Slot::Distortion: return frame.rayReconstruction && frame.distortion;
+            case Slot::WaterReflections: return frame.rayReconstruction && frame.waterReflections;
             default: return true;
             }
         };
@@ -570,12 +572,13 @@ KSPRT_EXPORT void KSPRT_SetHighlightGlow(float falloff)
 }
 
 // What a ray reconstruction has of the transparent objects this frame: layers, the image before and after them
-// (Slot::BeforeLayers, AfterLayers); distortion, heat haze left out of the image, for its output (Slot::Distortion). raw: it
+// (Slot::BeforeLayers, AfterLayers), + 2 with the water's reflections (Slot::WaterReflections); distortion, heat haze left out of the image, for its output (Slot::Distortion). raw: it
 // runs before the main camera's image effects, the color and the output are HDR
 KSPRT_EXPORT void KSPRT_SetUpscaleLayers(int layers, int distortion, int raw)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_frame.layers = layers != 0;
+    g_frame.layers = (layers & 1) != 0;
+    g_frame.waterReflections = (layers & 2) != 0;
     g_frame.distortion = distortion != 0;
     g_frame.raw = raw != 0;
 }

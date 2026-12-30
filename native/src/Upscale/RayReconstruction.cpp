@@ -18,7 +18,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-    constexpr uint32_t InputSrvs = 12;  // RayReconstructionInputs.hlsl: t0 to t11
+    constexpr uint32_t InputSrvs = 14;  // RayReconstructionInputs.hlsl: t0 to t13
     constexpr uint32_t InputUavs = 9;   // u0 to u8
     constexpr uint32_t ConstantCount = 12;
 
@@ -33,7 +33,7 @@ namespace
         float cameraNear, cameraFar;
     };
     static_assert(sizeof(InputConstants) == ConstantCount * 4, "RayReconstructionInputs.hlsl's Constants");
-    constexpr uint32_t ViewValid = 1, ViewRays = 2, ViewLayers = 4, ViewRaw = 8;
+    constexpr uint32_t ViewValid = 1, ViewRays = 2, ViewLayers = 4, ViewRaw = 8, ViewWater = 16, ViewWaterReflections = 32;
 
     // RayReconstructionOutput.hlsl
     struct OutputConstants
@@ -165,12 +165,16 @@ namespace Upscaling
             o.passes.Srv(device, table, 10, resources[Slot::BeforeLayers]);
             o.passes.Srv(device, table, 11, resources[Slot::AfterLayers]);
         }
+        if (main.waterNormals) o.passes.Srv(device, table, 12, main.waterNormals);
+        const bool waterReflections = main.waterNormals && main.waterReflected && frame.waterReflections && resources[Slot::WaterReflections];
+        if (waterReflections) o.passes.Srv(device, table, 13, resources[Slot::WaterReflections]);
         for (uint32_t i = 0; i < InputTargets; i++) o.passes.Uav(device, table, TargetUavs[i], o.targets[i].Get());
 
         InputConstants constants = {};
         memcpy(constants.cameraPos0, main.cameraPos, sizeof(constants.cameraPos0));
         memcpy(constants.cameraPos1, views[1]->cameraPos, sizeof(constants.cameraPos1));
-        constants.flags0 = ViewValid | (main.reflectionRays ? ViewRays : 0) | (layers ? ViewLayers : 0) | (frame.raw ? ViewRaw : 0);
+        constants.flags0 = ViewValid | (main.reflectionRays ? ViewRays : 0) | (layers ? ViewLayers : 0) | (frame.raw ? ViewRaw : 0) |
+                           (main.waterNormals ? ViewWater : 0) | (waterReflections ? ViewWaterReflections : 0);
         constants.flags1 = iva ? ViewValid | (iva->reflectionRays ? ViewRays : 0) : 0;
         constants.width = size.renderW;
         constants.height = size.renderH;

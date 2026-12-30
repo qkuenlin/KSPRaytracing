@@ -21,6 +21,9 @@ namespace Upscaling
         ID3D12Resource* specular = nullptr; // GBuffer1
         // In UNORDERED_ACCESS, null when the reflections weren't traced: direction, w = hit distance
         ID3D12Resource* reflectionRays = nullptr;
+        // The water's surface over the opaque scene, in NON_PIXEL_SHADER_RESOURCE, null without: world normal, w > 1.5
+        ID3D12Resource* waterNormals = nullptr;
+        bool waterReflected = false; // its reflections were traced: Slot::WaterReflections'
         uint32_t width = 0, height = 0;
         float cameraPos[3] = {};
         float worldToView[16] = {}, viewToClip[16] = {}; // row major, row vectors (Guides)
