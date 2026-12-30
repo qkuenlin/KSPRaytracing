@@ -14,6 +14,10 @@
 // there the albedo is the image without its fine grain, a spark standing out of it still its own.
 //   OutBeforeLayers      the noisy image without the transparent objects over it (clouds, plumes, particles: they have no
 //                        depth, motion or material of their own): the image where there are none
+// The water (Scatterer's ocean) is given its waves' normals, and the image in two: its own color, under its atmosphere, as
+// the diffuse albedo, and the light it reflects as the specular one. That light is exact, without noise, and has all of the
+// waves' detail: with only the reflectance as the specular albedo, or an albedo smoothed as under a cloud (its atmosphere is
+// over all of the water), the waves are taken for noise and blurred.
 // The transparent objects are told from the main camera's HDR image before and after them; the one before them is given as it is.
 // With ViewRaw the color is that image too, before the image effects (exposure, tones, bloom: made after, from the output).
 // Without, it has gone through them: the two differ by what they do.
@@ -28,6 +32,8 @@ Texture2D<float4> Albedos[2] : register(t6);     // GBuffer0
 Texture2D<float4> Speculars[2] : register(t8);   // GBuffer1
 Texture2D<float4> BeforeLayers : register(t10);  // with ViewLayers
 Texture2D<float4> AfterLayers : register(t11);
+Texture2D<float4> WaterNormals : register(t12);  // with ViewWater: world normal, w > 1.5 where there's water
+Texture2D<float4> WaterReflections : register(t13); // with ViewWaterReflections: what they added to BeforeLayers' image
 
 RWTexture2D<float4> OutColor : register(u0);
 RWTexture2D<float4> OutDiffuseAlbedo : register(u1);
@@ -56,6 +62,9 @@ static const uint ViewValid = 1;
 static const uint ViewRays = 2; // its reflections were traced
 static const uint ViewLayers = 4; // the main camera's: BeforeLayers and AfterLayers are there
 static const uint ViewRaw = 8; // the main camera's: Color is before its image effects, HDR
+static const uint ViewWater = 16; // the main camera's: WaterNormals is there
+static const uint ViewWaterReflections = 32; // and WaterReflections
+static const float WaterRoughness = 0.05;
 
 // NVIDIA's guide, 4.2.1 (Ray Tracing Gems, chapter 32)
 float3 EnvBRDFApprox2(float3 specular, float alpha, float nDotV)
@@ -102,6 +111,32 @@ float3 WithoutGrain(int2 pixel)
     return sum / weights;
 }
 
+// The image, in gamma space, as the pixels around explain it from the one without transparent objects (a line fitted
+// through them, a guided filter): the detail under a haze is kept, what the layers add of their own (a cloud's noise) is
+// averaged. slope: what is left of the image under them
+float3 FromBefore(int2 pixel, out float3 slope)
+{
+    const int Radius = 2;
+    const int2 last = int2(g_Constants.width, g_Constants.height) - 1;
+    float3 meanX = 0.0, meanY = 0.0, meanXX = 0.0, meanXY = 0.0;
+    for (int y = -Radius; y <= Radius; y++)
+        for (int x = -Radius; x <= Radius; x++)
+        {
+            const int2 p = clamp(pixel + int2(x, y), 0, last);
+            const float3 before = saturate(BeforeLayers[p].rgb), image = saturate(Color[p].rgb);
+            meanX += before;
+            meanY += image;
+            meanXX += before * before;
+            meanXY += before * image;
+        }
+    const float n = 1.0 / ((2 * Radius + 1) * (2 * Radius + 1));
+    meanX *= n;
+    meanY *= n;
+    const float3 variance = max(meanXX * n - meanX * meanX, 0.0);
+    slope = clamp((meanXY * n - meanX * meanY + 1e-6) / (variance + 1e-6), 0.0, 4.0); // 1 where it's flat
+    return meanY + slope * (saturate(BeforeLayers[pixel].rgb) - meanX);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -136,6 +171,26 @@ void main(uint3 id : SV_DispatchThreadID)
         if (layered) before = under;
     }
     OutBeforeLayers[pixel] = float4(ColorToLinear(before), 1.0);
+
+    const float4 water = view == 0 && (g_Constants.flags0 & ViewWater) != 0 ? WaterNormals[pixel] : 0.0;
+    if (water.w > 1.5)
+    {
+        float3 slope = 1.0;
+        const float3 whole = layered ? FromBefore(pixel, slope) : saturate(image);
+        float3 reflected = 0.0; // of whole
+        if ((g_Constants.flags0 & ViewWaterReflections) != 0)
+        {
+            const float3 share = saturate(WaterReflections[pixel].rgb / max(before, 1e-4)); // before: beyond white too
+            reflected = slope * saturate(before) * share;
+        }
+        const float3 diffuse = ToLinear(whole - reflected);
+        OutDiffuseAlbedo[pixel] = float4(diffuse, 1.0);
+        OutSpecularAlbedo[pixel] = float4(max(ToLinear(whole) - diffuse, 0.0), 1.0);
+        OutNormalRoughness[pixel] = float4(normalize(water.xyz), WaterRoughness);
+        OutDepth[pixel] = depth;
+        OutHitDistance[pixel] = 65504.0;
+        return;
+    }
 
     float4 guide = 0.0;
     if (traced)

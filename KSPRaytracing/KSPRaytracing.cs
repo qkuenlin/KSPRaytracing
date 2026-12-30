@@ -891,9 +891,15 @@ namespace KSPRaytracing
             if (NeedsNative("Glass and water reflections")) return;
             RaytracingCamera.GlassReflections = Switch("Glass reflections (visors, windows)", RaytracingCamera.GlassReflections);
             RaytracingCamera.OceanReflections = Switch("Water reflections (Scatterer's ocean)", RaytracingCamera.OceanReflections);
-            Cost("mirror rays", costGlass);
+            RaytracingCamera.OceanShadows = Switch("Ray traced shadows on the water (Scatterer's ocean)", RaytracingCamera.OceanShadows);
+            if (RaytracingCamera.OceanShadows && !RaytracingCamera.Enabled)
+                GUILayout.Label("The ray traced shadows are off: the ocean keeps Scatterer's");
+            else if (RaytracingCamera.OceanShadows && RaytracingCamera.OceanInView && !ScattererOceanSurface.ShadowsAvailable)
+                GUILayout.Label("Not with this version of Scatterer: the ocean keeps its own shadows");
+            Cost("mirror rays, water shadows", costGlass);
 
             Section("Glass and water");
+            RayReconstructionNote("resolution");
             if (RaytracingCamera.GlassReflections || RaytracingCamera.OceanReflections)
                 RaytracingCamera.GlassResolution = Cycle("Resolution (traced, mirror rays, not denoised)", RaytracingCamera.GlassResolution);
             if (RaytracingCamera.GlassReflections)

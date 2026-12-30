@@ -100,6 +100,7 @@ namespace KSPRaytracing
             // Glass and water
             Add("glassReflections", () => RaytracingCamera.GlassReflections, v => RaytracingCamera.GlassReflections = v);
             Add("waterReflections", () => RaytracingCamera.OceanReflections, v => RaytracingCamera.OceanReflections = v);
+            Add("waterShadows", () => RaytracingCamera.OceanShadows, v => RaytracingCamera.OceanShadows = v);
             Add("glassResolution", () => RaytracingCamera.GlassResolution, v => RaytracingCamera.GlassResolution = v);
             Add("glassReflectance", () => RaytracingCamera.GlassReflectance, v => RaytracingCamera.GlassReflectance = v);
             Add("waterReflectance", () => RaytracingCamera.WaterReflectance, v => RaytracingCamera.WaterReflectance = v);

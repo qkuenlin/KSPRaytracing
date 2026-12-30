@@ -93,7 +93,21 @@ foreach(ENTRY ${SHADERS})
     list(APPEND SHADER_BINARIES "${SHADER_OUT}/${SHADER}.cso")
 endforeach()
 
+# The D3D11 shaders (OceanSurface.cpp, on Unity's device): fxc, dxc doesn't make their bytecode. Not among the .cso files
+find_program(FXC fxc HINTS ${SDK_DXC_DIRS} REQUIRED)
+foreach(SHADER OceanSurface OceanShade)
+    add_custom_command(OUTPUT "${SHADER_OUT}/${SHADER}_cs.h"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT}"
+        COMMAND "${FXC}" /nologo /T cs_5_0 /E main /O3 /Vn g_${SHADER}CS /Fh "${SHADER_OUT}/${SHADER}_cs.h" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.hlsl"
+        COMMENT "fxc ${SHADER}.hlsl")
+endforeach()
+
 add_library(KSPRaytracingNative SHARED
+    "${SHADER_OUT}/OceanSurface_cs.h"
+    "${SHADER_OUT}/OceanShade_cs.h"
+    src/OceanSurface.cpp
+    src/OceanSurface.h
     src/Plugin.cpp
     src/Bridge/Bridge.cpp
     src/Bridge/Bridge.h

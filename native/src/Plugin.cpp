@@ -18,6 +18,7 @@
 #include "Upscale/Upscaling.h"
 #include "Denoiser/Denoiser.h"
 #include "BlueNoise.h"
+#include "OceanSurface.h"
 
 #include <nvrhi/nvrhi.h>
 #include <nvrhi/d3d12.h>
@@ -412,6 +413,34 @@ namespace
     GlassView g_glassViews[MaxViews];
     GlassViewRequest g_glassRequests[MaxViews];
     float g_glassLightDir[MaxViews][3] = {}; // render thread: the view's last shadow event's, for its glass event
+    float g_glassCosSunRadius[MaxViews] = {};
+
+    // The water of a glass view (Scatterer's ocean, drawn and traced on its own before the glass: GlassWater):
+    // - the sun's shadows on it (ShadowRays.hlsl from its surface) into Unity's R8 mask, for OceanShade.hlsl;
+    // - its normals kept for DLSS Ray Reconstruction's guides, the glass drawn over them after
+    struct WaterView
+    {
+        SharedTexture mask;
+        nvrhi::TextureHandle penumbra; // not used: for the bindings
+        nvrhi::BindingSetHandle bindings;
+        uint32_t boundVersion = 0;
+        nvrhi::ITexture* boundPositions = nullptr;
+        nvrhi::TextureHandle normals;
+        bool normalsReady = false; // since the view's last shadow event
+        bool reflected = false;    // with them: the water's mirrors were traced
+    };
+
+    struct WaterViewRequest
+    {
+        ID3D11Texture2D* mask = nullptr; // referenced until adopted
+        bool pending = false;
+        uint32_t samples = 1;
+    };
+
+    WaterView g_waterViews[MaxViews];
+    WaterViewRequest g_waterRequests[MaxViews];
+    // A glass event's data: the view's index, and these
+    constexpr intptr_t GlassWater = 0x100, GlassWaterShadows = 0x200, GlassNoMirrors = 0x400;
 
     // Parameters and camera of each frame, snapshot by KSPRT_CommitViewFrame on the main thread: the render event
     // names its slot, so the render thread uses the frame it's drawing even when the main thread is already a frame
@@ -1190,6 +1219,7 @@ namespace
         RenderEvent_Glass = 5, // IssuePluginEventAndData, data = view index: its glass mirrors (after its shadows)
         RenderEvent_Upscale = 6, // the upscale (Upscaling.h), after the 3D cameras
         RenderEvent_PrepareUpscaler = 7, // KSPRT_PrepareUpscaler's loaded in the background
+        RenderEvent_OceanSurface = 8, // IssuePluginEventAndData, data = KSPRT_CommitOceanSurface's
     };
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1315,6 +1345,9 @@ namespace
             g_glassViews[i] = GlassView();
             g_glassRequests[i].Release();
             g_glassRequests[i] = GlassViewRequest();
+            g_waterViews[i] = WaterView();
+            if (g_waterRequests[i].mask) g_waterRequests[i].mask->Release();
+            g_waterRequests[i] = WaterViewRequest();
 
             g_screenMaterials[i] = ScreenMaterialView();
             if (g_screenMaterialRequests[i].albedo) g_screenMaterialRequests[i].albedo->Release();
@@ -1329,6 +1362,7 @@ namespace
             g_device->waitForIdle();
 
         Upscaling::Release();
+        OceanSurface::Release();
         ReleaseCameraViews();
         ReleaseScene();
         g_shadowPipeline = nullptr;
@@ -4556,6 +4590,8 @@ namespace
 
         CameraView& view = g_cameraViews[index];
         memcpy(g_glassLightDir[index], constants.lightDir, sizeof(g_glassLightDir[index]));
+        g_glassCosSunRadius[index] = constants.cosSunRadius;
+        g_waterViews[index].normalsReady = false;
         static uint64_t viewEvents[MaxViews] = {};
         const uint64_t viewEvent = ++viewEvents[index];
 
@@ -5139,6 +5175,12 @@ namespace
         result.reflectionRays = view.rayReconstructionRays && reflections.relaxIn0 ? NativeResource(reflections.relaxIn0) : nullptr;
         result.width = view.input.width;
         result.height = view.input.height;
+        const WaterView& water = g_waterViews[index];
+        if (water.normalsReady && water.normals->getDesc().width == result.width && water.normals->getDesc().height == result.height)
+        {
+            result.waterNormals = NativeResource(water.normals);
+            result.waterReflected = water.reflected;
+        }
 
         // Without the projection's jitter: KSP's cameras have no other offset
         FrameCamera camera = g_frameCameras[index];
@@ -5146,6 +5188,110 @@ namespace
         memcpy(result.cameraPos, camera.cameraPos, sizeof(result.cameraPos));
         NrdMatrices(camera, result.viewToClip, result.worldToView); // column vectors stored by columns: row vectors by rows
         return true;
+    }
+
+    // Render thread, in a water event's command list: its shadow mask and normals (WaterView). Returns whether the mask is
+    // written, to be copied to Unity's
+    bool RenderWater(int index, intptr_t data, const GlassView& glass, const FrameCamera& camera, float maxDistance)
+    {
+        WaterView& water = g_waterViews[index];
+        const uint32_t width = glass.positions.width, height = glass.positions.height;
+        if (Upscaling::RayReconstructs(index))
+        {
+            if (!water.normals || water.normals->getDesc().width != width || water.normals->getDesc().height != height)
+                water.normals = g_device->createTexture(nvrhi::TextureDesc()
+                    .setWidth(width).setHeight(height).setFormat(nvrhi::Format::RGBA16_FLOAT)
+                    .setInitialState(nvrhi::ResourceStates::ShaderResource).setKeepInitialState(true)
+                    .setDebugName("water normals"));
+            if (water.normals)
+            {
+                // The shared texture stays in COMMON (CreateSharedTexture): only ours is transitioned
+                g_commandList->setTextureState(water.normals, nvrhi::AllSubresources, nvrhi::ResourceStates::CopyDest);
+                g_commandList->commitBarriers();
+                g_commandList->setEnableAutomaticBarriers(false);
+                g_commandList->copyTexture(water.normals, nvrhi::TextureSlice(), glass.normals.texture, nvrhi::TextureSlice());
+                g_commandList->setEnableAutomaticBarriers(true);
+                water.normalsReady = true;
+                water.reflected = (data & GlassNoMirrors) == 0;
+            }
+        }
+        if (!(data & GlassWaterShadows) || !water.mask || !g_shadowPipeline || water.mask.width != width || water.mask.height != height)
+            return false;
+
+        if (!water.penumbra || water.penumbra->getDesc().width != width || water.penumbra->getDesc().height != height)
+        {
+            water.penumbra = g_device->createTexture(nvrhi::TextureDesc()
+                .setWidth(width).setHeight(height).setFormat(nvrhi::Format::R16_FLOAT).setIsUAV(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess).setKeepInitialState(true)
+                .setDebugName("water penumbra"));
+            water.bindings = nullptr;
+            if (!water.penumbra) return false;
+        }
+        if (!water.bindings || water.boundVersion != g_bindingsVersion || water.boundPositions != glass.positions.texture)
+        {
+            water.bindings = g_device->createBindingSet(nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(0, glass.positions.texture))
+                .addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(1, g_tlas))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, g_geometryBuffer))
+                .addItem(nvrhi::BindingSetItem::TypedBuffer_SRV(3, g_vertexDataPool.buffer, g_vertexDataPool.format))
+                .addItem(nvrhi::BindingSetItem::Sampler(0, g_alphaSampler))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(4, g_blueNoise))
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(5, glass.positions.texture)) // FlagGuide: off
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(0, water.mask.texture))
+                .addItem(nvrhi::BindingSetItem::Texture_UAV(1, water.penumbra))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, sizeof(ShadowConstants))),
+                g_shadowLayout);
+            water.boundVersion = g_bindingsVersion;
+            water.boundPositions = glass.positions.texture;
+            if (!water.bindings) return false;
+        }
+
+        // The rays from the water itself (not in the scene), the same pattern every frame: averaged over the pixels around
+        // (OceanShade.hlsl), not through the frames.
+        ShadowConstants constants = {};
+        memcpy(constants.lightDir, g_glassLightDir[index], sizeof(constants.lightDir));
+        constants.maxDistance = maxDistance;
+        constants.width = width;
+        constants.height = height;
+        constants.cosSunRadius = g_glassCosSunRadius[index];
+        {
+            std::lock_guard<std::mutex> lock(g_viewMutex);
+            constants.samples = g_waterRequests[index].samples;
+        }
+        // Ray Reconstruction denoises them through the frames: another pattern each
+        constants.frame = Upscaling::RayReconstructs(index) ? static_cast<uint32_t>(g_frameCount.load() & 0xFFFF) : 0;
+        constants.rayMask = camera.rayMask;
+        g_commandList->setAccelStructState(g_tlas, nvrhi::ResourceStates::AccelStructRead);
+        g_commandList->setTextureState(g_blueNoise, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+        g_commandList->setBufferState(g_geometryBuffer, nvrhi::ResourceStates::ShaderResource);
+        g_commandList->setBufferState(g_vertexDataPool.buffer, nvrhi::ResourceStates::ShaderResource);
+        g_commandList->commitBarriers();
+        g_commandList->setEnableAutomaticBarriers(false); // shared textures
+        g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_shadowPipeline).addBindingSet(water.bindings).addBindingSet(g_textureTable));
+        g_commandList->setPushConstants(&constants, sizeof(constants));
+        g_commandList->dispatch((width + 7) / 8, (height + 7) / 8);
+        g_commandList->setEnableAutomaticBarriers(true);
+        return true;
+    }
+
+    // Render thread: Unity's mask of a view's water shadows, new or gone
+    void UpdateWaterView(int index)
+    {
+        ID3D11Texture2D* mask = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_viewMutex);
+            WaterViewRequest& request = g_waterRequests[index];
+            if (!request.pending) return;
+            request.pending = false;
+            std::swap(mask, request.mask);
+        }
+        WaterView& water = g_waterViews[index];
+        if (water.bindings) g_device->waitForIdle(); // the previous one may still be in use
+        water.bindings = nullptr;
+        water.mask = SharedTexture();
+        if (!mask) return;
+        CreateSharedTexture(mask, true, "Water view " + std::to_string(index) + " shadows", water.mask);
+        mask->Release();
     }
 
     // The glass mirrors of a shadow view (RenderEvent_Glass, after the view's shadow event in the same camera: its TLAS
@@ -5159,20 +5305,25 @@ namespace
             return;
 
         GIConstants glassConstants = {};
+        UpdateWaterView(index);
         if (!UpdateGlassView(index, glassConstants))
             return;
+        const bool mirrors = (data & GlassNoMirrors) == 0;
         GlassView& glassView = g_glassViews[index];
         const FrameCamera& camera = g_frameCameras[index];
         if (!camera.valid || !g_tlas || !g_geometryBuffer || !g_vertexDataPool.buffer || !g_giPipeline[GIMirror])
             return;
 
-        KSPD3D12_CopyToShared(glassView.environment.shared.get());
+        if (mirrors) KSPD3D12_CopyToShared(glassView.environment.shared.get());
         KSPD3D12_CopyToShared(glassView.positions.shared.get());
         KSPD3D12_CopyToShared(glassView.normals.shared.get());
         KSPD3D12_D3D11ToD3D12();
 
         g_commandList->open();
         BeginTimers();
+
+        BeginSection(GpuGlass);
+        const bool waterShadows = (data & GlassWater) && RenderWater(index, data, glassView, camera, glassConstants.shadowMaxDistance);
 
         if (!g_instanceEmissiveBuffer) UploadInstanceEmissive();
         if (!glassView.bindings || glassView.boundVersion != g_bindingsVersion)
@@ -5197,7 +5348,7 @@ namespace
             glassView.boundVersion = g_bindingsVersion;
         }
 
-        const bool traced = glassView.bindings != nullptr;
+        const bool traced = mirrors && glassView.bindings != nullptr;
         if (traced)
         {
             {
@@ -5228,14 +5379,13 @@ namespace
             memcpy(glassConstants.oceanColor, camera.oceanColor, sizeof(glassConstants.oceanColor));
             glassConstants.rayMask = camera.rayMask;
             memcpy(glassConstants.lightDir, g_glassLightDir[index], sizeof(glassConstants.lightDir));
-            BeginSection(GpuGlass);
             g_commandList->setComputeState(nvrhi::ComputeState().setPipeline(g_giPipeline[GIMirror]).addBindingSet(glassView.bindings).addBindingSet(g_textureTable));
             g_commandList->setPushConstants(&glassConstants, sizeof(glassConstants));
             g_commandList->dispatch((glassConstants.width + 7) / 8, (glassConstants.height + 7) / 8);
-            EndSection(GpuGlass);
 
             g_commandList->setEnableAutomaticBarriers(true);
         }
+        EndSection(GpuGlass);
 
         EndTimers();
         g_commandList->close();
@@ -5243,6 +5393,7 @@ namespace
 
         KSPD3D12_D3D12ToD3D11();
         if (traced) KSPD3D12_CopyFromShared(glassView.output.shared.get());
+        if (waterShadows) KSPD3D12_CopyFromShared(g_waterViews[index].mask.shared.get());
         CheckDeviceLost();
     }
 
@@ -5335,6 +5486,10 @@ namespace
         {
         case RenderEvent_View: RenderView(reinterpret_cast<intptr_t>(data)); break;
         case RenderEvent_Glass: RenderGlass(reinterpret_cast<intptr_t>(data)); break;
+        case RenderEvent_OceanSurface:
+            OceanSurface::Render(KSPD3D12_GetD3D11Device(), KSPD3D12_GetD3D11Context(), data);
+            if (const char* error = OceanSurface::TakeError(); *error) Log(std::string("Scatterer's ocean surface can't be made: ") + error);
+            break;
         default: break;
         }
     }
@@ -5701,6 +5856,28 @@ KSPRT_EXPORT void KSPRT_SetGlassView(int view, void* outputTexture, void* enviro
     request.positions = textures[2];
     request.normals = textures[3];
     request.pending = true;
+}
+
+// The sun's shadows on the water of a glass view, traced in its water event (GlassWaterShadows): Unity's R8 mask (random
+// write, the positions' size; 1 lit), nullptr releases it. Main thread, when it changes
+KSPRT_EXPORT void KSPRT_SetWaterView(int view, void* maskTexture)
+{
+    if (view < 0 || view >= MaxViews) return;
+    auto* texture = static_cast<ID3D11Texture2D*>(maskTexture);
+    if (texture) texture->AddRef();
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    WaterViewRequest& request = g_waterRequests[view];
+    if (request.mask) request.mask->Release();
+    request.mask = texture;
+    request.pending = true;
+}
+
+// Main thread, per frame: rays per pixel
+KSPRT_EXPORT void KSPRT_SetWaterParams(int view, int samples)
+{
+    if (view < 0 || view >= MaxViews) return;
+    std::lock_guard<std::mutex> lock(g_viewMutex);
+    g_waterRequests[view].samples = static_cast<uint32_t>(std::clamp(samples, 1, 32));
 }
 
 // Per frame glass parameters (main thread), as KSPRT_SetGIParams (no debug modes)
@@ -6148,6 +6325,13 @@ KSPRT_EXPORT int KSPRT_GetTlasInput(int tlasIndex, int64_t* generation)
     if (generation) *generation = static_cast<int64_t>(g_tlasInputsGeneration);
     if (tlasIndex < 0 || tlasIndex >= static_cast<int>(g_tlasInputs.size())) return -1;
     return g_tlasInputs[tlasIndex];
+}
+
+// The ocean surface of a Scatterer that doesn't give its own (OceanSurface.h): the data of its RenderEvent_OceanSurface,
+// null when refused. Main thread. size: sizeof the caller's struct, for safety
+KSPRT_EXPORT void* KSPRT_CommitOceanSurface(const OceanSurface::Frame* frame, int size)
+{
+    return OceanSurface::Commit(frame, size);
 }
 
 // For CommandBuffer.IssuePluginEventAndData: runs on Unity's render thread

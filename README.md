@@ -75,7 +75,8 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
 - Like the RTGI: a quarter of the render resolution by default, full or a sixteenth selectable (Reflections tab,
   *Resolution*), with checkerboard rays on by default.
 - Glass and water reflections: helmet visors, windows and Scatterer's ocean get exact mirror reflections with Fresnel,
-  at a quarter resolution by default (full or a sixteenth selectable, Glass, water tab).
+  at a quarter resolution by default (full or a sixteenth selectable, Glass, water tab). The ray traced shadows fall on
+  Scatterer's ocean too, with its public versions.
 - Dark glossy areas of textures (painted windows) optionally treated as mirrors.
 
 ### Shading
@@ -113,7 +114,8 @@ All of them can be turned on and off, and tuned, in the settings window (the **R
   1.7x per axis, not 1.5x).
 - NVIDIA DLSS Ray Reconstruction (Upscaling tab, with DLSS selected; off by default): one network denoises the ray
   tracing and upscales. While it's on, the shadows', GI's and reflections' own denoisers are off, and each of the three
-  traces one ray per pixel at the render resolution, whatever their settings. It needs Deferred; the map view and the
+  traces one ray per pixel at the render resolution, whatever their settings, as do the glass and water reflections
+  (never denoised on their own). It needs Deferred; the map view and the
   tracking station are only upscaled. It has its own models (D, E, F, or NVIDIA's choice). KSP's outline and
   glow on the selected parts are drawn after it (not in IVA). In Native AA, outside the cockpit, it runs before the image
   effects (TUFX's exposure, colors, bloom), which then work on the clean image; in the other modes and in IVA, after them.
@@ -136,8 +138,8 @@ well, they weren't tested.
 | Mod | Version tested |
 |---|---|
 | [Deferred](https://github.com/LGhassen/Deferred) (required) | 1.3.5.0 |
-| [Scatterer](https://github.com/LGhassen/Scatterer) | 0.0856 (the volumetric clouds') |
-| [EVE Redux](https://github.com/LGhassen/EnvironmentalVisualEnhancements) and its volumetric clouds | 2.1.3.0 (early access, June 2023) |
+| [Scatterer](https://github.com/LGhassen/Scatterer) | 0.0878; 0.0856 with the volumetric clouds |
+| [EVE Redux](https://github.com/LGhassen/EnvironmentalVisualEnhancements) | 1.11.7.2; 2.1.3.0 with its volumetric clouds (early access, June 2023) |
 | [Parallax Continued](https://github.com/Gameslinx/Parallax-Continued) | 1.1.2 (terrain and scatter textures 1.1.1, planet textures 1.0.3) |
 | [TUFX](https://github.com/KSPModStewards/TUFX) | 1.1.1 |
 | [BurstPQS](https://github.com/Phantomical/BurstPQS) | 1.0.36 |
@@ -184,6 +186,14 @@ happens without them.
   - RT water reflections read Scatterer's ocean G-buffer (depth, waves' normals). While they're on, Scatterer's own
     ocean sky reflections and its ocean SSR are turned off (in memory only, its settings aren't saved), and given back
     after.
+  - Its last public version (0.0878) doesn't give that G-buffer: the plugin makes it from Scatterer's own depth copy and
+    wave maps, for the reflections and for the upscaling below.
+  - They're drawn right after its ocean, under its atmosphere, the clouds and the other transparent objects.
+  - Its ocean reads KSP's cascade shadow map itself, not the screen-space mask. With its public versions (0.0878, 0.0881)
+    it gets the ray traced shadows instead: drawn once without shadows and once all in shadow, mixed by rays traced from
+    the water (Glass, water tab). Its newer versions' ocean keeps the cascades.
+  - Ray Reconstruction is given the waves' normals, the sea's own color as its diffuse albedo and the light it reflects as
+    its specular one, which keeps the waves' detail: with the reflectance alone they're blurred as noise.
   - With upscaling, the ocean surface gives the upscaler its depth and motion (Unity's would be the sea floor's under it).
   - Scatterer's TAA and SMAA are turned off while upscaling.
   - Its sky is in KSP's reflection probes: the GI's sky is captured from there when Scatterer is installed.
@@ -317,8 +327,11 @@ sequenceDiagram
     U->>D: sun's screen-space mask: ray traced shadows written in (ShadowMaskInjector)
     D->>D: reflections pass: RTGI and RT reflections replace the ambient and the probes
     D->>D: lighting pass: GGX and EON, shadows from the mask
-    U->>U: transparent pass (Scatterer's ocean)
-    U->>P: glass event: mirror rays for visors, windows and the ocean
+    U->>U: Scatterer's ocean
+    U->>P: glass event: shadow and mirror rays for the ocean
+    P->>U: ocean's shadows, then its reflections composited over it
+    U->>U: transparent pass (Scatterer's atmosphere, clouds, particles, glass)
+    U->>P: glass event: mirror rays for visors and windows
     P->>U: glass reflections, composited over the image
     Note over U: Ray Reconstruction here in Native AA, outside the cockpit: the upscale event below, its output back in the image
     Note over U: image effects (TUFX, Scatterer, EVE)

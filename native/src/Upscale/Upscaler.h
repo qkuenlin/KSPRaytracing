@@ -69,6 +69,7 @@ namespace Upscaling
         float glowFalloff = 0.0f;                        // KSP's glow over its output (Slot::Glow), 0: none this frame
         bool layers = false;                             // Slot::BeforeLayers and AfterLayers are this frame's
         bool distortion = false;                         // Slot::Distortion is
+        bool waterReflections = false;                   // Slot::WaterReflections is
         bool raw = false;                                // a ray reconstruction before the main camera's image effects: color and output HDR
     };
 
@@ -85,6 +86,7 @@ namespace Upscaling
         BeforeLayers, // optional, render resolution, for a ray reconstruction: the main camera's image (HDR, before its image
         AfterLayers,  // effects) before and after its transparent objects (clouds, plumes, particles...)
         Distortion,   // optional, render resolution: heat haze, the UV each pixel shows instead of its own (negative: its own)
+        WaterReflections, // optional, render resolution, for a ray reconstruction: what the water's reflections added to BeforeLayers
         Count,
     };
     constexpr int SlotCount = static_cast<int>(Slot::Count);

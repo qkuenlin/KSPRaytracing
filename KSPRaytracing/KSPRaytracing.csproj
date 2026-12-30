@@ -57,6 +57,7 @@
     <Compile Include="TransparentLayers.cs" />
     <Compile Include="SurfaceLayers.cs" />
     <Compile Include="ScattererOcean.cs" />
+    <Compile Include="ScattererOceanSurface.cs" />
     <Compile Include="SceneryLightmapper.cs" />
     <Compile Include="GIStats.cs" />
     <Compile Include="IVALightmap.cs" />
